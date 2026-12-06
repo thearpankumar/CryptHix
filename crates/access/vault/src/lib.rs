@@ -10,14 +10,20 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod canary;
 pub mod epoch;
 pub mod error;
 pub mod flow;
 pub mod fs;
+pub mod gc;
 pub mod held;
+pub mod incident;
 pub mod init;
+pub mod lock;
 pub mod log;
 pub mod read;
+pub mod rollback;
 pub mod session;
+pub mod snapshot;
 
 pub use error::VaultError;

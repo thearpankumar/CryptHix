@@ -68,6 +68,8 @@ pub enum Status {
     MountFailed,
     /// No such mount of the helper's for that user and path.
     NotMounted,
+    /// The helper has no BPF guard to answer a question about, or could not read it.
+    NoGuard,
 }
 
 impl Status {
@@ -82,6 +84,7 @@ impl Status {
             Self::BadMountpoint => 4,
             Self::MountFailed => 5,
             Self::NotMounted => 6,
+            Self::NoGuard => 7,
         }
     }
 
@@ -99,6 +102,7 @@ impl Status {
             4 => Self::BadMountpoint,
             5 => Self::MountFailed,
             6 => Self::NotMounted,
+            7 => Self::NoGuard,
             _ => return Err(BadRequest),
         })
     }
@@ -307,10 +311,11 @@ mod tests {
             Status::BadMountpoint,
             Status::MountFailed,
             Status::NotMounted,
+            Status::NoGuard,
         ] {
             assert_eq!(Status::from_code(status.code()), Ok(status));
         }
-        assert_eq!(Status::from_code(7), Err(BadRequest));
+        assert_eq!(Status::from_code(8), Err(BadRequest));
         assert_eq!(Status::from_code(255), Err(BadRequest));
     }
 }

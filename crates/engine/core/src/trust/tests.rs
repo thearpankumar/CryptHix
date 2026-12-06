@@ -306,6 +306,40 @@ fn the_sign_log_capability_is_bit_two_and_a_certificate_without_it_signs_no_entr
 
 #[test]
 #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn a_snapshot_is_signed_by_a_certificate_with_sign_root_of_this_vault() {
+    // E11 (v0.53): the device that may sign roots may sign a snapshot record, which names one.
+    let file = seal_certificate(
+        &master(),
+        &device_key(),
+        &cert_params(CAPABILITY_SIGN_ROOT, 1),
+    )
+    .expect("seals");
+    let cert = open_cert(&file).expect("opens");
+    let signer = cert.snapshot_signer(&vault()).expect("may sign snapshots");
+    assert_eq!(signer.device_id, device_id());
+    assert_eq!(signer.key, device_key().verifying_key());
+    assert_eq!(
+        cert.snapshot_signer(&VaultId::try_from_bytes([9; 16]).expect("id"))
+            .map(|_| ()),
+        Err(FormatError::CertChain)
+    );
+    for without in [
+        CAPABILITY_SIGN_MANIFEST | CAPABILITY_SIGN_LOG | CAPABILITY_ADMIN,
+        0,
+    ] {
+        let file =
+            seal_certificate(&master(), &device_key(), &cert_params(without, 1)).expect("seals");
+        let cert = open_cert(&file).expect("opens");
+        assert_eq!(
+            cert.snapshot_signer(&vault()).map(|_| ()),
+            Err(FormatError::CertChain),
+            "{without:#b}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
 fn a_certificate_must_be_the_masters_and_this_vaults_and_untouched() {
     let file = seal_certificate(&master(), &device_key(), &cert_params(0b11, 1)).expect("seals");
     let other_master = SigningKey::from_seed(&[2; 32])

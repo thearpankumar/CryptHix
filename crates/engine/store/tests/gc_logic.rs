@@ -48,6 +48,7 @@ struct Roots {
     referenced: BTreeMap<u64, BTreeSet<ShardId>>,
     candidates: BTreeMap<u64, Vec<Candidate>>,
     broken: BTreeSet<u64>,
+    pins: BTreeMap<u64, Vec<u64>>,
     walked: Mutex<Vec<u64>>,
 }
 
@@ -59,6 +60,10 @@ impl Roots {
     }
     fn list(mut self, n: u64, list: Vec<Candidate>) -> Self {
         self.candidates.insert(n, list);
+        self
+    }
+    fn pin(mut self, current: u64, pinned: &[u64]) -> Self {
+        self.pins.insert(current, pinned.to_vec());
         self
     }
     fn broken(mut self, n: u64) -> Self {
@@ -89,6 +94,12 @@ impl RootSource for Roots {
     }
     fn candidates(&self, s: RootSeq) -> Result<Vec<Candidate>, GcError> {
         Ok(self.candidates.get(&s.get()).cloned().unwrap_or_default())
+    }
+    fn pinned(&self, s: RootSeq) -> Result<Vec<RootSeq>, GcError> {
+        Ok(self
+            .pins
+            .get(&s.get())
+            .map_or_else(Vec::new, |list| list.iter().map(|n| seq(*n)).collect()))
     }
 }
 
@@ -529,6 +540,9 @@ impl RootSource for Racing<'_> {
     fn candidates(&self, s: RootSeq) -> Result<Vec<Candidate>, GcError> {
         self.inner.candidates(s)
     }
+    fn pinned(&self, s: RootSeq) -> Result<Vec<RootSeq>, GcError> {
+        self.inner.pinned(s)
+    }
 }
 
 #[test]
@@ -664,6 +678,9 @@ fn a_root_that_lists_more_than_a_reader_accepts_recovers_by_a_plan_that_drops_th
         fn candidates(&self, _: RootSeq) -> Result<Vec<Candidate>, GcError> {
             Err(GcError::Source("the list is over the limit".into()))
         }
+        fn pinned(&self, s: RootSeq) -> Result<Vec<RootSeq>, GcError> {
+            self.0.pinned(s)
+        }
     }
     let (vault, lock) = lock();
     let backend = store(&[1, 2, 3], &[1]);
@@ -681,4 +698,141 @@ fn a_root_that_lists_more_than_a_reader_accepts_recovers_by_a_plan_that_drops_th
     let plan = plan_mark_dropping_list(&backend, &source, &vault, &lock, tight, NOW, seq(1))
         .expect("plans");
     assert_eq!((plan.list.len(), plan.deferred), (1, 1), "within the limit");
+}
+
+/// Root 1 is 40 days old, past `max_age`, and only a snapshot of root 3 keeps it (shard 5).
+fn pinned_fixture(pinned: &[u64]) -> (Roots, MemoryBackend) {
+    let backend = store(&[1, 4, 5], &[1, 2, 3]);
+    let source = Roots::default()
+        .root(1, NOW - 40 * DAY, &[1, 5])
+        .root(2, NOW - 2 * DAY, &[1])
+        .root(3, NOW - DAY, &[1])
+        .list(
+            3,
+            vec![mark(5, 2, NOW - 2 * DAY), mark(4, 2, NOW - 2 * DAY)],
+        )
+        .pin(3, pinned);
+    (source, backend)
+}
+
+#[test]
+fn a_shard_that_only_a_pinned_old_root_needs_is_not_deleted() {
+    let (vault, lock) = lock();
+    let (source, backend) = pinned_fixture(&[1]);
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    )
+    .expect("sweeps");
+    assert_eq!(out.referenced, vec![id(5)]);
+    assert_eq!(
+        shards_of(&backend),
+        ids(&[1, 5]),
+        "shard 4 is the only one that went"
+    );
+    // The same fixture with no snapshot: shard 5 goes with the old root.
+    let (source, backend) = pinned_fixture(&[]);
+    let out = sweep(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    )
+    .expect("sweeps");
+    assert_eq!(out.referenced, Vec::<ShardId>::new());
+    assert_eq!(shards_of(&backend), ids(&[1]));
+}
+
+#[test]
+fn the_mark_never_lists_a_shard_a_pinned_root_references() {
+    let (vault, lock) = lock();
+    let (source, backend) = pinned_fixture(&[1]);
+    let plan = plan_mark(
+        &backend,
+        &source,
+        &vault,
+        &lock,
+        GcPolicy::DEFAULT,
+        NOW,
+        seq(3),
+    )
+    .expect("plans");
+    assert!(plan.list.iter().all(|c| c.shard_id != id(5)), "{plan:?}");
+    assert_eq!(plan.unmarked, 1, "the listed shard 5 was taken off");
+}
+
+#[test]
+fn a_snapshot_that_names_a_missing_root_stops_the_collector_with_nothing_deleted() {
+    let (vault, lock) = lock();
+    let (source, backend) = pinned_fixture(&[7]);
+    let before = shards_of(&backend);
+    assert!(
+        sweep(
+            &backend,
+            &source,
+            &vault,
+            &lock,
+            GcPolicy::DEFAULT,
+            NOW,
+            seq(3)
+        )
+        .is_err()
+    );
+    assert!(
+        plan_mark(
+            &backend,
+            &source,
+            &vault,
+            &lock,
+            GcPolicy::DEFAULT,
+            NOW,
+            seq(3)
+        )
+        .is_err()
+    );
+    assert_eq!(shards_of(&backend), before);
+}
+
+#[test]
+fn an_old_pinned_root_is_walked_alone_and_the_roots_between_it_and_the_retained_ones_are_not() {
+    // Root 1 is pinned by a snapshot; roots 2 to 4 are past `max_age` and unpinned; roots 5 and 6
+    // are retained and 5 is where the candidate was marked. A freeze kept for months must not
+    // make every sweep walk every root since it (a walk opens every manifest).
+    let (vault, lock) = lock();
+    let backend = store(&[1, 7, 8], &[1, 2, 3, 4, 5, 6]);
+    let source = Roots::default()
+        .root(1, NOW - 90 * DAY, &[1, 7])
+        .root(2, NOW - 80 * DAY, &[1])
+        .root(3, NOW - 70 * DAY, &[1])
+        .root(4, NOW - 60 * DAY, &[1])
+        .root(5, NOW - 2 * DAY, &[1])
+        .root(6, NOW - DAY, &[1])
+        .list(
+            6,
+            vec![mark(7, 5, NOW - 2 * DAY), mark(8, 5, NOW - 2 * DAY)],
+        )
+        .pin(6, &[1]);
+    let policy = GcPolicy {
+        retention: Retention {
+            min_age: DAY,
+            min_count: 1,
+            max_age: 30 * DAY,
+        },
+        ..GcPolicy::DEFAULT
+    };
+    let out = sweep(&backend, &source, &vault, &lock, policy, NOW, seq(6)).expect("sweeps");
+    assert_eq!(out.referenced, vec![id(7)], "the pinned root keeps shard 7");
+    assert_eq!(out.deleted, vec![id(8)]);
+    let mut walked = source.walked();
+    walked.sort_unstable();
+    walked.dedup();
+    assert_eq!(walked, vec![1, 5, 6], "roots 2 to 4 are in no one's way");
 }

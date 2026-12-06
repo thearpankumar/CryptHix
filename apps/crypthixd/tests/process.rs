@@ -40,8 +40,8 @@ fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
     let started = children(front);
     assert_eq!(
         started.len(),
-        3,
-        "the front has three children, the key holder, the mount process and the decider: {started:?}"
+        5,
+        "the front has five children, the key holder, the mount process, the decider, the inspector and the notifier: {started:?}"
     );
     // SAFETY-free kill: the shell's kill, since the crates forbid `unsafe` here.
     assert!(
@@ -111,6 +111,26 @@ fn a_killed_decider_stops_the_daemon_and_removes_its_socket() {
     killed_child_stops_the_daemon("deciderkill", "decider");
 }
 
+/// Nor without the inspector, which opens what the decider's identity check reads of a caller:
+/// the decider would deny every request.
+#[test]
+fn a_killed_inspector_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_inspector_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
+    killed_child_stops_the_daemon("inspectorkill", "inspector");
+}
+
+/// Nor without the notifier: a notifier that was gone would silence every notice without a word
+/// (M-31).
+#[test]
+fn a_killed_notifier_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_notifier_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
+    killed_child_stops_the_daemon("notifierkill", "notifier");
+}
+
 fn killed_child_stops_the_daemon(name: &str, role: &str) {
     let env = make_store(name, me());
     let mut daemon = spawn(&env);
@@ -134,6 +154,11 @@ fn killed_child_stops_the_daemon(name: &str, role: &str) {
 
 #[test]
 fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
+    // The test process sets up secret memory before `make_store` makes the first key, so no
+    // other test of this binary finds it set up with the defaults.
+    if !common::can_run("a_limit_too_low_for_secret_memory_is_a_clear_startup_error") {
+        return;
+    }
     let env = make_store("memlock", me());
     let out = Command::new("sh")
         .arg("-c")
@@ -166,10 +191,9 @@ fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
 /// seccomp filter that takes away `ptrace` and `process_vm_readv`, and the mount process holds
 /// no capability.
 #[test]
-fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() {
-    if !common::can_run(
-        "the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three",
-    ) {
+fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_five() {
+    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_five")
+    {
         return;
     }
     let env = make_store("nochild", me());
@@ -183,30 +207,64 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
     let started = children(daemon.child.id());
     assert_eq!(
         started.len(),
-        3,
-        "the front started three processes: {started:?}"
+        5,
+        "the front started five processes: {started:?}"
     );
     assert!(
         children(child_as(daemon.child.id(), "key-holder")).is_empty(),
         "the key holder has a child process"
     );
-    for role in ["mount-server", "decider"] {
+    for role in ["mount-server", "decider", "inspector", "notifier"] {
         let pid = child_as(daemon.child.id(), role);
         assert!(children(pid).is_empty(), "the {role} has a child process");
         assert_eq!(status_field(pid, "Seccomp"), "2", "the {role}'s filter");
         assert_eq!(status_field(pid, "NoNewPrivs"), "1", "the {role}");
     }
-    // The decider starts `pkcheck` on demand (A14, F-117): it keeps no inheritable or ambient
-    // capability, so that child is given none (its effective and permitted sets are the unit's
-    // `CAP_SYS_PTRACE`, which `exec` of a program that has no file capability does not pass on).
+    // The decider starts `pkcheck` on demand (A14, F-117) and holds no capability in any set, so
+    // that child is given none; the inspector holds the unit's two (R-160).
     let decider = child_as(daemon.child.id(), "decider");
-    for set in ["CapInh", "CapAmb"] {
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
         assert_eq!(
             status_field(decider, set),
             "0000000000000000",
-            "the decider passes on a capability ({set})"
+            "the decider holds a capability ({set})"
         );
     }
+    // O2: every process, the front and the key holder too, has no_new_privs and a filter, and
+    // the status says what each is bound by.
+    for pid in [daemon.child.id(), child_as(daemon.child.id(), "key-holder")] {
+        assert_eq!(status_field(pid, "Seccomp"), "2", "the filter of {pid}");
+        assert_eq!(
+            status_field(pid, "NoNewPrivs"),
+            "1",
+            "no_new_privs of {pid}"
+        );
+    }
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        let Some(crypthix_api::json::Value::Str(text)) =
+            status.fields.get(&format!("sandbox_{name}"))
+        else {
+            panic!("no sandbox_{name} in the status: {:?}", status.fields);
+        };
+        assert!(
+            text.contains("no_new_privs")
+                && text.contains("seccomp allowlist")
+                && text.contains("landlock"),
+            "{name}: {text}"
+        );
+    }
+    // O5: each process says what its own executable is, and so does the helper's.
+    let Some(crypthix_api::json::Value::Str(binaries)) = status.fields.get("binaries") else {
+        panic!("no binaries in the status: {:?}", status.fields);
+    };
+    for name in ["front", "key_holder", "mount_process", "decider", "helper"] {
+        assert!(
+            binaries.contains(&format!("{name}: ")),
+            "{name}: {binaries}"
+        );
+    }
+    assert!(binaries.contains("owned by root"), "{binaries}");
     let mount_process = child_as(daemon.child.id(), "mount-server");
     for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
         assert_eq!(
@@ -215,6 +273,68 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
             "the mount process holds a capability ({set})"
         );
     }
+}
+
+/// O2: each process sets its sandbox after the setup that needs more and before it reads a byte
+/// of untrusted input or starts a thread (the rules hold for the thread that sets them and what
+/// it starts afterwards). Read from the sources, since the order is the property.
+#[test]
+fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threads() {
+    let before = |source: &str, first: &str, second: &str| {
+        let a = source.find(first).unwrap_or_else(|| panic!("no {first}"));
+        let b = source.find(second).unwrap_or_else(|| panic!("no {second}"));
+        assert!(a < b, "{first} must come before {second}");
+    };
+    let holder = include_str!("../src/holder.rs");
+    let run = holder.split("pub fn run_with").nth(1).expect("run_with");
+    before(run, "startup::begin", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "recv_frame");
+    before(run, "crate::sandbox::settle", "thread::Builder");
+    before(run, "crate::sandbox::settle", "watch_guard(&shared)");
+    let mount = include_str!("../src/mountproc.rs");
+    let run = mount.split("pub fn run(").nth(1).expect("run");
+    before(run, "drop_all_capabilities", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "recv_frame");
+    let decider = include_str!("../src/decider.rs");
+    let run = decider.split("pub fn run(").nth(1).expect("run");
+    before(run, "drop_all_capabilities", "crate::sandbox::settle");
+    before(run, "own_namespaces", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "recv_frame");
+    let inspector = include_str!("../src/inspector.rs");
+    let run = inspector.split("pub fn run(").nth(1).expect("run");
+    before(run, "crate::sandbox::settle", "serve(");
+    let notifier = include_str!("../src/notifier.rs");
+    let run = notifier.split("pub fn run(").nth(1).expect("run");
+    before(run, "drop_all_capabilities", "startup::begin");
+    before(run, "startup::begin", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "read_message(&control)");
+    before(run, "crate::sandbox::settle", "thread::Builder");
+    let front = include_str!("../src/front.rs");
+    let children = front
+        .split("fn start_children(")
+        .nth(1)
+        .expect("start_children");
+    before(
+        children,
+        "start_inspector_and_decider(config)",
+        "start_child(\"key-holder\"",
+    );
+    let pair = front
+        .split("fn start_inspector_and_decider(")
+        .nth(1)
+        .expect("start_inspector_and_decider");
+    before(pair, "start_child(\"inspector\"", "drop_all_capabilities");
+    before(pair, "drop_all_capabilities", "start_child(\"decider\"");
+    before(
+        children,
+        "start_notifier(config)",
+        "start_child(\"key-holder\"",
+    );
+    let run = front.split("pub fn run(").nth(1).expect("run");
+    before(run, "start_children(config)", "front_sandbox(config)");
+    before(run, "bind(&config.socket", "front_sandbox(config)");
+    before(run, "front_sandbox(config)", "start_watchers(");
+    before(run, "front_sandbox(config)", "accept_loop(");
 }
 
 /// A field of `/proc/<pid>/status`.
@@ -454,7 +574,7 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
     let mount_process = code(include_str!("../src/mountproc.rs"));
     assert!(mount_process.contains("crypthix_fs::fuse::{FuseFs, session}"));
     assert!(!mount_process.contains("vault_backend") && !mount_process.contains("crypthix_keys"));
-    // Nor does the decider, which holds `CAP_SYS_PTRACE`: it reaches only the decision's types
+    // Nor does the decider, which holds no capability: it reaches only the decision's types
     // of `crypthix_fs`, and no key.
     let decider = code(include_str!("../src/decider.rs"));
     for word in parser.iter().chain(&[
@@ -479,9 +599,52 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
         )),
         "MAX_WAITING is one fewer than the session's threads"
     );
-    assert!(main.contains("Some(\"decider\") => Some(decider::run)"));
-    assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
-    assert!(main.contains("Some(\"mount-server\") => Some(mountproc::run)"));
+    // Each role runs its own main; only the key holder is given the daemon's processes and the
+    // TPM's name, and only the notifier the CA file of a test build.
+    assert!(main.contains(
+        "Some(\"decider\") => Some(|root, require, _, _, _| decider::run(root, require))"
+    ));
+    assert!(main.contains("Some(\"key-holder\") =>"));
+    assert!(
+        main.contains(
+            "Some(|root, require, peers, tpm, _| holder::run(root, require, peers, tpm))"
+        )
+    );
+    assert!(main.contains(
+        "Some(\"mount-server\") => Some(|root, require, _, _, _| mountproc::run(root, require))"
+    ));
+    assert!(main.contains(
+        "Some(|root, require, _, _, test_ca| notifier::run(&root, require, test_ca.as_deref()))"
+    ));
+}
+
+/// The inspector, started as the front starts it, and its channel after its start reply.
+fn start_inspector(
+    base: &std::path::Path,
+) -> (std::os::unix::net::UnixStream, std::process::Child) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    use crypthix_api::fds::recv_frame;
+    use crypthix_api::internal::{HolderReply, MAX_FRAME};
+
+    let (to_inspector, inspector_end) = UnixStream::pair().expect("pair");
+    let inspector = Command::new(BIN)
+        .args(["inspector", "--store-root"])
+        .arg(base.join("missing-store"))
+        .env_clear()
+        .stdin(Stdio::from(OwnedFd::from(inspector_end)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("starts");
+    to_inspector
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    let (ready, _) = recv_frame(&to_inspector, MAX_FRAME, 0).expect("ready");
+    assert!(HolderReply::decode(&ready).expect("decodes").ok);
+    (to_inspector, inspector)
 }
 
 /// The mount process holds no key and no capability, is non-dumpable, and refuses a mount it
@@ -498,7 +661,9 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     use crypthix_api::request::{ErrorCode, Field};
 
     let base = common::folder("mountproc");
-    // The decider first, with its channel to the mount process, as the front starts it.
+    // The inspector first and the decider after it, with its channel to the mount process, as
+    // the front starts them; the inspector's channel is the decider's first message.
+    let (to_inspector, mut inspector) = start_inspector(&base);
     let (to_decider, decider_end) = UnixStream::pair().expect("pair");
     let mut decider = Command::new(BIN)
         .args(["decider", "--store-root"])
@@ -514,6 +679,8 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
         .expect("timeout");
     let (ready, _) = recv_frame(&to_decider, MAX_FRAME, 0).expect("ready");
     assert!(HolderReply::decode(&ready).expect("decodes").ok);
+    send_frame(&to_decider, b"i", &[to_inspector.as_fd()]).expect("the inspector's channel");
+    drop(to_inspector);
     let (ours, theirs) = UnixStream::pair().expect("pair");
     let mut child = Command::new(BIN)
         .args(["mount-server", "--store-root"])
@@ -587,4 +754,179 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     assert!(status.success(), "{status:?}");
     let status = decider.wait().expect("exits");
     assert!(status.success(), "{status:?}");
+    // The decider's channel to the inspector closed with it, and the inspector leaves too.
+    let status = inspector.wait().expect("exits");
+    assert!(status.success(), "{status:?}");
+}
+
+/// O5: a daemon told to require a sound binary refuses to start from one the user built (the
+/// test binary is owned by whoever runs the tests), and makes no socket.
+#[test]
+fn a_binary_the_user_owns_is_refused_where_binary_integrity_is_required() {
+    if !common::can_run("a_binary_the_user_owns_is_refused_where_binary_integrity_is_required") {
+        return;
+    }
+    if rustix::process::geteuid().is_root() {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: running as root\n");
+        return;
+    }
+    let env = make_store("binreq", me());
+    let output = Command::new(BIN)
+        .args([crypthixd::binary::REQUIRE_BINARY_ARGUMENT, "--store-root"])
+        .arg(&env.root)
+        .arg("--socket")
+        .arg(&env.socket)
+        .output()
+        .expect("runs");
+    assert!(
+        !output.status.success(),
+        "started from a binary the user owns"
+    );
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("not owned by root"), "{text}");
+    assert!(!env.socket.exists(), "a socket was made");
+}
+
+/// O2: where the kernel has the newest Landlock ABI, a daemon told to require it starts, and its
+/// status says Landlock is full for every process.
+#[test]
+fn a_daemon_that_requires_landlock_starts_where_the_kernel_has_it() {
+    if !common::can_run("a_daemon_that_requires_landlock_starts_where_the_kernel_has_it") {
+        return;
+    }
+    if !crypthix_hardening::landlock::available_to_test(
+        "a_daemon_that_requires_landlock_starts_where_the_kernel_has_it",
+        crypthix_hardening::landlock::NEWEST_USED,
+    ) {
+        return;
+    }
+    let env = make_store("llreq", me());
+    let daemon = common::spawn_with(&env, &[crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT]);
+    let mut client = connect(&daemon);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        let Some(crypthix_api::json::Value::Str(text)) =
+            status.fields.get(&format!("sandbox_{name}"))
+        else {
+            panic!("no sandbox_{name}");
+        };
+        assert!(text.contains("landlock full"), "{name}: {text}");
+    }
+    let Some(crypthix_api::json::Value::Str(why)) = status.fields.get("mode_why") else {
+        panic!("no mode_why")
+    };
+    assert!(
+        !why.contains("Landlock"),
+        "a full Landlock was named as a gap: {why}"
+    );
+}
+
+/// The helper's executable is read before the front's sandbox, whose Landlock rules do not reach
+/// it: with a helper that exists, the daemon starts and `status` and the mode name what is wrong
+/// with it. (A read refused by Landlock is an error, not "not installed", so a daemon that read
+/// it afterwards never started on a machine with the helper installed.)
+#[test]
+fn a_daemon_starts_with_a_helper_installed_and_says_what_is_wrong_with_it() {
+    if !common::can_run("a_daemon_starts_with_a_helper_installed_and_says_what_is_wrong_with_it") {
+        return;
+    }
+    if rustix::process::geteuid().is_root() {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: running as root\n");
+        return;
+    }
+    let env = make_store("helperthere", me());
+    // The test binary is the user's own file: a stand-in for a helper nobody should trust.
+    let stand_in = std::env::current_exe().expect("exe");
+    let daemon = common::spawn_with(&env, &["--helper-exe", stand_in.to_str().expect("utf-8")]);
+    let mut client = connect(&daemon);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    let Some(Value::Str(binaries)) = status.fields.get("binaries") else {
+        panic!("no binaries in the status: {:?}", status.fields);
+    };
+    assert!(
+        binaries.contains("helper: ") && !binaries.contains("helper: not installed"),
+        "{binaries}"
+    );
+    let Some(Value::Str(why)) = status.fields.get("mode_why") else {
+        panic!("no mode_why")
+    };
+    assert!(why.contains("not owned by root"), "{why}");
+}
+
+/// O2, M-13: on a kernel with no Landlock a daemon told to require it refuses to start and makes
+/// no socket, and one that is not told runs with a gap its status names.
+#[test]
+fn a_daemon_without_landlock_refuses_when_it_is_required_and_names_the_gap_when_not() {
+    use crypthix_hardening::seccomp::refuse_calls;
+    /// `landlock_create_ruleset`, 444 on every architecture.
+    const LANDLOCK_CREATE_RULESET: std::ffi::c_long = 444;
+    if !common::can_run(
+        "a_daemon_without_landlock_refuses_when_it_is_required_and_names_the_gap_when_not",
+    ) {
+        return;
+    }
+    // The filter takes the Landlock calls away from this thread and from everything it starts,
+    // so the daemon and its children see a kernel without Landlock.
+    let env = make_store("llgone", me());
+    let required = {
+        let (root, socket) = (env.root.clone(), env.socket.clone());
+        std::thread::spawn(move || {
+            refuse_calls(&[LANDLOCK_CREATE_RULESET]).expect("filter");
+            Command::new(BIN)
+                .args([
+                    crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT,
+                    "--store-root",
+                ])
+                .arg(root)
+                .arg("--socket")
+                .arg(socket)
+                .output()
+                .expect("runs")
+        })
+        .join()
+        .expect("thread")
+    };
+    assert!(!required.status.success(), "started without Landlock");
+    let text = String::from_utf8_lossy(&required.stderr);
+    assert!(
+        text.contains("Landlock is required and not available"),
+        "{text}"
+    );
+    assert!(!env.socket.exists(), "a socket was made");
+
+    let daemon = std::thread::spawn({
+        let env_root = env.root.clone();
+        let env_socket = env.socket.clone();
+        move || {
+            refuse_calls(&[LANDLOCK_CREATE_RULESET]).expect("filter");
+            let env = common::Env {
+                root: env_root,
+                socket: env_socket,
+                vault: std::path::PathBuf::new(),
+            };
+            spawn(&env)
+        }
+    })
+    .join()
+    .expect("thread");
+    let mut client = connect(&daemon);
+    let status = client.call(&Request::Status, &[]).expect("answers");
+    for name in ["front", "key_holder", "mount_process", "decider"] {
+        let Some(Value::Str(text)) = status.fields.get(&format!("sandbox_{name}")) else {
+            panic!("no sandbox_{name}");
+        };
+        assert!(text.contains("landlock unavailable"), "{name}: {text}");
+        assert!(text.contains("seccomp"), "{name}: {text}");
+    }
+    let Some(Value::Str(mode)) = status.fields.get("mode") else {
+        panic!("no mode")
+    };
+    let Some(Value::Str(why)) = status.fields.get("mode_why") else {
+        panic!("no mode_why")
+    };
+    assert_eq!(mode, "degraded");
+    assert!(
+        why.contains("Landlock is unavailable for the front"),
+        "{why}"
+    );
 }

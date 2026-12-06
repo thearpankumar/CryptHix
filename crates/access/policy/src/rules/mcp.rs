@@ -63,6 +63,7 @@ pub(super) fn compile_profile(
             class: Some(PathClass::Secret),
             project: None,
             editor_secrets: false,
+            integrity: None,
         })
         .collect())
 }

@@ -179,7 +179,7 @@ pub mod zstd_probe;
 pub use config::Config;
 pub use fallback::Fallback;
 pub(crate) use global::take_key_slot;
-pub use global::{init, status};
+pub use global::{Released, init, release_key_arenas, status};
 pub(crate) use key_slot::KeySlot;
 pub use level::Level;
 pub use lock_budget::WORKING_RESERVE;

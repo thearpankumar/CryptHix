@@ -30,8 +30,8 @@ test("the socket is reached only from the protocol module, which names no answer
   }
   const protocol = read("protocol.ts");
   const list = /const METHODS: readonly string\[\] = \[([^\]]*)\]/.exec(protocol)?.[1] ?? "";
-  assert.equal(list.replaceAll('"', "").replaceAll(" ", ""), "status,log,prompts,agent_feed,mount_status,rules,rotate");
-  for (const word of ["approve", "review", "agent_add", "unlock", "revoke"]) {
+  assert.equal(list.replaceAll('"', "").replaceAll(" ", ""), "status,log,prompts,agent_feed,mount_status,rules,rotate,incident_list,incident_show");
+  for (const word of ["approve", "review", "agent_add", "unlock", "revoke", "incident_close", "rollback"]) {
     assert.ok(!new RegExp(`"${word}"`).test(protocol.replace(/\/\*[\s\S]*?\*\//g, "")), `protocol.ts names ${word}`);
   }
 });
@@ -53,7 +53,7 @@ test("every command in package.json is registered and every registered command i
 });
 
 test("every command that types into a terminal or writes a profile is off in an untrusted workspace", () => {
-  const typing = ["crypthix.approveOnce", "crypthix.approveAlways", "crypthix.revoke", "crypthix.takeBack", "crypthix.editProfile"];
+  const typing = ["crypthix.approveOnce", "crypthix.approveAlways", "crypthix.revoke", "crypthix.takeBack", "crypthix.editProfile", "crypthix.rollbackPreview", "crypthix.rollback", "crypthix.incidentRollbackPreview", "crypthix.incidentRollback", "crypthix.incidentRotate", "crypthix.incidentRevoke", "crypthix.incidentUnfreeze", "crypthix.incidentClose"];
   for (const command of manifest.contributes.commands.filter((c) => typing.includes(c.command))) {
     assert.equal(command.enablement, "isWorkspaceTrusted", command.command);
   }
@@ -76,5 +76,26 @@ test("a prompt answer and a revoke are typed only through the checked command bu
   assert.match(extension, /typeIntoTerminal\(approveCommand\(id, answer\)\)/);
   assert.match(extension, /typeIntoTerminal\(revokeCommand\(index\)\)/);
   assert.match(extension, /typeIntoTerminal\(agentAddCommand\(file\)\)/);
-  assert.equal([...extension.matchAll(/typeIntoTerminal\(/g)].length, 4, "the definition and the three uses");
+  assert.match(extension, /typeIntoTerminal\(rollbackCommand\(dryRun\)\)/);
+  assert.match(extension, /typeIntoTerminal\(incidentCommand\(action, id, options\)\)/);
+  assert.equal([...extension.matchAll(/typeIntoTerminal\(/g)].length, 6, "the definition and the five uses");
+});
+
+test("the rollback buttons only type: the dry run first, and the real one is the command line asking for presence", () => {
+  const extension = read("extension.ts");
+  assert.match(extension, /registerCommand\("crypthix\.rollbackPreview", \(\) => rollback\(true\)\)/);
+  assert.match(extension, /registerCommand\("crypthix\.rollback", \(\) => rollback\(false\)\)/);
+  assert.ok(!/call\(socketPath\(\), "rollback"/.test(extension), "no rollback request from the extension");
+});
+
+test("the incident actions only type, and each is offered on an open incident alone", () => {
+  const extension = read("extension.ts");
+  for (const name of ["incidentRollbackPreview", "incidentRollback", "incidentRotate", "incidentRevoke", "incidentUnfreeze", "incidentUnfreezeVault", "incidentClose"]) {
+    assert.match(extension, new RegExp(`registerCommand\\("crypthix\\.${name}", \\(item\\?: vscode\\.TreeItem\\) => incidentAction\\(item, "`), name);
+    const entry = manifest.contributes.menus["view/item/context"]?.find((m) => m.command === `crypthix.${name}`);
+    assert.match(entry?.when ?? "", /viewItem == incident-open/, name);
+    assert.match(entry?.when ?? "", /isWorkspaceTrusted/, name);
+  }
+  assert.ok(!/call\(socketPath\(\), "incident/.test(extension), "no incident request is sent from a button");
+  assert.equal([...extension.matchAll(/ask\("(incident_[a-z]+)"/g)].map((m) => m[1]).join(","), "incident_show", "the view reads one incident");
 });

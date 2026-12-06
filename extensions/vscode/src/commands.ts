@@ -32,6 +32,34 @@ export function revokeCommand(index: string): string {
   return `crypthix revoke ${index}`;
 }
 
+/**
+ * `crypthix rollback [--dry-run]`: the dry run lists what a rollback would put back and asks for
+ * nothing; the real one is the command line, which shows that list, asks the user to type y and
+ * then asks for presence itself. The default program is the newest anomaly of the log, so no
+ * text of the extension rides along.
+ */
+export function rollbackCommand(dryRun: boolean): string {
+  return `crypthix rollback${dryRun ? " --dry-run" : ""}`;
+}
+
+const INCIDENT_NUMBER = /^[1-9][0-9]{0,14}$/;
+const INCIDENT_ACTIONS: readonly string[] = ["show", "close", "rollback", "rotate", "revoke", "unfreeze"];
+export type IncidentAction = "show" | "close" | "rollback" | "rotate" | "revoke" | "unfreeze";
+
+/**
+ * `crypthix incident <action> <n>` (A15): the one-click actions of the incident view, typed and
+ * never run. The command line shows what it will do and asks the user for presence itself, so
+ * the extension adds no path of its own. `dryRun` is for a rollback only and `wholeVault` for an
+ * unfreeze only (the playbook froze the vault, not a tree).
+ */
+export function incidentCommand(action: IncidentAction, id: string, options: { dryRun?: boolean; wholeVault?: boolean } = {}): string {
+  if (!INCIDENT_ACTIONS.includes(action)) throw new Error("not an incident action");
+  if (!INCIDENT_NUMBER.test(id)) throw new Error("not an incident number");
+  const flag =
+    action === "rollback" && options.dryRun === true ? " --dry-run" : action === "unfreeze" && options.wholeVault === true ? " --whole-vault" : "";
+  return `crypthix incident ${action} ${id}${flag}`;
+}
+
 /** `crypthix agent add '<file>'` for an absolute path that needs no escaping inside single quotes. */
 export function agentAddCommand(file: string): string {
   if (!file.startsWith("/") || file.length > MAX_TEXT || file.includes("'") || CONTROL.test(file)) {

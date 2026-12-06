@@ -135,7 +135,11 @@ mod tests {
             decode(&with(&entries(), -1, bstr(&[8; 33]))).is_ok(),
             "kind 8, a candidate node, is located since v0.25"
         );
-        for kind in [0x07u8, 0x09, 0x00, 0x01] {
+        assert!(
+            decode(&with(&entries(), -1, bstr(&[7; 33]))).is_ok(),
+            "kind 7, a snapshot node, is located since v0.53"
+        );
+        for kind in [0x09u8, 0x00, 0x01] {
             assert_eq!(
                 decode(&with(&entries(), -1, bstr(&[kind; 33]))),
                 schema,

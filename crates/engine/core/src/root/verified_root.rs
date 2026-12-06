@@ -53,6 +53,7 @@ impl VerifiedRoot {
         check_epoch_set(&content, fields)?;
         if let LastAccepted::Root(last) = self.last {
             last.check_keyring_gen(content.keyring_gen)?;
+            last.check_snapshot_lock(&content.snapshot_lock)?;
         }
         Ok(OpenedRoot {
             verified: self,

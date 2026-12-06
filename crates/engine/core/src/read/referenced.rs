@@ -126,6 +126,9 @@ pub fn referenced_shards(
     count_locations(&reader)?;
     count_keys(&reader)?;
     walk_candidates(&reader, root.gc_candidates(), limits.candidate_entries)?;
+    // The snapshot tree's own nodes are shards this root needs; the roots the snapshots name
+    // are walked by whoever retains them (the sweep gives each its own walk, FS-91).
+    reader.snapshot_entries(root.snapshot_set())?;
     walk_files(&reader, signers)?;
     let read = log
         .read
@@ -134,7 +137,7 @@ pub fn referenced_shards(
     Ok(read.clone())
 }
 
-/// A root with a snapshot, erasure-coding or another feature bit this walk does not know
+/// A root with the erasure-coding bit or another feature bit this walk does not know
 /// references packs it cannot find, so the walk fails closed (FS-91, FS-21).
 fn check_features(features: Features) -> Result<(), FormatError> {
     features.check_write(Features::KNOWN)
@@ -309,11 +312,12 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_refuses_a_root_with_the_snapshot_bit_or_an_unknown_incompatible_bit() {
-        // A snapshot root references packs this walk does not know how to find: refusing is the
-        // only safe answer, since the sweep would otherwise delete what a snapshot needs.
+    fn the_walk_accepts_the_snapshot_bit_and_refuses_the_erasure_bit_and_an_unknown_incompatible_bit()
+     {
+        // The walk reaches the snapshot tree, and the sweep keeps the roots the snapshots name
+        // (`RootSource::pinned`), so the bit no longer makes it refuse.
         let snapshots = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
-        assert_eq!(check_features(snapshots), Err(FormatError::Feature));
+        assert_eq!(check_features(snapshots), Ok(()));
         let erasure = Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0);
         assert_eq!(check_features(erasure), Err(FormatError::Feature));
         let multi = Features::new(0, 0, 1 << Features::INCOMPAT_MULTI_WRITER);

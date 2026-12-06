@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::fmt::Write;
+use std::ops::ControlFlow;
 
 use crypthix_core::root::{DeviceSetEntry, DeviceStatus, VerifiedCertificate, VerifiedDeviceSet};
 use crypthix_core::write::{CommitFacts, CommitLog};
@@ -329,10 +330,23 @@ impl LogReport {
 
 /// Walks the whole chain as [`verify_log`] checks it and calls `visit` with each entry, newest
 /// first.
-fn walk_chain(
+pub(crate) fn walk_chain(
     backend: &dyn Backend,
     opened: &Opened,
     visit: &mut dyn FnMut(&crypthix_log::Entry),
+) -> Result<(crypthix_log::ChainReport, LogHead), VaultError> {
+    walk_chain_until(backend, opened, &mut |entry| {
+        visit(entry);
+        ControlFlow::Continue(())
+    })
+}
+
+/// As [`walk_chain`], but the walk stops when `visit` breaks: the entries from the head to the
+/// one it broke at are verified and linked to the signed head, and nothing below is read.
+pub(crate) fn walk_chain_until(
+    backend: &dyn Backend,
+    opened: &Opened,
+    visit: &mut dyn FnMut(&crypthix_log::Entry) -> ControlFlow<()>,
 ) -> Result<(crypthix_log::ChainReport, LogHead), VaultError> {
     if opened.log_tail.is_none() {
         return Err(VaultError::Failed(
@@ -360,7 +374,7 @@ fn walk_chain(
     );
     let seen = opened.state.as_ref().and_then(|state| state.last_log);
     let report = log
-        .verify_chain(head, seen, visit)
+        .verify_chain_until(head, seen, visit)
         .map_err(|error| VaultError::Damage(format!("genome log: {error}")))?;
     Ok((report, head))
 }
@@ -457,6 +471,110 @@ pub fn latest_taint(
             )
         {
             newest = record.taint;
+        }
+    })?;
+    Ok(newest)
+}
+
+/// The hash of the accepted `guard.toml` the log names (A8): the text hash of the newest approval
+/// whose action is a guard settings change, after a check of the whole chain. `None`: no change
+/// was ever made, so the safe defaults hold; `Some(None)`: the newest change went back to the
+/// defaults. A policy change (kind 15) or another protected action is never read for it.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_guard_settings(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+    latest_settings_hash(
+        backend,
+        opened,
+        crypthix_log::ProtectedAction::GuardSettings,
+    )
+}
+
+/// The hash the newest approval of the notice destinations names (M4, M-163), as
+/// [`latest_guard_settings`] reads the guard's: `None` is a log that never named a list, and no
+/// other action is ever read for it. A change that removes the last destination names the hash
+/// of an empty list, never no hash, so `Some(None)` is not written by the daemon.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_notify_settings(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+    latest_settings_hash(backend, opened, crypthix_log::ProtectedAction::NotifyConfig)
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the same three answers as the public readers: never named, named none, a hash"
+)]
+fn latest_settings_hash(
+    backend: &dyn Backend,
+    opened: &Opened,
+    action: crypthix_log::ProtectedAction,
+) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+    let mut newest: Option<Option<[u8; 32]>> = None;
+    // The walk stops at the newest match: the entries from the head to it are checked and linked
+    // to the signed head, and no older segment is read (a request that anyone admitted can repeat
+    // must not cost a walk of the whole log).
+    walk_chain_until(backend, opened, &mut |entry| {
+        if entry.kind != crypthix_log::KIND_APPROVAL {
+            return ControlFlow::Continue(());
+        }
+        match crypthix_log::AdminRecord::decode(&entry.details) {
+            Ok(record) if record.action == action => {
+                newest = Some(record.policy);
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    })?;
+    Ok(newest)
+}
+
+/// The newest set of canaries the log names (kind 8, subtype 2), if any.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_canaries(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<crypthix_log::CanarySet>, VaultError> {
+    let mut newest: Option<crypthix_log::CanarySet> = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if newest.is_none()
+            && entry.kind == crypthix_log::KIND_GUARD_ALERT
+            && let Ok(set) = crypthix_log::CanarySet::decode(&entry.details)
+        {
+            newest = Some(set);
+        }
+    })?;
+    Ok(newest)
+}
+
+/// The newest guard state the log names (kind 8, subtype 3), if any.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_guard_state(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<crypthix_log::GuardState>, VaultError> {
+    let mut newest: Option<crypthix_log::GuardState> = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if newest.is_none()
+            && entry.kind == crypthix_log::KIND_GUARD_ALERT
+            && let Ok(state) = crypthix_log::GuardState::decode(&entry.details)
+        {
+            newest = Some(state);
         }
     })?;
     Ok(newest)

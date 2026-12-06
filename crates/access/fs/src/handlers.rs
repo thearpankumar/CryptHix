@@ -539,6 +539,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
                 ino,
                 write,
                 opener: *caller,
+                run: None,
             },
         );
         Ok(Opened { fh, direct_io })

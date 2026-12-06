@@ -263,6 +263,8 @@ fn build(candidates: Option<&[CandidateEntry]>) -> World {
             keyring_gen: KeyringGen::try_new(1).expect("non-zero"),
             gc_candidates: None,
             log_head: None,
+            snapshot_set: None,
+            snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
             device_names: Vec::new(),
             superseded_share_sets: Vec::new(),
         },

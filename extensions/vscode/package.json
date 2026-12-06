@@ -53,6 +53,10 @@
         {
           "id": "crypthix.blocked",
           "name": "CryptHix: blocked access"
+        },
+        {
+          "id": "crypthix.incidents",
+          "name": "CryptHix: incidents"
         }
       ]
     },
@@ -89,6 +93,51 @@
       {
         "command": "crypthix.rotateNow",
         "title": "CryptHix: Rotate now"
+      },
+      {
+        "command": "crypthix.rollbackPreview",
+        "title": "CryptHix: After an attack, list what a rollback would put back (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.rollback",
+        "title": "CryptHix: After an attack, roll back (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentRollbackPreview",
+        "title": "CryptHix Incident: list what a rollback would put back (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentRollback",
+        "title": "CryptHix Incident: roll back (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentRotate",
+        "title": "CryptHix Incident: rotate the vault keys (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentRevoke",
+        "title": "CryptHix Incident: take back the approvals of the incident's program (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentUnfreeze",
+        "title": "CryptHix Incident: lift the freeze (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentUnfreezeVault",
+        "title": "CryptHix Incident: lift the freeze of the whole vault (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentClose",
+        "title": "CryptHix Incident: close and write the report (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
       }
     ],
     "menus": {
@@ -112,6 +161,41 @@
           "command": "crypthix.takeBack",
           "when": "view == crypthix.rules && viewItem == rule && isWorkspaceTrusted",
           "group": "inline@1"
+        },
+        {
+          "command": "crypthix.incidentRollbackPreview",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentRollback",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentRotate",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentRevoke",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentUnfreeze",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentUnfreezeVault",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentClose",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
         }
       ],
       "view/title": [
@@ -128,6 +212,16 @@
         {
           "command": "crypthix.rotateNow",
           "when": "view == crypthix.status",
+          "group": "1_actions"
+        },
+        {
+          "command": "crypthix.rollbackPreview",
+          "when": "view == crypthix.status && isWorkspaceTrusted",
+          "group": "1_actions"
+        },
+        {
+          "command": "crypthix.rollback",
+          "when": "view == crypthix.status && isWorkspaceTrusted",
           "group": "1_actions"
         }
       ],
@@ -146,6 +240,34 @@
         },
         {
           "command": "crypthix.takeBack",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentRollbackPreview",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentRollback",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentRotate",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentRevoke",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentUnfreeze",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentUnfreezeVault",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentClose",
           "when": "false"
         }
       ]

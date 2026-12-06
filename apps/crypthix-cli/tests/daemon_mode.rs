@@ -39,7 +39,9 @@ fn can_run(test: &str) -> bool {
 }
 
 /// Builds `crypthixd` (the daemon is another package, so its binary is not built for these
-/// tests) and returns its path.
+/// tests) and returns its path. It is built with the daemon's own test feature: the daemon's tests
+/// share this file in the target folder when a whole workspace is tested, and a build without
+/// the feature would replace the binary that they need.
 fn daemon_binary() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -50,7 +52,14 @@ fn daemon_binary() -> &'static Path {
             .expect("target dir");
         let profile_dir = target.join(if release { "release" } else { "debug" });
         let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "-p", "crypthixd", "--offline"]);
+        build.args([
+            "build",
+            "-p",
+            "crypthixd",
+            "--features",
+            "test-tls",
+            "--offline",
+        ]);
         if release {
             build.arg("--release");
         }
@@ -215,6 +224,25 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
         "{}",
         text(&status)
     );
+    // O2, O5: each process's sandbox and each executable are shown (M-77, M-78).
+    for name in [
+        "front",
+        "key_holder",
+        "mount_process",
+        "decider",
+        "notifier",
+    ] {
+        assert!(
+            text(&status).contains(&format!("sandbox {name}: no_new_privs, ")),
+            "{name}: {}",
+            text(&status)
+        );
+    }
+    assert!(
+        text(&status).contains("binaries: front: ") && text(&status).contains("helper: "),
+        "{}",
+        text(&status)
+    );
     let source = work.join("in.txt");
     std::fs::write(&source, b"through the daemon").expect("source");
     let src = source.to_str().expect("utf8");
@@ -232,7 +260,9 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
     assert!(!unlocked.err.contains(PASSPHRASE) && !text(&unlocked).contains(PASSPHRASE));
     let put = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
     assert_eq!(put.code, 0, "{}", put.err);
-    assert!(text(&put).contains("committed root 2"), "{}", text(&put));
+    // Root 2 is the snapshot the key holder took when the vault was unlocked (E11), root 3 the
+    // start of learning mode (A16); the canaries wait for enough real files to imitate (A6).
+    assert!(text(&put).contains("committed root 4"), "{}", text(&put));
     // Nothing waits for an answer, and an answer to a prompt that is not there is refused.
     let none = cli(&store, &daemon.socket, &["prompts"], "");
     assert_eq!(none.code, 0, "{}", none.err);
@@ -383,4 +413,258 @@ fn a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error_and_never_a_sile
         &common::pass(),
     );
     assert_eq!(direct.code, 0, "{}", direct.err);
+}
+
+#[test]
+fn snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphrase() {
+    if !can_run("snapshots_go_through_the_daemon_and_a_whole_vault_restore_needs_the_passphrase") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-snap");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-snap-unused-store");
+    let work = target_dir("cli-snap-work");
+    let source = work.join("in.txt");
+    let src = source.to_str().expect("utf8");
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    std::fs::write(&source, b"one").expect("source");
+    assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
+    // The key holder took one snapshot at the unlock; this is the second. The start of learning
+    // mode is a root of its own (A16), so the put made root 4 and the snapshot is of it.
+    let made = cli(&store, &daemon.socket, &["snapshot", "create"], "");
+    assert_eq!(made.code, 0, "{}", made.err);
+    assert_eq!(text(&made), "snapshot 2 of root 4\n");
+    let listed = cli(&store, &daemon.socket, &["snapshot", "list"], "");
+    assert_eq!(listed.code, 0, "{}", listed.err);
+    assert_eq!(text(&listed).lines().count(), 2, "{}", text(&listed));
+    std::fs::write(&source, b"two").expect("source");
+    assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
+    let restored = cli(&store, &daemon.socket, &["restore", "a", "--at", "2"], "");
+    assert_eq!(restored.code, 0, "{}", restored.err);
+    assert!(
+        text(&restored).starts_with("restored a from snapshot 2: 1 change"),
+        "{}",
+        text(&restored)
+    );
+    let out = work.join("out.txt");
+    let got = cli(
+        &store,
+        &daemon.socket,
+        &["get", "a", out.to_str().expect("utf8")],
+        "",
+    );
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert_eq!(std::fs::read(&out).expect("read"), b"one");
+    // A whole-vault restore goes through the daemon with presence: a wrong passphrase is
+    // refused and changes nothing; the right one restores and keeps the tree as a pin.
+    std::fs::write(&source, b"two").expect("source");
+    assert_eq!(cli(&store, &daemon.socket, &["put", src, "a"], "").code, 0);
+    let denied = cli(
+        &store,
+        &daemon.socket,
+        &["restore", "--all", "--at", "2"],
+        "not the passphrase at all",
+    );
+    assert_eq!(denied.code, 1, "{}", denied.err);
+    let whole = cli(
+        &store,
+        &daemon.socket,
+        &["restore", "--all", "--at", "2"],
+        &common::pass(),
+    );
+    assert_eq!(whole.code, 0, "{}", whole.err);
+    assert!(
+        text(&whole).starts_with("restored the whole vault from snapshot 2: 1 change"),
+        "{}",
+        text(&whole)
+    );
+    assert!(
+        text(&whole).contains("kept as pinned snapshot"),
+        "{}",
+        text(&whole)
+    );
+    let got = cli(
+        &store,
+        &daemon.socket,
+        &["get", "a", out.to_str().expect("utf8"), "--force"],
+        "",
+    );
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert_eq!(std::fs::read(&out).expect("read"), b"one");
+}
+
+#[test]
+fn a_delete_waits_through_the_daemon_with_the_passphrase_and_a_cancel_removes_it() {
+    if !can_run("a_delete_waits_through_the_daemon_with_the_passphrase_and_a_cancel_removes_it") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-lock");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-lock-unused-store");
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    // The key holder took snapshot 1 at the unlock. A wrong passphrase asks for nothing.
+    let denied = cli(
+        &store,
+        &daemon.socket,
+        &["snapshot", "delete", "1"],
+        "not the passphrase at all",
+    );
+    assert_eq!(denied.code, 1, "{}", denied.err);
+    let none = cli(&store, &daemon.socket, &["snapshot", "pending"], "");
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert!(
+        text(&none).starts_with("no change is pending"),
+        "{}",
+        text(&none)
+    );
+    let asked = cli(
+        &store,
+        &daemon.socket,
+        &["snapshot", "delete", "1"],
+        &common::pass(),
+    );
+    assert_eq!(asked.code, 0, "{}", asked.err);
+    // The change waits, and the snapshot is still listed.
+    let pending = cli(&store, &daemon.socket, &["snapshot", "pending"], "");
+    assert_eq!(pending.code, 0, "{}", pending.err);
+    assert!(
+        text(&pending).starts_with("1: delete snapshot 1"),
+        "{}",
+        text(&pending)
+    );
+    assert!(text(&cli(&store, &daemon.socket, &["snapshot", "list"], "")).contains("snapshot 1 "));
+    // A cancel needs no passphrase, and a second one is refused.
+    let cancelled = cli(&store, &daemon.socket, &["snapshot", "cancel", "1"], "");
+    assert_eq!(cancelled.code, 0, "{}", cancelled.err);
+    assert_eq!(
+        cli(&store, &daemon.socket, &["snapshot", "cancel", "1"], "").code,
+        1
+    );
+    let pending = cli(&store, &daemon.socket, &["snapshot", "pending"], "");
+    assert!(
+        text(&pending).starts_with("no change is pending"),
+        "{}",
+        text(&pending)
+    );
+}
+
+#[test]
+fn guard_status_and_canaries_go_through_the_daemon_and_the_canaries_wait_for_real_files() {
+    // The planner makes 4 to 24; the log names at most 32.
+    const MOST: u64 = 24;
+    if !can_run("guard_status_and_canaries_go_through_the_daemon") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-guard");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-guard-unused");
+    let work = target_dir("cli-guard-work");
+    let count = |args: &[&str]| -> u64 {
+        let run = cli(&store, &daemon.socket, args, "");
+        assert_eq!(run.code, 0, "{}", run.err);
+        text(&run)
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{}", text(&run)))
+    };
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    // A vault with no files has no canaries: the planner would have nothing to imitate.
+    assert_eq!(count(&["guard", "canaries"]), 0);
+    for n in 0..crypthix_vault::canary::MIN_REAL_FILES {
+        let source = work.join(format!("f{n}.txt"));
+        std::fs::write(&source, vec![b'a'; 100 + n * 31]).expect("source");
+        let put = cli(
+            &store,
+            &daemon.socket,
+            &[
+                "put",
+                source.to_str().expect("utf8"),
+                &format!("src/f{n}.txt"),
+            ],
+            "",
+        );
+        assert_eq!(put.code, 0, "{}", put.err);
+    }
+    // The key holder places them soon after the files that make a sample (it asks again at most
+    // every few seconds), and tells the decider.
+    let mut canaries = 0;
+    for _ in 0..80 {
+        canaries = count(&["guard", "canaries"]);
+        if canaries > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!((4..=MOST).contains(&canaries), "{canaries} canaries");
+    let status = cli(&store, &daemon.socket, &["guard", "status"], "");
+    assert_eq!(status.code, 0, "{}", status.err);
+    assert_eq!(
+        text(&status),
+        format!(
+            "canaries watched: {canaries}\nalerts raised: 0\nalerts held back by the rate bound: \
+             0\nprograms with a score: 0\nplaybook: nothing frozen, throttled or in a quiet period\n"
+        )
+    );
+    // Counts only: nothing of a path or a hash is in the answer.
+    assert!(!text(&status).contains("env") && !text(&status).contains("ssh"));
+}
+
+#[test]
+fn guard_learning_shows_the_state_and_guard_except_asks_for_the_passphrase() {
+    if !can_run("guard_learning_shows_the_state_and_guard_except_asks_for_the_passphrase") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon-learn");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-learning-unused");
+    assert_eq!(
+        cli(&store, &daemon.socket, &["unlock"], &common::pass()).code,
+        0
+    );
+    // The first unlock starts the week of learning; the owner thread tells the decider just after
+    // it answers, so ask until the state is there.
+    let mut shown = String::new();
+    for _ in 0..80 {
+        let run = cli(&store, &daemon.socket, &["guard", "learning"], "");
+        assert_eq!(run.code, 0, "{}", run.err);
+        shown = text(&run);
+        if shown.contains("alert-only") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(shown.contains("learning mode: alert-only"), "{shown}");
+    assert!(shown.contains("exceptions: 0"), "{shown}");
+    let hash = "5a".repeat(32);
+    // A wrong passphrase is refused and holds nothing.
+    let wrong = cli(
+        &store,
+        &daemon.socket,
+        &["guard", "except", &hash],
+        "not the passphrase",
+    );
+    assert_ne!(wrong.code, 0);
+    let right = cli(
+        &store,
+        &daemon.socket,
+        &["guard", "except", &hash],
+        &common::pass(),
+    );
+    assert_eq!(right.code, 0, "{}", right.err);
+    assert!(
+        text(&right).contains("never excuses a canary touch (1 held)"),
+        "{}",
+        text(&right)
+    );
+    let after = cli(&store, &daemon.socket, &["guard", "learning"], "");
+    assert!(text(&after).contains("exceptions: 1"), "{}", text(&after));
 }

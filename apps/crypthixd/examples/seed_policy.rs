@@ -73,6 +73,9 @@ fn run(vault: &Path, file: &Path) -> Result<(), String> {
         policy: Some(policy_hash(&text)),
         previous_policy: None,
         taint: None,
+        snapshot_seq: None,
+        windows: None,
+        pending_id: None,
     };
     let details = record.encode().map_err(|_| "the record is not valid")?;
     let now = std::time::SystemTime::now()

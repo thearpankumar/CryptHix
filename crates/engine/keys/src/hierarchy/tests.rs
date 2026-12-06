@@ -823,3 +823,69 @@ fn a_root_rotation_makes_a_new_log_key() {
     );
     assert!(rotated.unlocked.log_key.is_some());
 }
+
+/// M-154: a store that also holds a TPM slot still opens with the passphrase and the recovery
+/// text, and a wrong passphrase is `Decrypt`, whatever order the slot files come in.
+#[cfg(feature = "tpm")]
+#[test]
+fn a_tpm_slot_in_the_store_touches_no_other_way_in() {
+    use crate::tpm::fake::FakeTpm;
+    use crate::tpm::{
+        PcrSelection, RecoveryProof, SingleFactorConsent, TpmSlotParams, seal_tpm_slot,
+    };
+
+    let backend = MemoryBackend::new();
+    let (vault, pass) = made(&backend);
+    let id = vault.unlocked.vault_id;
+    let root_key = vault.unlocked.root.root_key(&id).expect("root key");
+    let proof = RecoveryProof::confirm(&sheet(&vault), &id, &vault.unlocked.root).expect("proof");
+    let pcrs = PcrSelection::new(&[4, 7]).expect("pcrs");
+    let mut tpm = FakeTpm::new();
+    // The TPM slot file must sort after the passphrase slot's, where the old loop kept its error
+    // instead of the passphrase slot's: slot IDs are random, so draw until it does.
+    let mut tpm_slot = None;
+    for _ in 0..64 {
+        let (slot_id, file) = seal_tpm_slot(
+            &mut tpm,
+            &TpmSlotParams {
+                vault_id: &id,
+                share_set_id: ShareSetId::try_from_bytes([3; 16]).expect("id"),
+                share_set_version: ShareSetVersion::try_new(1).expect("version"),
+                x: NonZeroU8::new(1).expect("x"),
+                share_count: 2,
+                secret: &vault.unlocked.root,
+                root_key: &root_key,
+                pcrs: &pcrs,
+                pin: None,
+                proof: &proof,
+                consent: Some(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault()),
+            },
+        )
+        .expect("enrols");
+        if StoreKey::Slot(slot_id) > StoreKey::Slot(vault.slot_id) {
+            tpm_slot = Some((slot_id, file));
+            break;
+        }
+    }
+    let (slot_id, file) = tpm_slot.expect("a slot id that sorts last, within 64 draws");
+    let _put = backend
+        .put(&StoreKey::Slot(slot_id), &file, PutMode::IfAbsent)
+        .expect("put");
+    let by_pass = open(&backend, &vault, &Credential::Passphrase(&pass)).expect("passphrase");
+    assert_eq!(by_pass.opened_slot, Some((vault.slot_id, fast_params())));
+    assert!(open(&backend, &vault, &Credential::Recovery(&sheet(&vault))).is_ok());
+    let wrong = passphrase("correct horse battery stapl");
+    assert_eq!(
+        open(&backend, &vault, &Credential::Passphrase(&wrong)).map(|_| ()),
+        format(FormatError::Decrypt),
+        "the TPM slot's file is not the error of a wrong passphrase"
+    );
+    // Only a TPM slot in the store: no passphrase slot to try.
+    let only_tpm = damaged(&backend, |files| {
+        files.remove(&StoreKey::Slot(vault.slot_id));
+    });
+    assert_eq!(
+        open(&only_tpm, &vault, &Credential::Passphrase(&pass)).map(|_| ()),
+        format(FormatError::MissingKey)
+    );
+}

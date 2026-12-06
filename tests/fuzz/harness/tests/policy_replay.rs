@@ -13,6 +13,9 @@ const ENVIRON: u8 = 3;
 const CMDLINE: u8 = 4;
 const EXE_PATH: u8 = 5;
 const SEARCH_PATH: u8 = 6;
+const SWAPS: u8 = 10;
+const VIM: u8 = 11;
+const EMACS: u8 = 12;
 
 fn proc_input(parser: u8, body: &[u8]) -> Vec<u8> {
     [&[parser][..], body].concat()
@@ -33,6 +36,10 @@ fn policy_texts_at_their_limits() {
         text.truncate((1 << 20) - 1 + extra);
         text.push('\n');
         text
+    };
+    let shadows = |count: usize| {
+        let items: Vec<String> = (0..count).map(|n| format!("\"{{}}.x{n}\"")).collect();
+        format!("version = 1\nshadow = [{}]\n", items.join(", "))
     };
     let list = |count: usize| {
         let items: Vec<String> = (0..count).map(|n| format!("\"/usr/bin/p{n}\"")).collect();
@@ -122,6 +129,15 @@ fn policy_texts_at_their_limits() {
         b"version = 1\n\xff".to_vec(),
         rules(4096).into_bytes(),
         rules(4097).into_bytes(),
+        shadows(64).into_bytes(),
+        shadows(65).into_bytes(),
+        b"version = 1\nshadow = [\".{}.mine\", \".history/{}.old\"]\n".to_vec(),
+        b"version = 1\nshadow = [\"{}\"]\n".to_vec(),
+        b"version = 1\nshadow = [\"a/b/{}\"]\n".to_vec(),
+        b"version = 1\nshadow = [\"{}{}\"]\n".to_vec(),
+        b"version = 1\nshadow = \".{}.x\"\n".to_vec(),
+        format!("version = 1\nshadow = [\"{}{{}}\"]\n", "a".repeat(128)).into_bytes(),
+        format!("version = 1\nshadow = [\"{}{{}}\"]\n", "a".repeat(129)).into_bytes(),
         list(64).into_bytes(),
         list(65).into_bytes(),
         padded(0).into_bytes(),
@@ -226,6 +242,35 @@ fn proc_texts_at_their_limits() {
         proc_input(SEARCH_PATH, b"/usr/bin:bin:/a/../b:/a/./b:"),
         proc_input(SEARCH_PATH, b"/usr/bin\0PATH=/x"),
     ];
+    // The swap table at its limit of areas and one over, and with broken lines among them.
+    let area = "/dev/sdb1 partition 1 0 -2\n";
+    for count in [0, 1, 31, 32, 33, 1000] {
+        inputs.push(proc_input(SWAPS, area.repeat(count).as_bytes()));
+    }
+    inputs.push(proc_input(
+        SWAPS,
+        b"Filename Type Size\n/dev/x file notanumber 0 0\n\0\xff",
+    ));
+    // Editor scripts: each option set outside the folder, set inside it, in a comment, repeated,
+    // with the value cut off, and a line far longer than any real one.
+    for script in [
+        &b"set directory=/tmp\nset backupdir=~/b udir=/u\n"[..],
+        b"set dir=. bdir=./b udir=.\n\" set directory=/x\n",
+        b"set directory\nset directory=\nset dir+=",
+        b"vim.opt.directory = \"/tmp\"\n-- vim.opt.undodir = \"/x\"\n",
+        b"\xff\xfe set directory=\xc3",
+    ] {
+        inputs.push(proc_input(VIM, script));
+        inputs.push(proc_input(EMACS, script));
+    }
+    inputs.push(proc_input(
+        VIM,
+        "set directory=/x ".repeat(100_000).as_bytes(),
+    ));
+    inputs.push(proc_input(
+        EMACS,
+        b"(setq backup-directory-alist 1)\n; (setq auto-save-file-name-transforms 2)\n",
+    ));
     // 64 folders, the most a search path may have, and 65.
     for count in [1, 63, 64, 65, 1000] {
         inputs.push(proc_input(

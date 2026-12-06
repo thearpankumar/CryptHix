@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 41] = [
+const FUZZ_TARGETS: [FuzzTarget; 52] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -75,12 +75,55 @@ const FUZZ_TARGETS: [FuzzTarget; 41] = [
         max_len: DEFAULT_MAX_LEN,
     },
     FuzzTarget {
+        name: "logind_message",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
         name: "helper_request",
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
     },
     FuzzTarget {
         name: "admin_details",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "guard_text",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "guard_answer",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "notice_decode",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "notifier_link",
+        dictionary: None,
+        // Frames of at most 24 KiB; a seed one over is for the limit.
+        max_len: 32 * 1024,
+    },
+    FuzzTarget {
+        name: "webhook_text",
+        dictionary: None,
+        // A URL is at most 2,048 bytes and a status line 8,192; a seed one over each is for the limit.
+        max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "inspector_request",
+        dictionary: None,
+        // A request is five bytes; a seed of 64 is for the length.
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "verity_text",
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
     },
@@ -235,6 +278,25 @@ const FUZZ_TARGETS: [FuzzTarget; 41] = [
         dictionary: None,
         // An entry may be 8,192 bytes, and the seeds of its cap are a little more than that.
         max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "snapshot_lock",
+        dictionary: None,
+        // A lock of 64 pending changes and 64 holds is about 6 KiB, and a seed one over it a
+        // little more.
+        max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "snapshot_open",
+        dictionary: None,
+        // A record file over its 4,096-byte limit is a seed, with the mode byte in front.
+        max_len: 8 * 1024,
+    },
+    FuzzTarget {
+        name: "guard_toml",
+        dictionary: None,
+        // A file is at most 4,096 bytes; a seed one over it is for the limit's own branch.
+        max_len: 8 * 1024,
     },
     FuzzTarget {
         name: "policy_toml",

@@ -8,6 +8,7 @@ use crate::index::{IndexEntry, IndexRoot};
 use crate::read::VaultReader;
 use crate::table::{
     BlobRef, CandidateEntry, IndirectSource, KeyEntry, LocatedRef, LocationEntry, PackRecord,
+    SnapshotEntry,
 };
 use crate::tree::change_feed::MapFeed;
 use crate::tree::{
@@ -133,6 +134,27 @@ impl VaultReader<'_> {
             &self.table,
         );
         let mut tree = TreeReader::<CandidateEntry, _, _>::new(root, self.ring, source)?;
+        reseal(&mut tree, place, split, Ok)
+    }
+
+    /// The snapshot tree again, entry for entry.
+    pub(crate) fn reseal_snapshots<P>(
+        &self,
+        root: TreeRoot<BlobRef>,
+        place: P,
+        split: &SplitKey,
+    ) -> Result<TreeRoot<BlobRef>, RebuildError>
+    where
+        P: NodePlacer<Ref = BlobRef>,
+    {
+        let mut locations = self.location_tree()?;
+        let source = IndirectSource::new(
+            self.packs(),
+            MetaKind::Snapshot,
+            &mut locations,
+            &self.table,
+        );
+        let mut tree = TreeReader::<SnapshotEntry, _, _>::new(root, self.ring, source)?;
         reseal(&mut tree, place, split, Ok)
     }
 

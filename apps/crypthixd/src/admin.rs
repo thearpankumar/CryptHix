@@ -12,21 +12,29 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, Prepared, PromptRecord};
+use crypthix_api::admin_channel::{
+    AdminAsk, AdminReply, Answer, ApiTouch, Prepared, ProcessCheck, PromptRecord,
+};
 use crypthix_api::presence::PolkitCheck;
+use crypthix_hardening::bpf::exec_check::RecordVerdict;
+use crypthix_hardening::bpf::layout::KIND_DAEMON;
+use crypthix_hardening::bpf::telemetry::Snapshot;
+
 use crypthix_policy::agent::ScopeError;
 use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
 use crypthix_policy::rules::{
     ChangeKind, Policy, ProgramKind, add_agent_profiles, add_always_rule, classify_change,
-    launch_is_untrusted, policy_hash, revoke_rule, standing_rules,
+    launch_is_untrusted, policy_hash, revoke_rule, standing_rules, withdraw_program,
 };
 
 use crate::policy::PolicyDecision;
 use crate::polkit::{PKCHECK, Pkcheck, PolkitJobs};
 use crate::prompts::PromptState;
+use crypthix_guard::{Subject as GuardSubject, Touch};
 
 /// The code of a write in a prompt ([`crate::policy`]'s operation codes).
 const WRITE_CODE: u8 = 6;
@@ -47,6 +55,19 @@ pub trait Approvers: Send + Sync {
     /// terminal emulator). A shell, an interpreter, an editor and anything the user can write
     /// are not; one that cannot be read is not.
     fn long_lived(&self, pid: u32, start_ticks: u64) -> bool;
+
+    /// What is read of process `pid`, if it is a process of user `uid`, whether or not it may
+    /// answer prompts: the guard counts what any program does. The default reads nothing.
+    fn resolve(&self, _pid: u32, _uid: u32) -> Option<ProcessIdentity> {
+        None
+    }
+
+    /// The programs an emergency never withdraws the approvals of: the installed command line
+    /// the user answers with and the daemon itself (A8). The default has none; every program
+    /// that answered as an approver is kept apart from this.
+    fn protected(&self) -> Vec<[u8; 32]> {
+        Vec::new()
+    }
 }
 
 /// One process of an answerer's family, named so that a reused ID is another process.
@@ -98,9 +119,15 @@ impl ProcApprovers {
     ///
     /// A text when they cannot be read.
     pub fn new() -> Result<Self, String> {
-        Resolver::new()
+        // The helper's exec-time record of an approver or a daemon process corroborates what is
+        // read from `/proc` (M-20); a helper that is not there leaves the identity degraded.
+        crate::inspector::resolver()
+            .map(|r| {
+                r.with_exec_records(Arc::new(crypthix_fs::guard_client::HelperRecords::new(
+                    crate::holder::HELPER_SOCKET,
+                )))
+            })
             .map(|r| Self(Mutex::new(r)))
-            .map_err(|e| format!("the caller's identity cannot be read: {e}"))
     }
 }
 
@@ -130,7 +157,62 @@ fn is_approver(
         && name == b"crypthix"
 }
 
+/// What the helper's exec-time record says of a process that should be one of the daemon's
+/// (M-20, R-133): the resolver read it through the process's own pinned descriptors and
+/// compared it with the file the process runs, so a record that is not there, is older than the
+/// process, names another file, or is a record of some other program is not a daemon process
+/// the kernel saw start. `None` is a process that could not be read.
+fn daemon_check(found: Option<&ProcessIdentity>) -> ProcessCheck {
+    let Some(identity) = found else {
+        return ProcessCheck::Unreadable;
+    };
+    match identity.exec_record {
+        RecordVerdict::Verified { kind } if kind == u32::from(KIND_DAEMON) => {
+            ProcessCheck::Verified
+        }
+        RecordVerdict::Verified { .. } => ProcessCheck::Foreign,
+        RecordVerdict::Missing => ProcessCheck::Missing,
+        RecordVerdict::Stale => ProcessCheck::Stale,
+        RecordVerdict::Mismatch => ProcessCheck::Mismatch,
+        // Told as it is, and also what a verdict this build does not know is: the process is
+        // not shown to be the daemon's.
+        _ => ProcessCheck::Unavailable,
+    }
+}
+
+/// The code a level has on the admin channel: every level named, so a new one does not compile
+/// until the channel says what it is.
+fn level_code(level: crypthix_guard::playbook::Level) -> u8 {
+    use crypthix_api::admin_channel::ScopeLine;
+    use crypthix_guard::playbook::Level;
+    match level {
+        Level::Alert => ScopeLine::ALERT,
+        Level::Throttle => ScopeLine::THROTTLE,
+        Level::Freeze => ScopeLine::FREEZE,
+        Level::Emergency => ScopeLine::EMERGENCY,
+    }
+}
+
 impl Approvers for ProcApprovers {
+    fn resolve(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
+        let identity = self.0.lock().ok()?.resolve(pid).ok()?;
+        (identity.uids[3] == uid).then_some(identity)
+    }
+
+    fn protected(&self) -> Vec<[u8; 32]> {
+        let me = std::env::current_exe().ok();
+        let cli = me
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(|dir| dir.join("crypthix"));
+        me.into_iter()
+            .chain(cli)
+            .filter_map(|path| std::fs::File::open(path).ok())
+            .filter_map(|file| crypthix_policy::identity::hash_executable(file).ok())
+            .map(|hash| *hash.as_bytes())
+            .collect()
+    }
+
     fn check(&self, pid: u32, uid: u32) -> Result<Approver, String> {
         let identity = self
             .0
@@ -221,6 +303,24 @@ pub struct UserState {
     approved: Mutex<Option<[u8; 32]>>,
     pending: Mutex<Option<Pending>>,
     file: Mutex<Option<PathBuf>>,
+    /// A `guard.toml` the guard accepts and the key holder has yet to log (A8).
+    guard_pending: Mutex<Option<Pending>>,
+    /// The hash the log names for `guard.toml`, as the key holder last said.
+    guard_accepted: Mutex<Option<[u8; 32]>>,
+    /// The programs that answered as approvers: never withdrawn in an emergency.
+    answered: Mutex<std::collections::HashSet<[u8; 32]>>,
+    /// The ledger's answer of the rollback now reading it page by page: the ledger is split once,
+    /// at its first page, and the guard's lock is not taken again for the rest (U3).
+    touched: Mutex<Option<TouchedCache>>,
+}
+
+/// The pages of one rollback's [`AdminAsk::Touched`] answer.
+struct TouchedCache {
+    /// The offender and the time the ledger was asked from.
+    asked: ([u8; 32], u64),
+    entries: Vec<Vec<u8>>,
+    dropped: bool,
+    lost_until: u64,
 }
 
 impl UserState {
@@ -231,7 +331,80 @@ impl UserState {
             approved: Mutex::new(None),
             pending: Mutex::new(None),
             file: Mutex::new(None),
+            guard_pending: Mutex::new(None),
+            guard_accepted: Mutex::new(None),
+            answered: Mutex::new(std::collections::HashSet::new()),
+            touched: Mutex::new(None),
         }
+    }
+
+    /// Where the accepted `guard.toml` lives: beside the policy file, so the vault's `config`
+    /// folder holds both. It is a file the decider's own user owns, and it is used only when
+    /// the log names its hash (A8): a file alone proves nothing.
+    fn guard_file(&self) -> Option<PathBuf> {
+        self.file
+            .lock()
+            .expect("file is not poisoned")
+            .as_ref()
+            .map(|file| file.with_file_name("guard.toml"))
+    }
+
+    /// Puts the settings the log names in force: the file's text when its hash is the one the
+    /// log holds and it reads, the safe defaults for anything else (no hash, no file, a file
+    /// that someone else may write, a text that does not match or does not parse). It never
+    /// fails open. Returns false, and says so on standard error without a path or a hash, when
+    /// the log names a hash that no readable file meets, so that a damaged or replaced file is
+    /// not taken for the settings the user approved (W61).
+    fn load_guard(&self) -> bool {
+        let accepted = *self
+            .guard_accepted
+            .lock()
+            .expect("guard_accepted is not poisoned");
+        let owner = rustix::process::geteuid().as_raw();
+        let text = accepted.zip(self.guard_file()).and_then(|(hash, file)| {
+            let text = crypthix_policy::rules::read_policy_file(&file, owner).ok()?;
+            (policy_hash(&text) == hash)
+                .then(|| String::from_utf8(text).ok())
+                .flatten()
+        });
+        let met = text.is_some() || accepted.is_none();
+        if !met {
+            let _ = writeln!(
+                std::io::stderr(),
+                "crypthixd: guard.toml is not the file the log names, so the default thresholds run"
+            );
+        }
+        self.prompts.reconfigure(
+            text.map_or_else(crypthix_guard::playbook::Config::default, |text| {
+                crypthix_guard::playbook::Config::parse(&text).0
+            }),
+        );
+        met
+    }
+
+    /// The program as the guard names it: in its agent's tree if the policy of a mount says it
+    /// is in one, and alone where no mount has registered a policy yet.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the decision, which is a bug.
+    #[must_use]
+    pub fn guard_subject(&self, identity: &ProcessIdentity) -> GuardSubject {
+        let decision = self
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .clone();
+        decision.map_or_else(
+            || GuardSubject {
+                program: *identity.program.hash.as_bytes(),
+                device: identity.program.file.dev,
+                inode: identity.program.file.ino,
+                start_ticks: identity.start_ticks,
+                tree: None,
+            },
+            |decision| decision.guard_subject(identity),
+        )
     }
 
     /// The hash the log names as the current policy, as the key holder last said.
@@ -260,6 +433,7 @@ impl UserState {
             old.invalidate();
         }
         *self.file.lock().expect("file is not poisoned") = Some(file);
+        let _ = self.load_guard();
     }
 }
 
@@ -271,8 +445,36 @@ pub struct Admin {
     polkit: PolkitJobs,
     /// Whether the kind a program's name gives is one a policy may declare for it.
     kind_known: fn(&[u8]) -> bool,
+    /// The root of the tree that holds `proc` and `sys`, for the leak check (A9).
+    leak_root: PathBuf,
+    /// When the telemetry's losses were last told on standard error (M-155).
+    loss_told: Mutex<Option<Instant>>,
     /// The inode and owner of a control group's directory.
     scope_dir: fn(&str) -> Option<(u64, u32)>,
+}
+
+/// The least time between two lines about what the telemetry shed.
+const LOSS_EVERY: Duration = Duration::from_secs(60);
+
+/// The line for standard error about what one snapshot shed: events the ring could not take
+/// (and the total), programs left out of the snapshot and processes forgotten by the table. No
+/// path and no program name (M-155, never silent). `None` when nothing was lost.
+fn loss_line(snapshot: &Snapshot) -> Option<String> {
+    if snapshot.new_drops == 0 && snapshot.folded == 0 && snapshot.evicted == 0 {
+        return None;
+    }
+    Some(format!(
+        "crypthixd: the telemetry lost events: {} dropped by the ring ({} since it started), {} programs left out, {} processes forgotten{}",
+        snapshot.new_drops,
+        snapshot.total_drops,
+        snapshot.folded,
+        snapshot.evicted,
+        if snapshot.deferred > 0 {
+            ", more events wait for the next look"
+        } else {
+            ""
+        }
+    ))
 }
 
 /// The inode and owner of the control group at `path`, from the control group file system.
@@ -311,8 +513,16 @@ impl Admin {
             approvers,
             polkit: PolkitJobs::new(polkit),
             kind_known: kind_is_known,
+            leak_root: PathBuf::from("/"),
+            loss_told: Mutex::new(None),
             scope_dir: real_scope_dir,
         }
+    }
+
+    /// Looks for `proc` and `sys` below `root` in the leak check, for tests.
+    #[cfg(test)]
+    fn set_leak_root(&mut self, root: PathBuf) {
+        self.leak_root = root;
     }
 
     /// An admin whose idea of a known program kind is `kind_known`, for tests whose programs
@@ -352,11 +562,96 @@ impl Admin {
         )
     }
 
+    /// The line to tell about what `snapshot` lost, at most one in [`LOSS_EVERY`].
+    fn loss_to_tell(&self, snapshot: &Snapshot, now: Instant) -> Option<String> {
+        let line = loss_line(snapshot)?;
+        let mut told = self.loss_told.lock().ok()?;
+        if told.is_some_and(|at| now.saturating_duration_since(at) < LOSS_EVERY) {
+            return None;
+        }
+        *told = Some(now);
+        Some(line)
+    }
+
+    /// What the helper's telemetry saw, asked on `socket` and joined to the guard of every user
+    /// that has a policy loaded (O6, M-155). The telemetry is the machine's, so each user's guard
+    /// weighs it against that user's own baselines and exceptions. A helper that cannot be
+    /// asked, or has no telemetry, changes nothing and the daemon serves as before. Returns the
+    /// programs joined and the programs that did not check out.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the users, which is a bug.
+    pub fn telemetry_pass(&self, socket: &std::path::Path) -> (usize, usize) {
+        let Ok(snapshot) = crypthix_fs::guard_client::telemetry(socket) else {
+            return (0, 0);
+        };
+        if let Some(line) = self.loss_to_tell(&snapshot, Instant::now()) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+        let decisions: Vec<(u32, Arc<PolicyDecision>)> = self
+            .users
+            .lock()
+            .expect("the users are not poisoned")
+            .iter()
+            .filter_map(|(uid, user)| Some((*uid, user.decision.lock().ok()?.clone()?)))
+            .collect();
+        // Each user's guard is told only the programs of that user (T-75, OQ-7).
+        decisions
+            .iter()
+            .map(|(uid, decision)| decision.feed_telemetry(&snapshot, *uid))
+            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
+    }
+
+    /// A get, a put or a restore of the process `pid`: one touch of the path for its program. A
+    /// process that cannot be read (it exited first), or whose start time is not the one the
+    /// front saw, is an unknown program: the touch of a canary is still an alert and no other
+    /// program is blamed for it (a reused process ID).
+    fn guard_api(&self, uid: u32, pid: u32, start_ticks: u64, path: &[u8; 32], touch: ApiTouch) {
+        let touch = match touch {
+            ApiTouch::Get => Touch::Read,
+            ApiTouch::Put => Touch::Create,
+            _ => Touch::Write,
+        };
+        let state = self.user(uid);
+        let known = self
+            .approvers
+            .resolve(pid, uid)
+            .filter(|who| start_ticks == 0 || who.start_ticks == start_ticks);
+        let subject = match known {
+            Some(identity) => state.guard_subject(&identity),
+            None => GuardSubject {
+                program: [0; 32],
+                device: 0,
+                inode: 0,
+                start_ticks,
+                tree: None,
+            },
+        };
+        state.prompts.guard_touch(subject, path, touch);
+        if touch != Touch::Read {
+            // The API's put or restore is made when it is asked for: the caller changed the path.
+            state.prompts.guard_changed(subject, path);
+        }
+    }
+
+    /// The learning state of `uid`'s guard, as four big-endian numbers.
+    fn guard_learning(&self, uid: u32) -> AdminReply {
+        let (started, learning, ends, held) = self.user(uid).prompts.guard_learning();
+        let mut line = Vec::with_capacity(32);
+        line.extend_from_slice(&started.to_be_bytes());
+        line.extend_from_slice(&u64::from(learning).to_be_bytes());
+        line.extend_from_slice(&ends.to_be_bytes());
+        line.extend_from_slice(&u64::from(held).to_be_bytes());
+        AdminReply::Summaries(vec![line])
+    }
+
     /// Answers one question of the key holder.
     ///
     /// # Panics
     ///
     /// If a thread panicked while it held this process's state, which is a bug.
+    #[expect(clippy::too_many_lines, reason = "one arm for each question")]
     pub fn handle(&self, ask: &AdminAsk) -> AdminReply {
         match *ask {
             AdminAsk::List { uid } => self.list(uid),
@@ -420,15 +715,78 @@ impl Admin {
                 id,
             } => self.register_scope(uid, approver_pid, cgroup, id),
             AdminAsk::Feed { uid, ref agent } => AdminReply::Summaries(self.feed(uid, agent)),
-            AdminAsk::Summaries { uid } => AdminReply::Summaries(
-                self.user(uid)
-                    .prompts
-                    .take_summaries()
-                    .iter()
-                    .filter_map(|s| s.encode().ok())
-                    .collect(),
-            ),
+            AdminAsk::GuardSet { uid, ref hashes } => {
+                self.user(uid).prompts.guard_set(hashes);
+                AdminReply::Done
+            }
+            AdminAsk::GuardStatus { uid } => self.guard_status(uid),
+            AdminAsk::GuardState {
+                uid,
+                started,
+                ref exceptions,
+            } => {
+                self.user(uid).prompts.guard_state(started, exceptions);
+                AdminReply::Done
+            }
+            AdminAsk::GuardApi {
+                uid,
+                pid,
+                start_ticks,
+                path,
+                touch,
+            } => {
+                self.guard_api(uid, pid, start_ticks, &path, touch);
+                AdminReply::Done
+            }
+            AdminAsk::GuardLearning { uid } => self.guard_learning(uid),
+            AdminAsk::Unfreeze {
+                uid,
+                approver_pid,
+                scope,
+                commit,
+            } => self.unfreeze(uid, approver_pid, scope, commit),
+            AdminAsk::PrepareGuard {
+                uid,
+                approver_pid,
+                ref text,
+            } => self.prepare_guard(uid, approver_pid, text),
+            AdminAsk::GuardConfig { uid, accepted } => self.guard_config(uid, accepted),
+            AdminAsk::PrepareWithdraw { uid, program } => self.prepare_withdraw(uid, &program),
+            AdminAsk::PlaybookStatus { uid } => self.playbook_status(uid),
+            AdminAsk::LeakCheck { uid } => self.leak_check(uid),
+            AdminAsk::Touched {
+                uid,
+                offender,
+                since,
+                page,
+            } => self.touched(uid, &offender, since, page),
+            AdminAsk::DaemonRecords { pids } => self.daemon_records(pids),
+            AdminAsk::Summaries { uid } => self.summaries(uid),
         }
+    }
+
+    /// The daemon's own processes against the helper's exec-time records (M-20, R-133): each is
+    /// resolved here, where `/proc` is read, as a process of the daemon's own user (a process of
+    /// another user is not one of the daemon's), and the answer is one [`ProcessCheck`] for each.
+    /// It reads, and decides nothing: what the key holder does with a process that is not
+    /// verified is to say so and go on serving.
+    fn daemon_records(&self, pids: [u32; 4]) -> AdminReply {
+        let me = rustix::process::geteuid().as_raw();
+        let checks = pids.iter().map(|&pid| {
+            let found = (pid != 0)
+                .then(|| self.approvers.resolve(pid, me))
+                .flatten();
+            vec![daemon_check(found.as_ref()).code()]
+        });
+        AdminReply::Summaries(checks.collect())
+    }
+
+    /// An unlock of `uid`: looks at the machine's swap and starts the notices of this unlock
+    /// afresh (A9, M-27). What it finds is shown as a notice, never sent back.
+    fn leak_check(&self, uid: u32) -> AdminReply {
+        let found = crypthix_fs::leak::swap::findings(&self.leak_root);
+        self.user(uid).prompts.leaks.begin_unlock(&found);
+        AdminReply::Done
     }
 
     /// The tainted projects the log does not hold yet, as the details of one taint record, or
@@ -449,6 +807,9 @@ impl Admin {
             policy: None,
             previous_policy: None,
             taint: Some(set),
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         };
         record.encode().into_iter().collect()
     }
@@ -602,6 +963,12 @@ impl Admin {
             .expect("decision is not poisoned")
             .as_ref()
             .map_or_else(String::new, |d| d.notice());
+        let leaks = user.prompts.leaks.text();
+        let notice = match (notice.is_empty(), leaks.is_empty()) {
+            (_, true) => notice,
+            (true, false) => leaks,
+            (false, false) => format!("{notice}; {leaks}"),
+        };
         AdminReply::Prompts { notice, list }
     }
 
@@ -678,6 +1045,304 @@ impl Admin {
         })
     }
 
+    /// The denial and response summaries whose windows are over, as the log holds them.
+    fn summaries(&self, uid: u32) -> AdminReply {
+        // The machine's telemetry joins the guard before the windows are read, so what it raises
+        // goes out in this poll or the next. A helper that is not there changes nothing.
+        let _ = self.telemetry_pass(std::path::Path::new(crate::holder::HELPER_SOCKET));
+        AdminReply::Summaries(
+            self.user(uid)
+                .prompts
+                .take_summaries()
+                .iter()
+                .filter_map(|s| s.encode().ok())
+                .collect(),
+        )
+    }
+
+    /// The four numbers of the guard's status (see [`AdminAsk::GuardStatus`]).
+    fn guard_status(&self, uid: u32) -> AdminReply {
+        let status = self.user(uid).prompts.guard_status_shown();
+        let mut line = Vec::with_capacity(32);
+        line.extend_from_slice(&u64::from(status.canaries).to_be_bytes());
+        line.extend_from_slice(&status.alerts.to_be_bytes());
+        line.extend_from_slice(&status.suppressed.to_be_bytes());
+        line.extend_from_slice(&u64::from(status.programs).to_be_bytes());
+        AdminReply::Summaries(vec![line])
+    }
+
+    /// What the guard saw `offender` and every other identity change, one page (see
+    /// [`AdminAsk::Touched`]): hashes only. The ledger is split at the first page and the rest
+    /// are cut from that copy, so a rollback takes the guard's lock once and not once for each
+    /// page, and every page is of the same moment.
+    fn touched(&self, uid: u32, offender: &[u8; 32], since: u64, page: u32) -> AdminReply {
+        use crypthix_api::admin_channel::{TOUCHED_ENTRIES, TOUCHED_PAGES, TOUCHED_PER_ENTRY};
+        let user = self.user(uid);
+        let mut cache = user.touched.lock().expect("touched is not poisoned");
+        if page == 0
+            || cache
+                .as_ref()
+                .is_none_or(|held| held.asked != (*offender, since))
+        {
+            let split = user.prompts.guard_touched(offender, since);
+            let mut entries: Vec<Vec<u8>> = Vec::new();
+            for (tag, hashes) in [(0_u8, &split.own), (1, &split.others)] {
+                for chunk in hashes.chunks(TOUCHED_PER_ENTRY) {
+                    let mut entry = vec![tag];
+                    for hash in chunk {
+                        entry.extend_from_slice(hash);
+                    }
+                    entries.push(entry);
+                }
+            }
+            *cache = Some(TouchedCache {
+                asked: (*offender, since),
+                entries,
+                dropped: split.dropped,
+                lost_until: split.lost_until,
+            });
+        }
+        let Some(held) = cache.as_ref() else {
+            return AdminReply::Summaries(Vec::new());
+        };
+        let first = usize::try_from(page)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(TOUCHED_ENTRIES);
+        let rest = held.entries.len().saturating_sub(first);
+        let mut more = rest > TOUCHED_ENTRIES;
+        let mut dropped = held.dropped;
+        if more && page + 1 >= TOUCHED_PAGES {
+            // The last page a rollback reads: what is beyond it is dropped, and said so.
+            more = false;
+            dropped = true;
+        }
+        let mut header = vec![u8::from(more), u8::from(dropped)];
+        header.extend_from_slice(&held.lost_until.to_be_bytes());
+        let mut list = vec![header];
+        list.extend(
+            held.entries
+                .iter()
+                .skip(first)
+                .take(TOUCHED_ENTRIES)
+                .cloned(),
+        );
+        if !more {
+            // The rollback has what it came for: the copy is not kept.
+            *cache = None;
+        }
+        AdminReply::Summaries(list)
+    }
+
+    /// What the playbook holds of the user's scopes, one line each (see
+    /// [`AdminAsk::PlaybookStatus`]): hashes and numbers, never a path.
+    fn playbook_status(&self, uid: u32) -> AdminReply {
+        use crypthix_api::admin_channel::ScopeLine;
+        use crypthix_guard::playbook::Scope;
+        AdminReply::Summaries(
+            self.user(uid)
+                .prompts
+                .playbook_status()
+                .iter()
+                .take(crypthix_api::admin_channel::MAX_SUMMARIES)
+                .map(|scope| {
+                    ScopeLine {
+                        tree: match scope.scope {
+                            Scope::Vault => None,
+                            Scope::Tree(key) => Some(key),
+                        },
+                        level: level_code(scope.level),
+                        seconds: scope.cooldown_secs,
+                    }
+                    .encode()
+                })
+                .collect(),
+        )
+    }
+
+    /// The sender of a protected request of the playbook: an approver as for a prompt, outside
+    /// every agent's tree. It is remembered as a program an emergency never withdraws.
+    fn checked_approver(&self, uid: u32, pid: u32) -> Result<(Approver, Arc<UserState>), String> {
+        let approver = self.approvers.check(pid, uid)?;
+        let user = self.user(uid);
+        let in_agent_tree = user
+            .decision
+            .lock()
+            .expect("decision is not poisoned")
+            .as_ref()
+            .map_or_else(
+                || Policy::default().in_agent_tree(&approver.identity),
+                |d| d.in_agent_tree(&approver.identity),
+            );
+        if in_agent_tree || self.approver_is_frozen(&user, &approver) {
+            return Err(NOT_AN_APPROVER.to_owned());
+        }
+        user.answered
+            .lock()
+            .expect("answered is not poisoned")
+            .insert(approver.program);
+        Ok((approver, user))
+    }
+
+    /// Whether the sender, or a program above it that is no shared long-lived parent, is frozen
+    /// on its own (W29, R-54): a frozen program that starts the installed command line in a
+    /// terminal of its own would lift its own freeze with the user's passphrase phished (W27),
+    /// as a prompt's answer from the waiting program's own family is refused (R-51). The
+    /// installed command line and the daemon are never counted: a same-user program that makes
+    /// the guard freeze them (`crypthix get` of a guessed canary) must not block every unfreeze.
+    fn approver_is_frozen(&self, user: &UserState, approver: &Approver) -> bool {
+        let protected = self.approvers.protected();
+        let frozen = |tree: Option<[u8; 32]>, program: [u8; 32]| {
+            !protected.contains(&program) && user.prompts.identity_frozen_alone(tree, program)
+        };
+        let own = user.guard_subject(&approver.identity);
+        frozen(own.tree, own.program)
+            || approver.identity.ancestors.iter().any(|above| {
+                frozen(None, *above.program.hash.as_bytes())
+                    && !self.approvers.long_lived(above.pid, above.start_ticks)
+            })
+    }
+
+    /// An unfreeze (A8, W29): the sender is an approver outside every agent's tree and neither
+    /// it nor a program above it is frozen, so a program the guard froze cannot lift its own
+    /// freeze; something is
+    /// frozen under `scope`; with `commit` the freeze is lifted, after the key holder saw
+    /// presence and logged it.
+    fn unfreeze(
+        &self,
+        uid: u32,
+        approver_pid: u32,
+        scope: Option<[u8; 32]>,
+        commit: bool,
+    ) -> AdminReply {
+        use crypthix_guard::playbook::{Level, Scope};
+        let (approver, user) = match self.checked_approver(uid, approver_pid) {
+            Ok(checked) => checked,
+            Err(why) => return AdminReply::Refused(why),
+        };
+        let frozen = user.prompts.playbook_status().iter().any(|s| {
+            s.level >= Level::Freeze
+                && match scope {
+                    None => true,
+                    Some(key) => s.scope == Scope::Tree(key),
+                }
+        });
+        if !frozen {
+            return AdminReply::Refused("nothing is frozen there".to_owned());
+        }
+        if !commit {
+            return AdminReply::Summaries(vec![approver.program.to_vec()]);
+        }
+        if user.prompts.unfreeze(scope) {
+            AdminReply::Done
+        } else {
+            AdminReply::Refused("nothing is frozen there".to_owned())
+        }
+    }
+
+    /// Checks who proposes a new `guard.toml` and that the guard accepts its text, and keeps it
+    /// for [`Self::guard_config`] (A8). The text never takes effect from here.
+    fn prepare_guard(&self, uid: u32, approver_pid: u32, text: &[u8]) -> AdminReply {
+        let (approver, user) = match self.checked_approver(uid, approver_pid) {
+            Ok(checked) => checked,
+            Err(why) => return AdminReply::Refused(why),
+        };
+        let mut pending = user
+            .guard_pending
+            .lock()
+            .expect("guard_pending is not poisoned");
+        *pending = None;
+        // The log must not name a file that cannot be written (R-52).
+        if user.guard_file().is_none() {
+            return AdminReply::Refused(
+                "no policy is loaded for this user: mount the vault first".to_owned(),
+            );
+        }
+        let Ok(text) = std::str::from_utf8(text) else {
+            return AdminReply::Refused("guard.toml is not text".to_owned());
+        };
+        if !crypthix_guard::playbook::Config::parse(text).1 {
+            return AdminReply::Refused(
+                "guard.toml is refused: it is not a well-formed, consistent file".to_owned(),
+            );
+        }
+        let hash = policy_hash(text.as_bytes());
+        *pending = Some(Pending {
+            id: POLICY_ID,
+            text: text.as_bytes().to_vec(),
+            hash,
+        });
+        let old = user
+            .guard_accepted
+            .lock()
+            .expect("guard_accepted is not poisoned")
+            .unwrap_or([0; 32]);
+        AdminReply::Prepared(Prepared {
+            approver_program: approver.program,
+            subject_program: [0; 32],
+            subject_path: [0; 32],
+            operation: 0,
+            old_policy: old,
+            new_policy: hash,
+        })
+    }
+
+    /// The hash the log names for `guard.toml`: writes the prepared text when it is the one,
+    /// then loads the file held to the hash (A8).
+    fn guard_config(&self, uid: u32, accepted: Option<[u8; 32]>) -> AdminReply {
+        let user = self.user(uid);
+        *user
+            .guard_accepted
+            .lock()
+            .expect("guard_accepted is not poisoned") = accepted;
+        let pending = user
+            .guard_pending
+            .lock()
+            .expect("guard_pending is not poisoned")
+            .take()
+            .filter(|p| Some(p.hash) == accepted);
+        let wrote = match (pending, user.guard_file()) {
+            (Some(pending), Some(file)) => write_file(&file, &pending.text),
+            _ => Ok(()),
+        };
+        let loaded = user.load_guard();
+        match wrote {
+            Ok(()) if loaded => AdminReply::Done,
+            Ok(()) => AdminReply::Refused(
+                "the change is logged but its file could not be read back, so the default thresholds run"
+                    .to_owned(),
+            ),
+            Err(why) => AdminReply::Refused(why),
+        }
+    }
+
+    /// The policy without the standing approvals of `program` (A8): never the user's own command
+    /// line or the key holder, and only when something is there to withdraw. A tightening, so
+    /// the key holder logs it without presence and then has [`Self::commit_policy`] write it.
+    fn prepare_withdraw(&self, uid: u32, program: &[u8; 32]) -> AdminReply {
+        let user = self.user(uid);
+        let own = self.approvers.protected().contains(program)
+            || user
+                .answered
+                .lock()
+                .expect("answered is not poisoned")
+                .contains(program);
+        if own {
+            return AdminReply::Refused(
+                "that program is the user's own command line or the key holder".to_owned(),
+            );
+        }
+        self.prepare_from(uid, None, |old_text, _| {
+            let old =
+                String::from_utf8(old_text).map_err(|_| "the policy is not text".to_owned())?;
+            let done = withdraw_program(&old, &hash_of_program(program))
+                .map_err(|error| error.to_string())?;
+            if done.removed == 0 {
+                return Err("nothing to withdraw".to_owned());
+            }
+            Ok(done.text)
+        })
+    }
+
     /// Checks who proposes `[[agent]]` tables (an approver, as for a prompt, and not in an
     /// agent's tree: a profile is what the agent must not write for itself, T-138, T-121) and
     /// works out the policy text and hash that adding them would give. Nothing is written until
@@ -730,6 +1395,17 @@ impl Admin {
             Ok(approver) => approver,
             Err(why) => return AdminReply::Refused(why),
         };
+        self.prepare_from(uid, Some(approver), edit)
+    }
+
+    /// [`Self::prepare_edit`] after the sender was checked; without one (`None`) the change is
+    /// the key holder's own, from a decision the decider took (a withdrawal).
+    fn prepare_from(
+        &self,
+        uid: u32,
+        approver: Option<Approver>,
+        edit: impl FnOnce(Vec<u8>, [u8; 32]) -> Result<String, String>,
+    ) -> AdminReply {
         let user = self.user(uid);
         let mut pending = user.pending.lock().expect("pending is not poisoned");
         *pending = None;
@@ -740,7 +1416,14 @@ impl Admin {
             .lock()
             .expect("decision is not poisoned")
             .as_ref()
-            .map(|d| (d.in_agent_tree(&approver.identity), d.text()));
+            .map(|d| {
+                (
+                    approver
+                        .as_ref()
+                        .is_some_and(|a| d.in_agent_tree(&a.identity)),
+                    d.text(),
+                )
+            });
         // A user whose policy was never loaded (no mount yet) has no file that is known, and the
         // log must not name a policy that cannot be written: the next load would drop every rule
         // (M-7, R-52).
@@ -763,7 +1446,7 @@ impl Admin {
             hash: new_hash,
         });
         AdminReply::Prepared(Prepared {
-            approver_program: approver.program,
+            approver_program: approver.map_or([0; 32], |a| a.program),
             subject_program: [0; 32],
             subject_path: [0; 32],
             operation: 0,
@@ -888,16 +1571,8 @@ impl Admin {
     }
 }
 
-/// Writes the new policy beside its file and renames it over (the file is never half written),
-/// then puts it in force.
-fn write_policy(user: &UserState, pending: &Pending) -> Result<(), String> {
-    let policy = Policy::parse(&pending.text).map_err(|e| format!("the policy is refused: {e}"))?;
-    let file = user
-        .file
-        .lock()
-        .expect("file is not poisoned")
-        .clone()
-        .ok_or_else(|| "no policy file is known for this user".to_owned())?;
+/// Writes `text` beside `file` and renames it over (the file is never half written).
+fn write_file(file: &std::path::Path, text: &[u8]) -> Result<(), String> {
     let dir = file
         .parent()
         .ok_or_else(|| "the policy file has no folder".to_owned())?;
@@ -913,14 +1588,27 @@ fn write_policy(user: &UserState, pending: &Pending) -> Result<(), String> {
             .mode(0o600)
             .open(&temp)
             .map_err(|e| io("the new policy file", e))?;
-        out.write_all(&pending.text)
+        out.write_all(text)
             .and_then(|()| out.sync_all())
             .map_err(|e| io("the new policy file", e))?;
     }
-    std::fs::rename(&temp, &file).map_err(|e| io("the policy file", e))?;
+    std::fs::rename(&temp, file).map_err(|e| io("the policy file", e))?;
     if let Ok(parent) = std::fs::File::open(dir) {
         let _ = parent.sync_all();
     }
+    Ok(())
+}
+
+/// Writes the new policy beside its file and renames it over, then puts it in force.
+fn write_policy(user: &UserState, pending: &Pending) -> Result<(), String> {
+    let policy = Policy::parse(&pending.text).map_err(|e| format!("the policy is refused: {e}"))?;
+    let file = user
+        .file
+        .lock()
+        .expect("file is not poisoned")
+        .clone()
+        .ok_or_else(|| "no policy file is known for this user".to_owned())?;
+    write_file(&file, &pending.text)?;
     if let Some(decision) = user
         .decision
         .lock()
@@ -935,10 +1623,13 @@ fn write_policy(user: &UserState, pending: &Pending) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
     use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
+    use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+    use crypthix_hardening::bpf::layout::ExecRecord;
+    use crypthix_hardening::bpf::telemetry::ProgramRates;
     use crypthix_policy::prompts::TreeMember;
     use crypthix_policy::rules::NormalPath;
 
@@ -973,6 +1664,116 @@ mod tests {
         ] {
             assert!(!ok(7, 1000, true, path, true, false), "{path:?}");
         }
+    }
+
+    #[test]
+    fn the_guard_takes_a_set_of_hashes_per_user_and_reports_counts_only() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        let set = |uid, hashes: Vec<[u8; 32]>| admin.handle(&AdminAsk::GuardSet { uid, hashes });
+        assert_eq!(set(1, vec![[1; 32], [2; 32]]), AdminReply::Done);
+        let status = |uid| match admin.handle(&AdminAsk::GuardStatus { uid }) {
+            AdminReply::Summaries(list) => list,
+            other => panic!("{other:?}"),
+        };
+        let mut want = Vec::new();
+        want.extend_from_slice(&2_u64.to_be_bytes());
+        want.extend_from_slice(&[0; 24]);
+        assert_eq!(status(1), vec![want]);
+        // Another user's guard is its own.
+        assert_eq!(status(2)[0][..8], 0_u64.to_be_bytes());
+        // A new set replaces the old.
+        assert_eq!(set(1, Vec::new()), AdminReply::Done);
+        assert_eq!(status(1)[0][..8], 0_u64.to_be_bytes());
+    }
+
+    #[test]
+    fn an_api_touch_of_a_canary_counts_for_the_program_that_made_it_and_an_unknown_one_still_alerts()
+     {
+        let alerts = |admin: &Admin| -> Vec<u8> {
+            admin
+                .user(1)
+                .prompts
+                .take_summaries_at(u64::MAX / 2)
+                .iter()
+                .map(|s| s.operation)
+                .filter(|op| (10..crypthix_log::OP_RESPONSE_THROTTLE).contains(op))
+                .collect()
+        };
+        let watching = || {
+            let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+            let canary = [7_u8; 32];
+            assert_eq!(
+                admin.handle(&AdminAsk::GuardSet {
+                    uid: 1,
+                    hashes: vec![canary]
+                }),
+                AdminReply::Done
+            );
+            (admin, canary)
+        };
+        let touch = |admin: &Admin, pid, start_ticks, path, touch| {
+            admin.guard_api(1, pid, start_ticks, &path, touch);
+        };
+        // A get of a canary and a put over one are the signals of a read and a change.
+        let (admin, canary) = watching();
+        touch(&admin, 5, 0, canary, ApiTouch::Get);
+        touch(&admin, 5, 0, [8; 32], ApiTouch::Get);
+        assert_eq!(alerts(&admin), [10]);
+        assert_eq!(admin.user(1).prompts.guard_status().programs, 1);
+        let (admin, canary) = watching();
+        touch(&admin, 5, 0, canary, ApiTouch::Put);
+        assert_eq!(alerts(&admin), [11]);
+        // A process that cannot be read (it exited first) is an unknown program, and the touch
+        // of a canary is not lost; so is a process whose start time is not the one the front saw
+        // (a reused process ID is no other program's touch).
+        for (pid, start_ticks) in [(0, 0), (5, 99)] {
+            let (admin, canary) = watching();
+            touch(&admin, pid, start_ticks, canary, ApiTouch::Get);
+            assert_eq!(alerts(&admin), [10], "pid {pid} start {start_ticks}");
+        }
+    }
+
+    #[test]
+    fn the_limits_of_the_exceptions_agree_in_every_crate_that_holds_one() {
+        let held = crypthix_guard::guard::MAX_EXCEPTIONS;
+        assert_eq!(held, crypthix_log::MAX_EXCEPTIONS);
+        assert_eq!(held, crypthix_api::admin_channel::MAX_GUARD_HASHES);
+    }
+
+    #[test]
+    fn learning_state_is_pushed_per_user_and_read_back_as_four_numbers() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        let learning = |uid| match admin.handle(&AdminAsk::GuardLearning { uid }) {
+            AdminReply::Summaries(list) => list,
+            other => panic!("{other:?}"),
+        };
+        // A guard no one has told about learning starts in learning mode, with no start.
+        assert_eq!(learning(1)[0][..8], 0_u64.to_be_bytes());
+        assert_eq!(learning(1)[0][8..16], 1_u64.to_be_bytes());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs());
+        let told = admin.handle(&AdminAsk::GuardState {
+            uid: 1,
+            started: now,
+            exceptions: vec![[4; 32]],
+        });
+        assert_eq!(told, AdminReply::Done);
+        let line = &learning(1)[0];
+        assert_eq!(line.len(), 32);
+        assert_eq!(line[..8], now.to_be_bytes(), "started");
+        assert_eq!(line[8..16], 1_u64.to_be_bytes(), "learning");
+        assert_eq!(line[24..], 1_u64.to_be_bytes(), "exceptions");
+        // A week and a second later it is over.
+        let old = admin.handle(&AdminAsk::GuardState {
+            uid: 1,
+            started: now.saturating_sub(7 * 86_400 + 1),
+            exceptions: Vec::new(),
+        });
+        assert_eq!(old, AdminReply::Done);
+        assert_eq!(learning(1)[0][8..16], 0_u64.to_be_bytes());
+        // Another user's guard is its own.
+        assert_eq!(learning(2)[0][..8], 0_u64.to_be_bytes());
     }
 
     fn taint_for(rig: &Rig, projects: u8) {
@@ -1266,7 +2067,7 @@ mod tests {
     fn a_scope_is_registered_only_from_the_installed_command_line_outside_every_agent_tree() {
         let mut rig = rig("scope-sender", Ok([1; 32]));
         rig.admin = Admin::with_scope_dir(
-            Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())),
+            Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())),
             fake_dir,
         );
         let user = rig.admin.user(rig.uid);
@@ -1295,7 +2096,7 @@ mod tests {
     fn a_scope_that_is_not_the_users_or_not_as_claimed_is_refused() {
         let mut rig = rig("scope-claim", Ok([1; 32]));
         rig.admin = Admin::with_scope_dir(
-            Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())),
+            Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())),
             fake_dir,
         );
         let refused =
@@ -1338,7 +2139,7 @@ mod tests {
     fn an_inode_reused_by_another_scope_is_not_trusted() {
         let mut rig = rig("scope-reuse", Ok([1; 32]));
         rig.admin = Admin::with_scope_dir(
-            Box::new(Fixed(Ok([1; 32]), Vec::new(), Vec::new())),
+            Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())),
             fake_dir,
         );
         assert_eq!(scope_ask(&rig, 4242, GOOD, 7), AdminReply::Done);
@@ -1360,15 +2161,41 @@ mod tests {
     }
 
     /// An answer for every process but 0, with the given parents; the processes with the IDs of
-    /// the third field are long-lived shared parents.
-    struct Fixed(Result<[u8; 32], String>, Vec<Member>, Vec<u32>);
+    /// the third field are long-lived shared parents. `keep` is the set of programs an emergency
+    /// spares and `above` the programs above the approver, as `(pid, program)`.
+    struct Fixed {
+        answer: Result<[u8; 32], String>,
+        family: Vec<Member>,
+        long_lived: Vec<u32>,
+        keep: Vec<[u8; 32]>,
+        above: Vec<(u32, [u8; 32])>,
+        /// What the helper's record says of a process, by its ID; none says missing.
+        records: Vec<(u32, RecordVerdict)>,
+    }
+
+    impl Fixed {
+        fn of(answer: Result<[u8; 32], String>, family: Vec<Member>, long_lived: Vec<u32>) -> Self {
+            Self {
+                answer,
+                family,
+                long_lived,
+                keep: Vec::new(),
+                above: Vec::new(),
+                records: Vec::new(),
+            }
+        }
+    }
 
     impl Approvers for Fixed {
+        fn resolve(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
+            self.check(pid, uid).ok().map(|approver| approver.identity)
+        }
+
         fn check(&self, pid: u32, _: u32) -> Result<Approver, String> {
             if pid == 0 {
                 return Err(NOT_AN_APPROVER.to_owned());
             }
-            self.0.clone().map(|program| {
+            self.answer.clone().map(|program| {
                 let mut identity = ProcessIdentity::new(
                     crypthix_policy::identity::ProgramId::new(
                         crypthix_policy::identity::FileId::new(1, 1),
@@ -1377,20 +2204,42 @@ mod tests {
                     b"/usr/bin/crypthix".to_vec(),
                 );
                 identity.pid = pid;
+                if let Some((_, verdict)) = self.records.iter().find(|(id, _)| *id == pid) {
+                    identity.exec_record = *verdict;
+                }
+                identity.ancestors = self
+                    .above
+                    .iter()
+                    .map(|(pid, program)| {
+                        crypthix_policy::identity::Ancestor::new(
+                            *pid,
+                            1,
+                            crypthix_policy::identity::ProgramId::new(
+                                crypthix_policy::identity::FileId::new(1, 2),
+                                ExeHash::from_bytes(*program),
+                            ),
+                            b"/usr/bin/bash".to_vec(),
+                        )
+                    })
+                    .collect();
                 if pid == IN_AGENT_TREE {
                     identity.evidence.cgroup =
                         Some("/app.slice/crypthix-agent-claude-code-1a2b.scope".to_owned());
                 }
                 Approver {
                     program,
-                    family: self.1.clone(),
+                    family: self.family.clone(),
                     identity,
                 }
             })
         }
 
         fn long_lived(&self, pid: u32, _: u64) -> bool {
-            self.2.contains(&pid)
+            self.long_lived.contains(&pid)
+        }
+
+        fn protected(&self) -> Vec<[u8; 32]> {
+            self.keep.clone()
         }
     }
 
@@ -1421,6 +2270,10 @@ mod tests {
         long_lived: Vec<u32>,
         kind_known: fn(&[u8]) -> bool,
     ) -> Rig {
+        rig_around(name, Fixed::of(approver, family, long_lived), kind_known)
+    }
+
+    fn rig_around(name: &str, fixed: Fixed, kind_known: fn(&[u8]) -> bool) -> Rig {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
@@ -1432,8 +2285,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let uid = me().uid;
-        let admin =
-            Admin::with_kind_check(Box::new(Fixed(approver, family, long_lived)), kind_known);
+        let admin = Admin::with_kind_check(Box::new(fixed), kind_known);
         let user = admin.user(uid);
         let decision = Arc::new(
             PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
@@ -1448,6 +2300,43 @@ mod tests {
             dir,
             uid,
         }
+    }
+
+    #[test]
+    fn a_leak_check_tells_of_an_unencrypted_swap_in_the_prompts_notice_once_per_unlock() {
+        let mut rig = rig("leak", Err("no approver".to_owned()));
+        let root = rig.dir.join("leakroot");
+        std::fs::create_dir_all(root.join("proc")).expect("proc");
+        std::fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n/dev/sda2 partition 100 0 -2\n",
+        )
+        .expect("swaps");
+        rig.admin.set_leak_root(root.clone());
+        let notice = |rig: &Rig| match rig.admin.handle(&AdminAsk::List { uid: rig.uid }) {
+            AdminReply::Prompts { notice, .. } => notice,
+            other => panic!("a list: {other:?}"),
+        };
+        assert!(!notice(&rig).contains("swap"), "nothing before an unlock");
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::LeakCheck { uid: rig.uid }),
+            AdminReply::Done
+        );
+        let shown = notice(&rig);
+        assert!(
+            shown.contains("swap is not encrypted") && shown.contains("/dev/sda2"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("/dev/sda2").count(), 1, "{shown}");
+        // An encrypted swap on the next unlock: the notice goes.
+        std::fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n",
+        )
+        .expect("swaps");
+        let _ = rig.admin.handle(&AdminAsk::LeakCheck { uid: rig.uid });
+        assert!(!notice(&rig).contains("swap"));
+        let _ = std::fs::remove_dir_all(&rig.dir);
     }
 
     impl Rig {
@@ -1692,10 +2581,10 @@ mod tests {
     fn agent_tables_before_any_policy_was_loaded_are_refused_before_anything_can_be_logged() {
         // M-7, R-52: with no mount there is no policy file that is known, so a change the log
         // named could never be written and the next load would drop the user's rules.
-        let admin =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let admin = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         let reply = admin.handle(&AdminAsk::PreparePolicy {
             uid: me().uid,
             approver_pid: 4242,
@@ -1763,10 +2652,10 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&list[1][4..]).contains("(reads only)"));
         // Before any policy is loaded the list is empty and the hash is zero.
-        let empty =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let empty = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         assert_eq!(
             empty.handle(&AdminAsk::Rules { uid: me().uid }),
             AdminReply::Summaries(vec![vec![0; 32]])
@@ -1859,10 +2748,10 @@ mod tests {
             AdminReply::Refused(_)
         ));
         assert!(!other.file.exists() && !tree.file.exists() && !rig.file.exists());
-        let bare =
-            Admin::with_kind_check(Box::new(Fixed(Ok([5; 32]), Vec::new(), Vec::new())), |_| {
-                true
-            });
+        let bare = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
         let AdminReply::Refused(why) = bare.handle(&AdminAsk::PrepareRevoke {
             uid: me().uid,
             approver_pid: 4242,
@@ -2180,7 +3069,7 @@ mod tests {
 
     #[test]
     fn the_expected_hash_is_kept_for_the_loader() {
-        let admin = Admin::new(Box::new(Fixed(Ok([0; 32]), Vec::new(), Vec::new())));
+        let admin = Admin::new(Box::new(Fixed::of(Ok([0; 32]), Vec::new(), Vec::new())));
         assert_eq!(admin.user(1).approved(), None);
         let hash = Some([3; 32]);
         assert_eq!(
@@ -2192,5 +3081,857 @@ mod tests {
         );
         assert_eq!(admin.user(1).approved(), hash);
         assert_eq!(admin.user(2).approved(), None);
+    }
+
+    fn freeze_program(rig: &Rig, program: u8) {
+        rig.admin.user(rig.uid).prompts.respond_to(
+            &crypthix_guard::Alert {
+                crossing: crypthix_guard::Crossing {
+                    subject: GuardSubject {
+                        program: [program; 32],
+                        device: 1,
+                        inode: 1,
+                        start_ticks: 1,
+                        tree: None,
+                    },
+                    signal: crypthix_guard::Signal::CanaryRead,
+                    score: 1000,
+                    immediate: true,
+                },
+                at: 0,
+                suppressed: 0,
+                learning: false,
+                context: false,
+            },
+            &[9; 32],
+        );
+    }
+
+    fn unfreeze(rig: &Rig, pid: u32, scope: Option<[u8; 32]>, commit: bool) -> AdminReply {
+        rig.admin.handle(&AdminAsk::Unfreeze {
+            uid: rig.uid,
+            approver_pid: pid,
+            scope,
+            commit,
+        })
+    }
+
+    #[test]
+    fn an_unfreeze_is_checked_for_who_asks_and_only_the_commit_lifts_the_freeze() {
+        let rig = rig("unfreeze", Ok([5; 32]));
+        freeze_program(&rig, 1);
+        let status = |rig: &Rig| rig.admin.user(rig.uid).prompts.playbook_status().len();
+        assert_eq!(status(&rig), 1);
+        // The check changes nothing and names the approver's program for the log.
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([1; 32]), false),
+            AdminReply::Summaries(vec![vec![5; 32]])
+        );
+        assert_eq!(status(&rig), 1);
+        // What is frozen under another hash, or nothing at all, is refused.
+        assert!(matches!(
+            unfreeze(&rig, 4242, Some([2; 32]), false),
+            AdminReply::Refused(_)
+        ));
+        assert_eq!(unfreeze(&rig, 4242, Some([1; 32]), true), AdminReply::Done);
+        assert!(
+            rig.admin
+                .user(rig.uid)
+                .prompts
+                .playbook_status()
+                .iter()
+                .all(|s| s.level < crypthix_guard::playbook::Level::Freeze),
+            "only the quiet period is left"
+        );
+        assert!(matches!(
+            unfreeze(&rig, 4242, None, true),
+            AdminReply::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_process_in_an_agents_tree_or_a_script_cannot_unfreeze() {
+        let rig = rig("unfreeze-tree", Ok([5; 32]));
+        freeze_program(&rig, 1);
+        assert_eq!(
+            unfreeze(&rig, IN_AGENT_TREE, Some([1; 32]), false),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert_eq!(
+            unfreeze(&rig, IN_AGENT_TREE, Some([1; 32]), true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert_eq!(
+            unfreeze(&rig, 0, Some([1; 32]), true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        assert_eq!(rig.admin.user(rig.uid).prompts.playbook_status().len(), 1);
+    }
+
+    #[test]
+    fn a_program_the_guard_froze_cannot_lift_its_own_freeze_but_the_vault_freeze_does_not_block_the_user()
+     {
+        // The approver's own program is the frozen one.
+        let own = rig("unfreeze-own", Ok([5; 32]));
+        freeze_program(&own, 5);
+        assert_eq!(
+            unfreeze(&own, 4242, Some([5; 32]), true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        // A frozen vault is what the user unfreezes: the command line is not itself frozen.
+        let vault = rig("unfreeze-vault", Ok([5; 32]));
+        for program in 1..=3 {
+            freeze_program(&vault, program);
+        }
+        assert_eq!(
+            vault.admin.user(vault.uid).prompts.playbook_status()[0].scope,
+            crypthix_guard::playbook::Scope::Vault
+        );
+        assert_eq!(unfreeze(&vault, 4242, None, true), AdminReply::Done);
+        assert_eq!(
+            vault
+                .admin
+                .user(vault.uid)
+                .prompts
+                .playbook_status()
+                .iter()
+                .filter(|s| s.level >= crypthix_guard::playbook::Level::Freeze)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_same_user_program_that_gets_the_installed_command_line_frozen_blocks_no_unfreeze() {
+        // `crypthix get <guessed canary>` makes the guard name the command line's own hash.
+        let fixed = Fixed {
+            keep: vec![[5; 32]],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("unfreeze-cli", fixed, |_| true);
+        freeze_program(&rig, 5);
+        freeze_program(&rig, 1);
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([1; 32]), true),
+            AdminReply::Done,
+            "the command line is frozen and still lifts another freeze"
+        );
+        // Guard settings are no different.
+        assert!(matches!(
+            prepare_guard(&rig, 4242, GUARD_TEXT),
+            AdminReply::Prepared(_)
+        ));
+    }
+
+    #[test]
+    fn a_program_above_the_approver_that_the_guard_froze_cannot_have_the_command_line_lift_it() {
+        // A frozen `python` starts `crypthix guard unfreeze` in a terminal of its own (W27).
+        let fixed = Fixed {
+            above: vec![(300, [7; 32])],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("unfreeze-above", fixed, |_| true);
+        freeze_program(&rig, 1);
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([1; 32]), true),
+            AdminReply::Done,
+            "a parent that is not frozen"
+        );
+        freeze_program(&rig, 2);
+        freeze_program(&rig, 7);
+        assert_eq!(
+            unfreeze(&rig, 4242, Some([2; 32]), true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            "the parent is frozen"
+        );
+        assert_eq!(
+            prepare_guard(&rig, 4242, GUARD_TEXT),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            "and may not change the settings either"
+        );
+        // The user's own long-lived parent (a terminal, the service manager) is no reason.
+        let fixed = Fixed {
+            above: vec![(300, [7; 32])],
+            long_lived: vec![300],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("unfreeze-above-long", fixed, |_| true);
+        freeze_program(&rig, 7);
+        freeze_program(&rig, 2);
+        assert_eq!(unfreeze(&rig, 4242, Some([2; 32]), true), AdminReply::Done);
+    }
+
+    #[test]
+    fn the_installed_programs_are_spared_by_a_withdrawal_even_after_a_restart_of_the_decider() {
+        // `answered` is empty here: only the installed set stands between 2 and its withdrawal.
+        let fixed = Fixed {
+            keep: vec![[2; 32]],
+            ..Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())
+        };
+        let rig = rig_around("withdraw-installed", fixed, |_| true);
+        let text = {
+            let hash =
+                |byte: u8| ExeHash::from_hex(&format!("{byte:02x}").repeat(32)).expect("hex");
+            let one =
+                add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", true).expect("one");
+            add_always_rule(&one, &hash(2), ProgramKind::Tool, b"src/b.rs", false).expect("two")
+        };
+        let digest = policy_hash(text.as_bytes());
+        rig.decision
+            .replace_policy(Policy::parse(text.as_bytes()).expect("parses"));
+        rig.decision.set_text(text.into_bytes(), digest);
+        assert!(
+            matches!(withdraw(&rig, 2), AdminReply::Refused(why) if why.contains("own command line"))
+        );
+        assert!(matches!(withdraw(&rig, 1), AdminReply::Prepared(_)));
+    }
+
+    #[test]
+    fn the_real_protected_set_holds_the_hash_of_the_running_daemon_and_nothing_empty() {
+        let approvers = ProcApprovers::new().expect("resolver");
+        let mine = crypthix_policy::identity::hash_executable(
+            std::fs::File::open(std::env::current_exe().expect("exe")).expect("open"),
+        )
+        .expect("hash");
+        let protected = approvers.protected();
+        assert!(
+            protected.contains(mine.as_bytes()),
+            "the daemon's own file is never withdrawn"
+        );
+        assert!(protected.iter().all(|hash| *hash != [0; 32]));
+    }
+
+    #[test]
+    fn every_level_has_its_own_code_and_word_on_the_admin_channel() {
+        use crypthix_api::admin_channel::ScopeLine;
+        use crypthix_guard::playbook::Level;
+        let all = [
+            (Level::Alert, "alert"),
+            (Level::Throttle, "throttle"),
+            (Level::Freeze, "freeze"),
+            (Level::Emergency, "emergency"),
+        ];
+        for (level, word) in all {
+            let line = ScopeLine {
+                tree: Some([1; 32]),
+                level: level_code(level),
+                seconds: 3,
+            };
+            let reply = AdminReply::Summaries(vec![line.encode()]);
+            let text = crate::holder_admin::scopes_text(&reply);
+            assert_eq!(text, format!("tree {} {word} 3\n", "01".repeat(32)));
+        }
+        let codes: std::collections::HashSet<u8> =
+            all.iter().map(|(level, _)| level_code(*level)).collect();
+        assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn a_change_whose_file_cannot_be_read_back_is_told_and_the_defaults_run() {
+        let rig = rig("guard-unreadable", Ok([5; 32]));
+        let user = rig.admin.user(rig.uid);
+        // The log names a hash that no file meets.
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::GuardConfig {
+                uid: rig.uid,
+                accepted: Some([9; 32])
+            }),
+            AdminReply::Refused(why) if why.contains("default thresholds")
+        ));
+        assert_eq!(
+            user.prompts.playbook_config(),
+            crypthix_guard::playbook::Config::default()
+        );
+    }
+
+    const GUARD_TEXT: &str =
+        "[playbook]\nthrottle_score = 120\nfreeze_score = 200\nemergency_score = 300\n";
+
+    fn guard_file(rig: &Rig) -> PathBuf {
+        rig.file.with_file_name("guard.toml")
+    }
+
+    fn prepare_guard(rig: &Rig, pid: u32, text: &str) -> AdminReply {
+        rig.admin.handle(&AdminAsk::PrepareGuard {
+            uid: rig.uid,
+            approver_pid: pid,
+            text: text.as_bytes().to_vec(),
+        })
+    }
+
+    fn accepted(rig: &Rig, hash: Option<[u8; 32]>) -> AdminReply {
+        rig.admin.handle(&AdminAsk::GuardConfig {
+            uid: rig.uid,
+            accepted: hash,
+        })
+    }
+
+    fn freeze_score(rig: &Rig) -> u32 {
+        rig.admin
+            .user(rig.uid)
+            .prompts
+            .playbook_config()
+            .freeze_score
+    }
+
+    #[test]
+    fn a_guard_toml_takes_effect_only_after_an_approver_prepared_it_and_the_log_names_its_hash() {
+        let rig = rig("guard-config", Ok([5; 32]));
+        let defaults = freeze_score(&rig);
+        let AdminReply::Prepared(p) = prepare_guard(&rig, 4242, GUARD_TEXT) else {
+            panic!("prepared");
+        };
+        assert_eq!(p.new_policy, policy_hash(GUARD_TEXT.as_bytes()));
+        assert_eq!((p.old_policy, p.approver_program), ([0; 32], [5; 32]));
+        assert!(!guard_file(&rig).exists(), "prepare writes nothing");
+        assert_eq!(freeze_score(&rig), defaults, "and changes nothing");
+        // A hash the log does not name for this text writes nothing.
+        assert!(matches!(
+            accepted(&rig, Some([1; 32])),
+            AdminReply::Refused(_)
+        ));
+        assert!(!guard_file(&rig).exists());
+        assert_eq!(freeze_score(&rig), defaults);
+        // The log names the prepared hash: the file is written and the numbers are in force.
+        prepare_guard(&rig, 4242, GUARD_TEXT);
+        assert_eq!(accepted(&rig, Some(p.new_policy)), AdminReply::Done);
+        assert_eq!(
+            std::fs::read_to_string(guard_file(&rig)).expect("written"),
+            GUARD_TEXT
+        );
+        assert_eq!(freeze_score(&rig), 200);
+        // The next prepare names the one in force as the old hash.
+        let AdminReply::Prepared(next) = prepare_guard(&rig, 4242, "") else {
+            panic!("prepared");
+        };
+        assert_eq!(next.old_policy, p.new_policy);
+    }
+
+    #[test]
+    fn a_guard_toml_from_a_non_approver_or_that_the_guard_refuses_is_not_kept() {
+        let rig = rig("guard-config-refused", Ok([5; 32]));
+        assert_eq!(
+            prepare_guard(&rig, IN_AGENT_TREE, GUARD_TEXT),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned())
+        );
+        for bad in [
+            "[playbook]\nfreeze_score = 0\n",
+            "[playbook]\nunknown = 1\n",
+            "[x",
+        ] {
+            assert!(
+                matches!(prepare_guard(&rig, 4242, bad), AdminReply::Refused(_)),
+                "{bad}"
+            );
+        }
+        let not_text = rig.admin.handle(&AdminAsk::PrepareGuard {
+            uid: rig.uid,
+            approver_pid: 4242,
+            text: vec![0xff, 0xfe],
+        });
+        assert!(matches!(not_text, AdminReply::Refused(_)));
+        // Nothing was kept: a hash of any of them writes no file.
+        assert!(matches!(
+            accepted(&rig, Some(policy_hash(GUARD_TEXT.as_bytes()))),
+            AdminReply::Refused(_)
+        ));
+        assert!(!guard_file(&rig).exists());
+    }
+
+    #[test]
+    fn a_missing_changed_or_malformed_guard_toml_gives_the_defaults_and_never_fails_open() {
+        let rig = rig("guard-config-load", Ok([5; 32]));
+        let defaults = freeze_score(&rig);
+        std::fs::create_dir_all(rig.file.parent().expect("dir")).expect("dir");
+        let put = |text: &str| {
+            let file = guard_file(&rig);
+            let _ = std::fs::remove_file(&file);
+            std::fs::write(&file, text).expect("write");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        };
+        // The log names a hash and there is no file.
+        let hash = policy_hash(GUARD_TEXT.as_bytes());
+        accepted(&rig, Some(hash));
+        assert_eq!(freeze_score(&rig), defaults);
+        // The file is there and matches.
+        put(GUARD_TEXT);
+        accepted(&rig, Some(hash));
+        assert_eq!(freeze_score(&rig), 200);
+        // The log names nothing: a file on disk alone is not used.
+        accepted(&rig, None);
+        assert_eq!(freeze_score(&rig), defaults);
+        // Someone changed the file after it was accepted: the hash no longer matches.
+        accepted(&rig, Some(hash));
+        put("[playbook]\nthrottle_score = 10\nfreeze_score = 20\nemergency_score = 30\n");
+        accepted(&rig, Some(hash));
+        assert_eq!(freeze_score(&rig), defaults);
+        // A malformed text that the log names (it should never have been accepted) is not used.
+        put("[playbook\n");
+        accepted(&rig, Some(policy_hash(b"[playbook\n")));
+        assert_eq!(freeze_score(&rig), defaults);
+        // A file anyone may write is untrusted.
+        put(GUARD_TEXT);
+        std::fs::set_permissions(guard_file(&rig), std::fs::Permissions::from_mode(0o666))
+            .expect("mode");
+        accepted(&rig, Some(hash));
+        assert_eq!(freeze_score(&rig), defaults);
+    }
+
+    #[test]
+    fn the_settings_the_log_names_load_when_the_policy_is_registered_after_them() {
+        let admin = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
+        let uid = me().uid;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/admin-guard-late-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).expect("dir");
+        std::fs::set_permissions(dir.join("config"), std::fs::Permissions::from_mode(0o700))
+            .expect("mode");
+        let guard = dir.join("config").join("guard.toml");
+        std::fs::write(&guard, GUARD_TEXT).expect("write");
+        std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        // The key holder said the hash at unlock, before any mount registered a policy.
+        admin.handle(&AdminAsk::GuardConfig {
+            uid,
+            accepted: Some(policy_hash(GUARD_TEXT.as_bytes())),
+        });
+        let user = admin.user(uid);
+        assert_ne!(user.prompts.playbook_config().freeze_score, 200);
+        let decision = Arc::new(
+            PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+                .expect("resolver"),
+        );
+        user.register(decision, dir.join("config").join("policy.toml"));
+        assert_eq!(user.prompts.playbook_config().freeze_score, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn withdraw(rig: &Rig, program: u8) -> AdminReply {
+        rig.admin.handle(&AdminAsk::PrepareWithdraw {
+            uid: rig.uid,
+            program: [program; 32],
+        })
+    }
+
+    #[test]
+    fn a_withdrawal_takes_back_one_programs_approvals_and_is_written_by_the_commit() {
+        let (rig, digest) = with_two_rules("withdraw", Ok([5; 32]));
+        let AdminReply::Prepared(p) = withdraw(&rig, 1) else {
+            panic!("prepared");
+        };
+        assert_eq!((p.old_policy, p.approver_program), (digest, [0; 32]));
+        assert_ne!(p.new_policy, digest);
+        assert!(!rig.file.exists(), "prepare writes nothing");
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Done
+        );
+        let text = std::fs::read_to_string(&rig.file).expect("written");
+        assert!(
+            !text.contains("src/a.rs") && text.contains("src/b.rs"),
+            "{text}"
+        );
+        // A program with nothing to withdraw says so and changes nothing.
+        assert!(matches!(withdraw(&rig, 9), AdminReply::Refused(_)));
+        assert!(matches!(
+            rig.admin.handle(&AdminAsk::CommitPolicy { uid: rig.uid }),
+            AdminReply::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_withdrawal_never_touches_the_program_that_answered_as_the_users_command_line() {
+        // The approver is program 1: its approvals stay, whatever asks for them to go.
+        let (rig, _) = with_two_rules("withdraw-own", Ok([1; 32]));
+        assert!(
+            matches!(unfreeze(&rig, 4242, None, false), AdminReply::Refused(_)),
+            "nothing frozen, but the sender was an approver"
+        );
+        assert!(
+            matches!(withdraw(&rig, 1), AdminReply::Refused(why) if why.contains("own command line"))
+        );
+        assert!(matches!(withdraw(&rig, 2), AdminReply::Prepared(_)));
+    }
+
+    #[test]
+    fn a_withdrawal_before_any_policy_is_loaded_is_refused() {
+        let admin = Admin::with_kind_check(
+            Box::new(Fixed::of(Ok([5; 32]), Vec::new(), Vec::new())),
+            |_| true,
+        );
+        assert!(matches!(
+            admin.handle(&AdminAsk::PrepareWithdraw {
+                uid: me().uid,
+                program: [1; 32]
+            }),
+            AdminReply::Refused(_)
+        ));
+    }
+
+    fn subject_of(program: u8) -> GuardSubject {
+        GuardSubject {
+            program: [program; 32],
+            device: 1,
+            inode: 1,
+            start_ticks: 1,
+            tree: None,
+        }
+    }
+
+    /// A touch the policy scored: the guard sees it.
+    fn scored_as(rig: &Rig, program: u8, path: &[u8], touch: crypthix_guard::Touch) {
+        rig.admin.user(rig.uid).prompts.guard_touch(
+            subject_of(program),
+            &crypthix_guard::path_hash(path),
+            touch,
+        );
+    }
+
+    /// A touch the policy scored and allowed: a change that was made also enters the ledger.
+    fn touch_as(rig: &Rig, program: u8, path: &[u8], touch: crypthix_guard::Touch) {
+        scored_as(rig, program, path, touch);
+        if touch != crypthix_guard::Touch::Read {
+            rig.admin
+                .user(rig.uid)
+                .prompts
+                .guard_changed(subject_of(program), &crypthix_guard::path_hash(path));
+        }
+    }
+
+    /// The paths of one offender and the others, whether a bound dropped some, and when the
+    /// ledger forgot an identity (the header of the first page).
+    fn pages_with_lost(rig: &Rig, offender: u8) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool, u64) {
+        let (mut own, mut others, mut dropped, mut forgotten) = (Vec::new(), Vec::new(), false, 0);
+        for page in 0..crypthix_api::admin_channel::TOUCHED_PAGES {
+            let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
+                uid: rig.uid,
+                offender: [offender; 32],
+                since: 0,
+                page,
+            }) else {
+                panic!("a list");
+            };
+            let (head, entries) = list.split_first().expect("a header");
+            assert_eq!(head.len(), 10, "more, dropped and the time lost");
+            dropped |= head[1] == 1;
+            forgotten = forgotten.max(u64::from_be_bytes(head[2..].try_into().unwrap()));
+            for entry in entries {
+                let into = if entry[0] == 0 { &mut own } else { &mut others };
+                for hash in entry[1..].chunks(32) {
+                    into.push(<[u8; 32]>::try_from(hash).unwrap());
+                }
+            }
+            if head[0] == 0 {
+                break;
+            }
+        }
+        (own, others, dropped, forgotten)
+    }
+
+    fn pages(rig: &Rig, offender: u8) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, bool) {
+        let (own, others, dropped, _) = pages_with_lost(rig, offender);
+        (own, others, dropped)
+    }
+
+    #[test]
+    fn the_ledger_is_cut_at_the_time_asked_from_and_a_new_time_is_a_new_copy() {
+        use crypthix_guard::Touch;
+        let rig = rig("touched-since", Ok([5; 32]));
+        touch_as(&rig, 1, b"p/a", Touch::Write);
+        let ask = |since: u64, page: u32| {
+            let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
+                uid: rig.uid,
+                offender: [1; 32],
+                since,
+                page,
+            }) else {
+                panic!("a list");
+            };
+            list.len() - 1
+        };
+        assert_eq!(ask(0, 0), 1, "changed after time 0");
+        assert_eq!(
+            ask(u64::MAX, 0),
+            0,
+            "nothing is changed after the end of time"
+        );
+        // A page of another time than the copy held is cut afresh, not from the old copy.
+        assert_eq!(ask(0, 0), 1);
+        assert_eq!(ask(u64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn a_touch_the_policy_denied_is_scored_but_never_credited_to_the_ledger() {
+        use crypthix_guard::{Touch, path_hash};
+        let rig = rig("touched-denied", Ok([5; 32]));
+        touch_as(&rig, 2, b"p/other", Touch::Write);
+        // The offender is denied the shield paths: the guard scores them, nothing changed.
+        scored_as(&rig, 1, b"p/other", Touch::Write);
+        scored_as(&rig, 1, b"p/shielded", Touch::Remove);
+        touch_as(&rig, 1, b"p/real", Touch::Write);
+        let (own, others, _) = pages(&rig, 1);
+        assert_eq!(own, vec![path_hash(b"p/real")]);
+        assert_eq!(others, vec![path_hash(b"p/other")]);
+    }
+
+    #[test]
+    fn what_the_ledger_forgot_is_told_in_the_header_with_the_time_of_the_last_change() {
+        use crypthix_guard::Touch;
+        let rig = rig("touched-lost", Ok([5; 32]));
+        for program in 1..=64_u8 {
+            touch_as(&rig, program, b"p/x", Touch::Write);
+        }
+        assert_eq!(pages_with_lost(&rig, 1).3, 0, "exactly at the bound");
+        touch_as(&rig, 65, b"p/y", Touch::Write);
+        assert_ne!(pages_with_lost(&rig, 65).3, 0, "one above the bound");
+    }
+
+    #[test]
+    fn the_ledger_answers_with_hashes_the_offender_changed_and_the_others_changed() {
+        use crypthix_guard::{Touch, path_hash};
+        let rig = rig("touched", Ok([5; 32]));
+        touch_as(&rig, 1, b"p/a", Touch::Write);
+        touch_as(&rig, 1, b"p/read", Touch::Read);
+        touch_as(&rig, 2, b"p/b", Touch::Create);
+        let (own, others, dropped) = pages(&rig, 1);
+        assert_eq!(own, vec![path_hash(b"p/a")]);
+        assert_eq!(others, vec![path_hash(b"p/b")]);
+        assert!(!dropped);
+    }
+
+    #[test]
+    fn a_long_ledger_comes_in_pages_of_bounded_entries() {
+        use crypthix_guard::Touch;
+        let rig = rig("touched-pages", Ok([5; 32]));
+        for n in 0..5_000_u32 {
+            touch_as(&rig, 1, format!("p/{n}").as_bytes(), Touch::Write);
+        }
+        let (own, others, _) = pages(&rig, 1);
+        assert_eq!(own.len(), 5_000);
+        assert_eq!(others, Vec::<[u8; 32]>::new());
+        let AdminReply::Summaries(list) = rig.admin.handle(&AdminAsk::Touched {
+            uid: rig.uid,
+            offender: [1; 32],
+            since: 0,
+            page: 0,
+        }) else {
+            panic!("a list");
+        };
+        assert!(list.len() <= 1 + crypthix_api::admin_channel::TOUCHED_ENTRIES);
+        assert!(
+            list.iter()
+                .all(|e| e.len() <= crypthix_api::admin_channel::MAX_SUMMARY)
+        );
+    }
+
+    #[test]
+    fn the_status_lists_scopes_by_hash_and_level_and_never_a_path() {
+        let rig = rig("status", Ok([5; 32]));
+        let ask = || rig.admin.handle(&AdminAsk::PlaybookStatus { uid: rig.uid });
+        assert_eq!(ask(), AdminReply::Summaries(Vec::new()));
+        freeze_program(&rig, 1);
+        let AdminReply::Summaries(list) = ask() else {
+            panic!("a list");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].len(), 1 + 32 + 1 + 8);
+        assert_eq!(
+            (list[0][0], &list[0][1..33], list[0][33]),
+            (1, &[1_u8; 32][..], 3)
+        );
+    }
+
+    /// A helper at `socket` that answers one telemetry question with `snapshot`.
+    fn telemetry_helper(name: &str, snapshot: Snapshot) -> (PathBuf, std::thread::JoinHandle<()>) {
+        use crypthix_fs::guard_proto::GuardQueries;
+        use crypthix_fs::helper_server::{Helper, HelperConfig};
+        use crypthix_fs::mounts::{MountOps, UnmountError};
+
+        struct NoMounts;
+        impl MountOps for NoMounts {
+            fn mount(
+                &mut self,
+                _: &std::os::fd::OwnedFd,
+                _: u32,
+                _: u32,
+            ) -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::other("no mounts"))
+            }
+            fn unmount(&mut self, _: u32, _: &[u8]) -> Result<(), UnmountError> {
+                Err(UnmountError::NotMounted)
+            }
+        }
+        struct Sends(Snapshot);
+        impl GuardQueries for Sends {
+            fn guard_status(&mut self) -> (bool, String) {
+                (true, String::new())
+            }
+            fn exec_record(&mut self, _: u32, _: u64) -> Result<Option<ExecRecord>, String> {
+                Ok(None)
+            }
+            fn telemetry(&mut self) -> Result<Snapshot, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/tele-{name}-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let uid = rustix::process::getuid().as_raw();
+        let thread = std::thread::spawn(move || {
+            let mut helper = Helper::new(
+                HelperConfig {
+                    store_root: "/nonexistent".into(),
+                    store_uid: 0,
+                    daemon_uid: uid,
+                    daemon_exe: None,
+                },
+                NoMounts,
+            );
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = helper.serve_with(&stream, Some(&mut Sends(snapshot)));
+        });
+        (socket, thread)
+    }
+
+    /// The telemetry row of this very process, as the kernel would name it.
+    fn own_rates(decision: &PolicyDecision) -> ProgramRates {
+        use crypthix_hardening::bpf::layout::{FileKey, kernel_dev};
+        use crypthix_hardening::bpf::telemetry::Counts;
+        let identity = decision.resolve_for_test(std::process::id());
+        ProgramRates {
+            exe: FileKey {
+                dev: kernel_dev(identity.program.file.dev).expect("fits"),
+                ino: identity.program.file.ino,
+            },
+            pid: std::process::id(),
+            start_ns: identity.start_ticks * NS_PER_TICK,
+            own: Counts::default(),
+            tree: Counts {
+                opens: 20_000,
+                renames: 0,
+                unlinks: 0,
+            },
+            spawns: 0,
+        }
+    }
+
+    #[test]
+    fn the_telemetry_the_helper_sends_reaches_only_the_guard_of_the_programs_own_user() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        let mut decisions = Vec::new();
+        let mine = std::fs::metadata("/proc/self").expect("own process").uid();
+        for uid in [mine, mine + 1] {
+            let user = admin.user(uid);
+            let decision = Arc::new(
+                PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
+                    .expect("resolver"),
+            );
+            user.register(
+                Arc::clone(&decision),
+                PathBuf::from("/nonexistent/policy.toml"),
+            );
+            decisions.push(decision);
+        }
+        let snapshot = Snapshot {
+            programs: vec![own_rates(&decisions[0])],
+            ..Default::default()
+        };
+        let (socket, helper) = telemetry_helper("two", snapshot);
+        // This process is the first user's: the other user's guard is told nothing of it.
+        assert_eq!(admin.telemetry_pass(&socket), (1, 1));
+        helper.join().expect("helper");
+    }
+
+    #[test]
+    fn what_the_telemetry_lost_is_told_once_a_minute_and_nothing_lost_is_not_told() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        let quiet = Snapshot::default();
+        let t0 = Instant::now();
+        assert_eq!(admin.loss_to_tell(&quiet, t0), None);
+        let lost = Snapshot {
+            new_drops: 1800,
+            total_drops: 2000,
+            folded: 3,
+            evicted: 4,
+            ..Snapshot::default()
+        };
+        let line = admin.loss_to_tell(&lost, t0).expect("told");
+        for part in ["1800 dropped", "2000 since", "3 programs", "4 processes"] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert_eq!(
+            admin.loss_to_tell(&lost, t0 + Duration::from_secs(59)),
+            None,
+            "inside the minute"
+        );
+        assert!(admin.loss_to_tell(&lost, t0 + LOSS_EVERY).is_some());
+    }
+
+    #[test]
+    fn a_helper_that_is_not_there_changes_nothing() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        assert_eq!(
+            admin.telemetry_pass(std::path::Path::new("/nonexistent/helper.sock")),
+            (0, 0)
+        );
+    }
+
+    /// The decider's check of the daemon's own processes: only a record that the helper made for
+    /// this process, of the daemon's own kind, is a verified process; every other case is told
+    /// as itself, and a process the decider cannot read is one that cannot be checked (M-20).
+    #[test]
+    fn the_daemons_own_processes_are_checked_against_their_records_one_by_one() {
+        use ProcessCheck as C;
+        let mut fixed = Fixed::of(Ok([1; 32]), Vec::new(), Vec::new());
+        fixed.records = vec![
+            (11, RecordVerdict::Verified { kind: 1 }),
+            (12, RecordVerdict::Verified { kind: 2 }),
+            (13, RecordVerdict::Stale),
+            (14, RecordVerdict::Mismatch),
+            (15, RecordVerdict::Unavailable),
+        ];
+        let admin = Admin::new(Box::new(fixed));
+        let ask = |pids| {
+            let AdminReply::Summaries(list) = admin.handle(&AdminAsk::DaemonRecords { pids })
+            else {
+                panic!("a list");
+            };
+            list.iter()
+                .map(|line| C::from_code(line[0]).expect("a check"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ask([11, 12, 13, 14]),
+            [C::Verified, C::Foreign, C::Stale, C::Mismatch],
+            "a record of another kind of program is not the daemon's"
+        );
+        assert_eq!(
+            ask([15, 16, 0, 11]),
+            [C::Unavailable, C::Missing, C::Unreadable, C::Verified],
+            "no record is missing, a pid of 0 is no process"
+        );
+    }
+
+    #[test]
+    fn a_process_the_decider_cannot_read_is_not_verified() {
+        assert_eq!(daemon_check(None), ProcessCheck::Unreadable);
     }
 }

@@ -13,7 +13,9 @@ mod parse_id_error;
 
 pub use counter::ObjectVersion;
 pub(crate) use counter::parse_decimal;
-pub use counter::{CertSeq, ConfigSeq, DeviceSetSeq, Epoch, JobSeq, KeyringGen, LogSeq};
+pub use counter::{
+    CertSeq, ConfigSeq, DeviceSetSeq, Epoch, JobSeq, KeyringGen, LogSeq, SnapshotSeq,
+};
 pub use counter::{RootSeq, ShareSetVersion};
 pub use fixed_id::LogEntryId;
 pub use fixed_id::{BlobId, DekId, DeviceId, KeyId, ObjectId, PackId, ShardId, ShareSetId};

@@ -20,6 +20,12 @@ use crate::frame::{self, FrameError};
 /// The most descriptors one frame may carry.
 pub const MAX_FDS: usize = 8;
 
+/// The most descriptors one request of a caller may carry: a presence pipe and one more (a TPM
+/// request's secrets, the pipe a destination's key is written to). The front and the key holder
+/// both take at most this many, and a request of [`crate::request::Request::descriptors`] more
+/// than this could never arrive.
+pub const MAX_REQUEST_FDS: usize = 2;
+
 /// Sends one frame with `fds` attached.
 ///
 /// # Errors

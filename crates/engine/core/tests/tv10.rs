@@ -64,11 +64,12 @@ const GROUPS: [(&str, usize); 5] = [
 ];
 
 /// The groups of TV-22, which part 7d4 moved out of TV-10 (the same cases) and their sizes.
-const READ_GROUPS: [(&str, usize); 4] = [
+const READ_GROUPS: [(&str, usize); 5] = [
     ("TreeRead", 53),
     ("PackResolve", 19),
     ("InlineRecord", 11),
-    ("LocatedTree", 15),
+    ("LocatedTree", 16),
+    ("TreeKind", 1),
 ];
 
 fn name(error: ReadError) -> &'static str {
@@ -633,7 +634,7 @@ fn run(group: &str, test: &Value) {
             assert_eq!(u64::from(*level), common::output_int(test, "level"));
             assert_eq!(*count, common::output_int(test, "count"));
         }),
-        "TreeRead" => tree(test),
+        "TreeRead" | "TreeKind" => tree(test),
         "PackResolve" => check(test, resolve(test), |blob| {
             assert_eq!(*blob, common::output(test, "blob"), "{}", comment(test));
         }),

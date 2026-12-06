@@ -84,6 +84,9 @@ pub enum Reason {
     AgentDenied,
     /// An agent profile gives its tree the path (code the agent works on).
     AgentCode,
+    /// A rule asks for fs-verity or an IMA signature on the program's file and the file has
+    /// none (O5, M-3).
+    UnverifiedBinary,
 }
 
 /// A decision: the verdict, the reason and the class of the path, which the filesystem needs to

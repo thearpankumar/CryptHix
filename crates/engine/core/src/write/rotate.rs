@@ -198,17 +198,17 @@ impl Writer<'_> {
                 nodes: written.out.nodes.stored(),
                 records: &written.new_records,
                 active: epoch,
-                candidates: match (
+                candidates: both(
                     base.gc_candidates().filter(|r| r.count > 0),
-                    &written.candidates,
-                ) {
-                    (Some(before), Some(after)) => Some((before, after)),
-                    _ => None,
-                },
+                    written.candidates.as_ref(),
+                ),
+                snapshots: both(base.snapshot_set(), written.snapshots.as_ref()),
             },
         )?;
         let mut extras = RootExtras::of(base);
         extras.epochs = set;
+        // The snapshot tree is the one just written under the new epoch.
+        extras.snapshot_set.clone_from(&written.snapshots);
         let sealed = CommitParams {
             inputs: commit.inputs,
             signer: commit.signer,
@@ -232,11 +232,19 @@ impl Writer<'_> {
             crate::write::Base::After(base),
             written.roots,
             &sealed,
-            written.candidates,
+            (written.candidates, written.snapshots),
             &facts,
         )?;
         Ok((outcome, stats))
     }
+}
+
+/// The base root's tree and the new root's, when both exist.
+fn both<'a>(
+    before: Option<&'a TreeRoot<BlobRef>>,
+    after: Option<&'a TreeRoot<BlobRef>>,
+) -> Option<(&'a TreeRoot<BlobRef>, &'a TreeRoot<BlobRef>)> {
+    Some((before?, after?))
 }
 
 /// The rotation that the genome log is told of: from the epoch active in `base` to `to`.
@@ -254,12 +262,17 @@ fn rotation_of(base: &OpenedRoot, to: Epoch) -> Result<crate::write::Rotation, W
 struct NewTrees {
     roots: TreeRoots,
     candidates: Option<TreeRoot<BlobRef>>,
+    snapshots: Option<TreeRoot<BlobRef>>,
     new_records: Vec<PackRecord>,
     out: Outputs,
 }
 
 impl Writer<'_> {
     /// Writes the five trees again under the new epoch, and the packs their nodes lie in.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered sequence: each tree is written again before the location tree"
+    )]
     fn write_new_trees(
         &self,
         reader: &VaultReader<'_>,
@@ -334,6 +347,15 @@ impl Writer<'_> {
                 }
                 None => None,
             };
+        let snapshots: Option<TreeRoot<crate::table::BlobRef>> = match base.snapshot_set() {
+            Some(root) => {
+                let key = keys.meta_key(MetaKind::Snapshot)?;
+                let place =
+                    BlobPlacer::new(store, &mut out, &mut meta, MetaKind::Snapshot, key, epoch);
+                Some(reader.reseal_snapshots(root.clone(), place, key.split_key())?)
+            }
+            None => None,
+        };
         // The location tree: its own entries and one for each node written above.
         let new_locations = std::mem::take(&mut out.locations);
         let location_key = keys.meta_key(MetaKind::Location)?;
@@ -371,6 +393,7 @@ impl Writer<'_> {
                 pack_table,
             },
             candidates,
+            snapshots,
             new_records,
             out,
         })

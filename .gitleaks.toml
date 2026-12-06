@@ -28,6 +28,7 @@ paths = [
     '''^tests/test-vectors/crypthix/v0/tv-10-tables\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-11-pack\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-22-table-reads\.json$''',
+    '''^tests/test-vectors/crypthix/v0/tv-23-snapshots\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-12-shard\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-13-manifest\.json$''',
     '''^tests/test-vectors/crypthix/v0/tv-19-log-chain\.json$''',

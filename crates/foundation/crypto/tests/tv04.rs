@@ -16,12 +16,12 @@ use serde_json::Value;
 
 use common::VectorSet;
 
-/// The groups of TV-04 and their sizes: 66 labels, 5 hashes, the 29 keys of FS-38, 3 MAC and
-/// XOF cases and 7 zero-value cases.
+/// The groups of TV-04 and their sizes: 68 labels, 5 hashes, the 32 keys of FS-38 (the root key
+/// and 31 derived ones), 3 MAC and XOF cases and 7 zero-value cases.
 const GROUPS: [(&str, usize); 5] = [
-    ("LabelPrefix", 66),
+    ("LabelPrefix", 68),
     ("Hash", 5),
-    ("DerivedKey", 30),
+    ("DerivedKey", 32),
     ("Mac", 3),
     ("ZeroValue", 7),
 ];

@@ -1,9 +1,13 @@
 //! The decider (A2, M-20, M-29, M-56, TB-13): the one process of the daemon that reads a
-//! caller's identity from `/proc`, which needs `CAP_SYS_PTRACE` in Degraded mode.
+//! caller's identity from `/proc`, and it holds no capability.
 //!
-//! The front starts it first, with `exec` (`crypthixd decider --store-root DIR`), before any key
-//! exists, and it keeps the capability the unit grants; the front then drops it, so the mount
-//! process and the key holder are started without it. The decider never sees the kernel's
+//! The front starts it with `exec` (`crypthixd decider --store-root DIR`) after the inspector
+//! ([`crate::inspector`]) and before any key exists, with no capability: the front dropped the
+//! two the unit grants once the inspector was started. What the identity needs of another
+//! process's `/proc` entries under the ptrace check, the program file, the environment, the
+//! namespaces and the input, the decider's Landlock would refuse it, so its resolvers have the
+//! inspector open them and pass the descriptors (the first message of the front carries the
+//! channel). The decider never sees the kernel's
 //! file-system protocol, a key or a byte of a file. Its one input is its channel to the mount
 //! process: for each mount the mount process sends [`Question::Load`] with one end of a socket
 //! pair, the decider loads that user's policy ([`PolicyDecision::load_approved`]) and answers that
@@ -106,6 +110,10 @@ pub fn serve_admin(stream: &UnixStream, admin: &Admin) -> io::Result<()> {
         let ask =
             AdminAsk::decode(&body).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         let reply = admin.handle(&ask);
+        // A touch of the API is told and not asked: nothing waits for an answer to it.
+        if matches!(ask, AdminAsk::GuardApi { .. }) {
+            continue;
+        }
         let bytes = reply
             .encode()
             .or_else(|_| AdminReply::Refused("the answer was over a limit".to_owned()).encode())
@@ -159,6 +167,24 @@ pub fn answer<D: Decision>(stream: &UnixStream, decision: &D) -> io::Result<()> 
                     _ => Ruling::Deny,
                 }
             }
+            Ok(Question::Observe {
+                pid,
+                uid,
+                gid,
+                blocks,
+                high,
+                format_changed,
+                path,
+            }) => {
+                decision.observe_content(
+                    &Caller { pid, uid, gid },
+                    &path,
+                    blocks,
+                    high,
+                    format_changed,
+                );
+                Ruling::Noted
+            }
             Ok(Question::Classify(path)) => match decision.class_of(&path) {
                 PathClass::Ordinary => Ruling::Ordinary,
                 _ => Ruling::Secret,
@@ -185,30 +211,6 @@ fn send_ready(stream: &UnixStream, reply: &HolderReply) -> Result<(), String> {
     send_frame(stream, &body, &[]).map_err(|e| format!("channel: {}", e.kind()))
 }
 
-/// Clears the ambient and the inheritable capability sets and keeps the effective and permitted
-/// ones, so that the one process the decider starts, `pkcheck` (A14, F-117), is given none: after
-/// `exec` a child's capabilities come from its inheritable and ambient sets and its file's, and
-/// the filter the decider sets next turns on `no_new_privs`, which ignores the file's.
-///
-/// # Errors
-///
-/// The system's error text.
-pub fn drop_inherited_capabilities() -> Result<(), String> {
-    rustix::thread::clear_ambient_capability_set()
-        .map_err(|e| format!("cannot clear the ambient capabilities: {e}"))?;
-    let held =
-        rustix::thread::capabilities(None).map_err(|e| format!("cannot read capabilities: {e}"))?;
-    rustix::thread::set_capabilities(
-        None,
-        rustix::thread::CapabilitySets {
-            effective: held.effective,
-            permitted: held.permitted,
-            inheritable: rustix::thread::CapabilitySet::empty(),
-        },
-    )
-    .map_err(|e| format!("cannot clear the inheritable capabilities: {e}"))
-}
-
 /// The decider's main. Its channel to the mount process is its standard input; it returns when
 /// that closes.
 ///
@@ -216,28 +218,40 @@ pub fn drop_inherited_capabilities() -> Result<(), String> {
 ///
 /// The reason it could not start, also sent on the channel, or a message that is not a
 /// question of the mount process's.
-pub fn run(store_root: PathBuf) -> Result<(), String> {
+pub fn run(store_root: PathBuf, require: crate::sandbox::Require) -> Result<(), String> {
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
             .try_clone_to_owned()
             .map_err(|e| format!("no channel: {}", e.kind()))?,
     );
-    // The capability stays effective for reading /proc; nothing this process starts gets it.
+    // Its own namespaces, before its sandbox: Landlock refuses to open them afterwards.
+    let own = crypthix_policy::identity::own_namespaces()
+        .map_err(|e| format!("the caller's identity cannot be read: {e}"))?;
+    // The front started it with no capability, and it drops every set again (a service manager
+    // or a shell may have left an inheritable one that `pkcheck` would be given): the inspector
+    // holds the two that reading a caller's `/proc` takes (R-160).
     let started = crypthix_hardening::process::harden()
-        .and_then(|()| drop_inherited_capabilities())
-        .and_then(|()| crypthix_hardening::seccomp::deny_process_access());
+        .and_then(|()| crypthix_hardening::process::drop_all_capabilities())
+        .and_then(|()| crate::sandbox::settle(crate::sandbox::Role::Decider, &store_root, require));
     let ready = match &started {
-        Ok(()) => HolderReply {
+        Ok(fields) => HolderReply {
             ok: true,
             code: None,
             message: String::new(),
-            fields: Vec::new(),
+            fields: fields.clone(),
         },
         Err(reason) => HolderReply::failure(ErrorCode::Startup, reason),
     };
     send_ready(&control, &ready)?;
     started?;
+    // The front's first message: the inspector's channel, which every resolver below uses.
+    let (marker, mut fds) = recv_frame(&control, MAX_QUESTION, 1)
+        .map_err(|_| "no channel to the inspector arrived".to_owned())?;
+    let (true, Some(channel)) = (marker == crate::inspector::INSPECTOR_MARKER, fds.pop()) else {
+        return Err("the front's first message is not the inspector's channel".to_owned());
+    };
+    crate::inspector::use_inspector(channel, own)?;
     let root = Arc::new(StoreRoot::new(
         store_root,
         rustix::process::geteuid().as_raw(),
@@ -421,6 +435,47 @@ impl Decision for AskedDecision {
         }
     }
 
+    /// Works out the entropy of the blocks written and whether the write replaced a known format,
+    /// here where the bytes are, and tells the decider the numbers only, and only for a write
+    /// that looks encrypted or changes a format: any other write costs no question (A7). A decider
+    /// that answers anything but `Noted` closes the channel, as for any question.
+    fn format_of(&self, head: &[u8]) -> u8 {
+        crypthix_guard::entropy::format_code(head)
+    }
+
+    fn observe_write(
+        &self,
+        caller: &Caller,
+        path: &[u8],
+        offset: u64,
+        data: &[u8],
+        old_format: u8,
+    ) {
+        use crypthix_guard::entropy::{BLOCK, HEAD, magic_changed, summarise};
+        let stats = summarise(data);
+        let format_changed = offset == 0
+            && magic_changed(
+                old_format,
+                &data[..data.len().min(HEAD)],
+                &data[..data.len().min(BLOCK)],
+            );
+        if stats.high == 0 && !format_changed {
+            return;
+        }
+        let question = Question::Observe {
+            pid: caller.pid,
+            uid: caller.uid,
+            gid: caller.gid,
+            blocks: stats.blocks,
+            high: stats.high,
+            format_changed,
+            path: path.to_vec(),
+        };
+        if !matches!(self.ask(&question), Some(Ruling::Noted)) {
+            self.close();
+        }
+    }
+
     fn class_of(&self, path: &[u8]) -> PathClass {
         match self.ask(&Question::Classify(path.to_vec())) {
             Some(Ruling::Ordinary) => PathClass::Ordinary,
@@ -503,6 +558,70 @@ mod tests {
         assert_eq!(
             usize::from(crypthix_api::vault_channel::MAX_OP) + 1,
             OPS.len()
+        );
+    }
+
+    /// A decider that records what the mount told it about writes.
+    type Told = (Vec<u8>, u32, u32, bool);
+
+    struct Seen(Mutex<Vec<Told>>);
+
+    impl Decision for Seen {
+        fn decide(&self, _: &Caller, _: &[u8], _: Operation) -> Verdict {
+            Verdict::Allow
+        }
+
+        fn observe_content(&self, _: &Caller, path: &[u8], blocks: u32, high: u32, format: bool) {
+            self.0
+                .lock()
+                .expect("not poisoned")
+                .push((path.to_vec(), blocks, high, format));
+        }
+
+        fn class_of(&self, _: &[u8]) -> PathClass {
+            PathClass::Ordinary
+        }
+    }
+
+    #[test]
+    fn a_write_that_looks_encrypted_or_changes_the_format_is_told_as_numbers_and_the_rest_is_not() {
+        use crypthix_guard::entropy::{FORMAT_TEXT, format_code};
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+        let shared = Arc::clone(&seen);
+        let server = std::thread::spawn(move || answer(&theirs, &*shared));
+        let asked = AskedDecision::over(ours);
+        let who = Caller {
+            pid: 1,
+            uid: 2,
+            gid: 3,
+        };
+        // Bytes of high entropy: every value in turn, over two blocks.
+        let noise: Vec<u8> = (0..8192_u32)
+            .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 13) & 0xff).unwrap_or(0))
+            .collect();
+        let text = vec![b'a'; 8192];
+        asked.observe_write(&who, b"plain.txt", 0, &text, FORMAT_TEXT);
+        asked.observe_write(&who, b"plain.txt", 8192, &noise, 0);
+        asked.observe_write(
+            &who,
+            b"doc.pdf",
+            0,
+            &noise,
+            format_code(b"%PDF-1.7\n%abcdefg"),
+        );
+        asked.observe_write(&who, b"note.txt", 0, &noise, FORMAT_TEXT);
+        drop(asked);
+        server.join().expect("joins").expect("served");
+        let got = seen.0.lock().expect("not poisoned").clone();
+        assert_eq!(
+            got,
+            [
+                (b"plain.txt".to_vec(), 2, 2, false),
+                (b"doc.pdf".to_vec(), 2, 2, true),
+                (b"note.txt".to_vec(), 2, 2, true),
+            ],
+            "plain text is not told; noise is, and a known format overwritten by noise is flagged"
         );
     }
 
@@ -718,6 +837,43 @@ mod tests {
         let body = Question::Classify(b"a".to_vec()).encode().expect("encodes");
         send_frame(&ours, &body, &[]).expect("sent");
         assert!(server.join().expect("joins").is_err());
+    }
+
+    #[test]
+    fn a_touch_of_the_api_gets_no_answer_and_the_next_question_gets_its_own() {
+        struct No;
+        impl crate::admin::Approvers for No {
+            fn check(&self, _: u32, _: u32) -> Result<crate::admin::Approver, String> {
+                Err("no".to_owned())
+            }
+
+            fn long_lived(&self, _: u32, _: u64) -> bool {
+                false
+            }
+        }
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        let server = std::thread::spawn(move || serve_admin(&theirs, &Admin::new(Box::new(No))));
+        let touch = AdminAsk::GuardApi {
+            uid: 1,
+            pid: 2,
+            start_ticks: 3,
+            path: [4; 32],
+            touch: crypthix_api::admin_channel::ApiTouch::Put,
+        };
+        send_frame(&ours, &touch.encode().expect("encodes"), &[]).expect("sent");
+        let next = AdminAsk::Expect {
+            uid: 1,
+            policy: None,
+        };
+        send_frame(&ours, &next.encode().expect("encodes"), &[]).expect("sent");
+        let (body, _) = recv_frame(&ours, MAX_ADMIN, 0).expect("an answer");
+        assert_eq!(
+            AdminReply::decode(&body).expect("decodes"),
+            AdminReply::Done,
+            "the first answer is the answer to the second question"
+        );
+        drop(ours);
+        server.join().expect("joins").expect("ends cleanly");
     }
 
     #[test]

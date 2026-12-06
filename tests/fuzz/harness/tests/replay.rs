@@ -27,14 +27,14 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 40] = [
+const MIN_SEEDS: [(&str, usize); 51] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
-    ("store_key", 44),
+    ("store_key", 64),
     ("config_toml", 5),
     ("id_text", 30),
-    ("cli_args", 15),
+    ("cli_args", 53),
     ("cx_open", 105),
     ("verifying_key", 3),
     ("inner_plaintext", 19),
@@ -55,7 +55,7 @@ const MIN_SEEDS: [(&str, usize); 40] = [
     // candidate tree's and TV-21's index nodes too) and eight edits of a sealed tree and four of
     // a tree cut by size.
     ("table_structure", 190),
-    ("tree_node", 111),
+    ("tree_node", 138),
     ("tree_read", 12),
     // Eight edits of a pack table and a location tree: references, records and shards, and ten
     // of a location tree with short children in the pack of its node (part 7d1).
@@ -71,8 +71,8 @@ const MIN_SEEDS: [(&str, usize); 40] = [
     // TV-06: the keyring, epoch, vault signing key, device key and log key files with their keys and
     // vault IDs, each rule broken once; TV-08: the slot files; TV-16: the recovery texts with
     // their vault IDs; TV-14: the configs, certificates and device sets with their pins.
-    ("key_file_open", 40),
-    ("slot_parse", 27),
+    ("key_file_open", 51),
+    ("slot_parse", 58),
     ("recovery_decode", 22),
     ("trust_open", 60),
     // TV-15: the state files and the maps the target signs itself.
@@ -81,21 +81,48 @@ const MIN_SEEDS: [(&str, usize); 40] = [
     ("job_open", 89),
     // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
     ("log_segment", 115),
+    ("snapshot_open", 98),
+    // TV-24: every lock of the set, each rule of the pending changes and holds broken once.
+    ("snapshot_lock", 46),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
-    ("api_message", 104),
+    ("api_message", 228),
     // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
     // their own inputs, at their limits and one over.
     ("policy_toml", 0),
     ("policy_path", 0),
     ("proc_text", 0),
+    // The integrity parsers have no vector files either: `tests/verity_replay.rs`.
+    ("verity_text", 0),
+    // The guard's status line and mount table have no vector files either: `tests/guard_replay.rs`.
+    ("guard_text", 0),
+    // The helper's answers about its guard and the telemetry's records have no vector files
+    // either: `tests/guard_replay.rs`.
+    ("guard_answer", 0),
     // Scripts of the kernel's requests (the limits of a name, a size and an offset, the foreign
     // caller, the life of a file) and the root helper's requests and mount table.
     ("fuse_request", 17),
     ("helper_request", 16),
+    // The bus messages have no vector files: `tests/logind_replay.rs` gives them their own inputs.
+    ("logind_message", 0),
     // The details of approvals, refused attempts and deny summaries, each limit at its value and
     // one over, with an unknown critical key and an unknown ordinary one.
-    ("admin_details", 21),
+    ("admin_details", 64),
+    // `guard.toml`: every key, each bound at its value and one over, the mistakes, and the file
+    // at its size limit and one byte over.
+    ("guard_toml", 16),
+    // The webhook sender's stored notice, URL, status line, signature headers, list of
+    // destinations and link messages: the generator's seeds (every notice kind, the program bound
+    // of eight and one over, each URL, status line and header at its limit and one over, signatures
+    // made by an independent HMAC) and `tests/webhook_replay.rs`, which has its own inputs too.
+    ("notice_decode", 25),
+    // The notifier link's frames: the generator's streams at 0, 1 and 24 KiB bytes and one over,
+    // two frames, a length of 2^24 and of 2^32 - 1, and cuts.
+    ("notifier_link", 14),
+    ("webhook_text", 63),
+    // The inspector's request: each file of the list, the process ID at its edges, an unknown
+    // file, and lengths either side of five.
+    ("inspector_request", 19),
 ];
 
 #[test]
@@ -706,6 +733,120 @@ fn index_entry_on_inputs_that_open() {
     let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
     // Every bit of an entry: most flips break a rule, some give another valid entry.
     base_and_flips("index entry", &bytes, 0..bytes.len() * 8, accepts_entry);
+}
+
+#[test]
+fn snapshot_lock_on_inputs_that_open() {
+    use crypthix_types::snapshot_lock::SnapshotLock;
+
+    let seeds = seeds();
+    // The locks of the set that read, among them 64 pending changes and 64 holds.
+    for number in [1, 2, 3, 4, 5, 6, 7, 8, 10] {
+        let name = format!("tv-24-{number:04}");
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        assert!(
+            SnapshotLock::parse(&seed.bytes).is_ok(),
+            "{name} should read"
+        );
+        crypthix_fuzz_harness::snapshot_lock(&seed.bytes);
+    }
+    // And one the rules refuse, which reads as an error and is not a panic.
+    let refused = seeds
+        .iter()
+        .find(|seed| seed.name == "tv-24-0009")
+        .expect("65 pending");
+    assert!(SnapshotLock::parse(&refused.bytes).is_err());
+}
+
+#[test]
+fn admin_details_on_the_keys_and_actions_of_the_snapshot_lock() {
+    use crypthix_log::{AdminRecord, ProtectedAction};
+
+    let seeds = seeds();
+    let record = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        crypthix_fuzz_harness::admin_details(&seed.bytes);
+        AdminRecord::decode(&seed.bytes)
+    };
+    let delete = record("admin-snapshot-delete").expect("reads");
+    assert_eq!(delete.action, ProtectedAction::DeleteSnapshot);
+    assert_eq!((delete.snapshot_seq, delete.pending_id), (Some(3), Some(5)));
+    let unpin = record("admin-snapshot-unpin").expect("reads");
+    assert_eq!(unpin.action, ProtectedAction::UnpinSnapshot);
+    let largest = record("admin-snapshot-largest").expect("reads");
+    assert_eq!(largest.snapshot_seq, Some(u64::MAX));
+    let shorten = record("admin-retention-three-windows").expect("reads");
+    assert_eq!(shorten.action, ProtectedAction::ShortenRetention);
+    assert_eq!(shorten.windows, Some([1, 0, 2]));
+    let settings = record("admin-guard-settings").expect("reads");
+    assert_eq!(settings.action, ProtectedAction::GuardSettings);
+    let backend = record("admin-backend-retention").expect("reads");
+    assert_eq!(backend.action, ProtectedAction::BackendRetention);
+    let key = record("admin-notify-key").expect("reads");
+    assert_eq!(key.action, ProtectedAction::NotifyKey);
+    // Windows of two or four numbers, a snapshot number that is text and an action no one has
+    // are refused.
+    for name in [
+        "admin-retention-two-windows",
+        "admin-retention-four-windows",
+        "admin-snapshot-text",
+        "admin-unknown-action",
+    ] {
+        assert!(record(name).is_err(), "{name} should be refused");
+    }
+}
+
+#[test]
+fn snapshot_open_on_inputs_that_open() {
+    use crypthix_fuzz_harness::snapshot_open_accepts;
+
+    let seeds = seeds();
+    let accepted = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        snapshot_open_accepts(&seed.bytes)
+    };
+    // Records and their signed bodies, one with a key a reader ignores, and the entries.
+    for name in [
+        "tv-23-0001-record",
+        "tv-23-0001-signed",
+        "tv-23-0002-record",
+        "tv-23-0003-record",
+        "tv-23-0004-record",
+        "tv-23-0005-record",
+        "tv-23-0005-signed",
+        "tv-23-entry-entry",
+        "tv-23-entry-pinned",
+        "tv-23-entry-origin-2",
+        "tv-23-entry-largest",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    // And each rule broken once: an unknown critical key, a file over the limit, a changed bit of
+    // the body or the signature, and entries with a zero, a short hash and a wrong shape.
+    for name in [
+        "tv-23-0006-record",
+        "tv-23-0006-signed",
+        "tv-23-0007-record",
+        "tv-23-0022-record",
+        "tv-23-0023-record",
+        "tv-23-entry-zero-number",
+        "tv-23-entry-zero-hash",
+        "tv-23-entry-origin-3",
+        "tv-23-entry-short-hash",
+        "tv-23-entry-three-items",
+        "tv-23-entry-five-items",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
 }
 
 #[test]

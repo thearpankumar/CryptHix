@@ -1,5 +1,7 @@
 //! Walking the log from the head a root commits to, back to its first entry.
 
+use std::ops::ControlFlow;
+
 use crypthix_types::format_error::FormatError;
 use crypthix_types::id::{LogHead, LogSeq};
 use crypthix_types::store_key::StoreKey;
@@ -93,6 +95,27 @@ impl Log<'_> {
         seen: Option<LogHead>,
         visit: &mut dyn FnMut(&Entry),
     ) -> Result<ChainReport, LogError> {
+        self.verify_chain_until(head, seen, &mut |entry| {
+            visit(entry);
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// As [`Log::verify_chain`], but the walk ends when `visit` breaks: every entry from the head
+    /// down to the one that broke is checked and linked to the signed head, and nothing below it
+    /// is read, so a caller that needs only the newest entries pays only for them. The
+    /// report's `entries` counts the entries visited, and the check against `seen` is made only
+    /// when the walk runs to the end.
+    ///
+    /// # Errors
+    ///
+    /// As [`Log::verify_chain`], for the entries the walk reached.
+    pub fn verify_chain_until(
+        &self,
+        head: LogHead,
+        seen: Option<LogHead>,
+        visit: &mut dyn FnMut(&Entry) -> ControlFlow<()>,
+    ) -> Result<ChainReport, LogError> {
         if seen.is_some_and(|seen| seen.seq > head.seq) {
             return Err(LogError::new(
                 Some(head.seq),
@@ -136,8 +159,15 @@ impl Log<'_> {
                         Cause::Format(FormatError::Fork),
                     ));
                 }
-                visit(entry);
                 entries_seen += 1;
+                if visit(entry).is_break() {
+                    return Ok(ChainReport {
+                        head,
+                        entries: entries_seen,
+                        segments,
+                        used: used_at_head,
+                    });
+                }
             }
             let Some(first) = entries.first() else {
                 return Err(LogError::new(
@@ -177,8 +207,6 @@ impl Log<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::ControlFlow;
-
     use crypthix_types::backend::{Backend, ListEntry};
     use crypthix_types::format_error::FormatError;
     use crypthix_types::id::{LogEntryId, LogSeq, RootSeq};
@@ -330,6 +358,41 @@ mod tests {
             fail(&f, b.head, Some(a.head)),
             (Some(2), Cause::Format(FormatError::Fork))
         );
+    }
+
+    #[test]
+    fn a_walk_that_breaks_reads_nothing_below_the_entry_it_stopped_at() {
+        let f = Fixture::new();
+        let done = three(&f);
+        let lookup = f.lookup();
+        let mut seqs = Vec::new();
+        let report = f
+            .log(&lookup)
+            .verify_chain_until(done[2].head, None, &mut |e| {
+                seqs.push(e.seq.get());
+                if e.seq.get() == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .expect("verifies as far as it goes");
+        assert_eq!(seqs, vec![3, 2]);
+        assert_eq!(report.entries, 2);
+        // The first segment is gone, and the walk that stopped above it does not miss it; the
+        // whole walk does.
+        let _ = f.backend.delete(&done[0].key).expect("deletes");
+        let stopped = f
+            .log(&lookup)
+            .verify_chain_until(done[2].head, None, &mut |e| {
+                if e.seq.get() == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        assert!(stopped.is_ok());
+        assert!(walk(&f, done[2].head, None).is_err());
     }
 
     #[test]

@@ -54,9 +54,12 @@
 
 pub mod aad;
 pub mod argon2id;
+pub mod canary;
 pub mod config_seal;
 pub mod cx_aead;
+pub mod handout;
 pub mod hash;
+pub mod hmac;
 pub mod kdf;
 pub mod key;
 pub mod key_provider;
@@ -70,4 +73,8 @@ pub mod secure_mem;
 pub mod sign;
 #[cfg(feature = "test-rng")]
 pub mod test_rng;
+#[cfg(feature = "tls")]
+pub mod tls;
+#[cfg(feature = "tpm")]
+pub mod tpm_bridge;
 pub mod wipe;

@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
-import { agentAddCommand, approveCommand, buildAgentSection, revokeCommand, sendToTerminal } from "../src/commands";
+import { agentAddCommand, approveCommand, buildAgentSection, incidentCommand, revokeCommand, rollbackCommand, sendToTerminal } from "../src/commands";
 
 class FakeTerminal {
   sent: Array<[string, boolean | undefined]> = [];
@@ -21,6 +21,31 @@ test("a prompt number that is not digits, or an answer that is not listed, makes
     assert.throws(() => approveCommand(id, "once"), /prompt number/, JSON.stringify(id));
   }
   assert.throws(() => approveCommand("1", "yes" as never), /answer/);
+});
+
+test("a rollback is typed as a dry run first or as the real command and nothing else rides along", () => {
+  assert.equal(rollbackCommand(true), "crypthix rollback --dry-run");
+  assert.equal(rollbackCommand(false), "crypthix rollback");
+  assert.equal(rollbackCommand.length, 1, "the command takes no program or option");
+});
+
+test("an incident action is typed with the incident number and its own options, and nothing else rides along", () => {
+  for (const action of ["show", "close", "rollback", "rotate", "revoke", "unfreeze"] as const) {
+    assert.equal(incidentCommand(action, "40"), `crypthix incident ${action} 40`);
+  }
+  assert.equal(incidentCommand("rollback", "40", { dryRun: true }), "crypthix incident rollback 40 --dry-run");
+  assert.equal(incidentCommand("unfreeze", "40", { wholeVault: true }), "crypthix incident unfreeze 40 --whole-vault");
+  assert.equal(incidentCommand("rotate", "40", { wholeVault: true }), "crypthix incident rotate 40", "the whole vault is for an unfreeze only");
+  assert.equal(incidentCommand("close", "40", { dryRun: true }), "crypthix incident close 40", "a dry run is for a rollback only");
+});
+
+test("an incident number that is not digits, or an action that is not listed, makes no command", () => {
+  for (const id of ["", "x", "1 2", "1;rm -rf ~", "1\n", "-1", "0", "00", "0x1", "1".repeat(19), "$(id)", "1\u0000"]) {
+    assert.throws(() => incidentCommand("rollback", id), /incident number/, JSON.stringify(id));
+  }
+  for (const action of ["list", "rollback 1; id", "", "Rollback"]) {
+    assert.throws(() => incidentCommand(action as never, "1"), /incident action/, JSON.stringify(action));
+  }
 });
 
 test("the terminal gets the text and is never told to run it", () => {

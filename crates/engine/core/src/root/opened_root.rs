@@ -37,6 +37,10 @@ impl OpenedRoot {
             fields.features,
         )
         .with_keyring_gen(self.content.keyring_gen)
+        .with_snapshot_lock(
+            self.content.snapshot_lock.ticks,
+            self.content.snapshot_lock.next_id,
+        )
     }
 
     /// The keyring generation of this root is not below the last accepted root's (a reader's
@@ -47,6 +51,17 @@ impl OpenedRoot {
     /// [`FormatError::Rollback`] for a lower generation.
     pub fn check_keyring_gen(&self, last: &AcceptedRoot) -> Result<(), FormatError> {
         last.check_keyring_gen(self.content.keyring_gen)
+    }
+
+    /// The snapshot lock of this root does not lower the tick counter or the next pending number
+    /// of the last accepted root (a reader's check of the sealed part, after
+    /// [`VerifiedRoot::open`]).
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::Rollback`] for a lower counter or number.
+    pub fn check_snapshot_lock(&self, last: &AcceptedRoot) -> Result<(), FormatError> {
+        last.check_snapshot_lock(&self.content.snapshot_lock)
     }
 
     /// The newest entry of the genome log that this root commits to, present exactly when the
@@ -164,6 +179,19 @@ impl OpenedRoot {
     #[must_use]
     pub const fn gc_candidates(&self) -> Option<&TreeRoot<BlobRef>> {
         self.content.gc_candidates.as_ref()
+    }
+
+    /// The snapshot lock state (format spec 14.1, key 6): pending changes, holds and ticks.
+    #[must_use]
+    pub const fn snapshot_lock(&self) -> &crypthix_types::snapshot_lock::SnapshotLock {
+        &self.content.snapshot_lock
+    }
+
+    /// The tree of live snapshots (format spec 14.1, key 3), if any: only with `ro_compat`
+    /// bit 1.
+    #[must_use]
+    pub const fn snapshot_set(&self) -> Option<&TreeRoot<BlobRef>> {
+        self.content.snapshot_set.as_ref()
     }
 
     /// The device names.

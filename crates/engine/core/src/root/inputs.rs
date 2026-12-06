@@ -255,6 +255,24 @@ impl VerifiedCertificate {
         })
     }
 
+    /// The signer of snapshot records that this certificate stands for: its `sig_pk` and
+    /// `device_id`, if it is of `vault_id` and holds `sign-root`, the capability of the device
+    /// that commits roots, since a record names a root and the root's snapshot set lists it
+    /// (FS-76, v0.53).
+    ///
+    /// # Errors
+    ///
+    /// `CertChain` for another vault's certificate or one without the capability.
+    pub fn snapshot_signer(&self, vault_id: &VaultId) -> Result<CertifiedSigner, FormatError> {
+        if self.vault_id != *vault_id || self.capabilities & CAPABILITY_SIGN_ROOT == 0 {
+            return Err(FormatError::CertChain);
+        }
+        Ok(CertifiedSigner {
+            key: self.key,
+            device_id: self.device_id,
+        })
+    }
+
     /// The certificate's `sig_pk`.
     #[must_use]
     pub const fn key(&self) -> &VerifyingKey {

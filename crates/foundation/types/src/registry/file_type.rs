@@ -31,7 +31,7 @@ pub enum FileType {
     DeviceState,
     /// Log segment, `0x0B`. Reserved for Phase 3.
     LogSegment,
-    /// Snapshot root, `0x0C`. Reserved for Phase 3.
+    /// Snapshot record, `0x0C` (format spec 14.1).
     SnapshotRoot,
     /// Queue job, `0x0D`. Device-local.
     QueueJob,

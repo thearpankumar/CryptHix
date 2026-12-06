@@ -390,6 +390,9 @@ fn entries_appended_alone_land_with_their_own_root_and_are_listed_with_what_they
         policy: Some([4; 32]),
         previous_policy: None,
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     let seq = vault
         .append_log(
@@ -444,6 +447,9 @@ fn the_newest_taint_record_is_the_set_of_tainted_projects_and_a_review_empties_i
         policy,
         previous_policy: None,
         taint: Some(set),
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     let set = |tag: u8| TaintSet {
         all: false,
@@ -518,6 +524,32 @@ fn the_newest_taint_record_is_the_set_of_tainted_projects_and_a_review_empties_i
 }
 
 #[test]
+fn a_change_of_a_backends_retention_is_logged_as_guard_signal_s8_in_the_ordinary_quota() {
+    // M-42, M-99: the signal is an entry of kind 8 (GuardAlert) with the action 14 and no
+    // presence; it is not an approval and does not use the protected quota.
+    let (path, id) = make("s8");
+    let mut vault = held(&path, &id);
+    let seq = vault
+        .log_backend_retention_change(NOW + 1, 1000, [9; 32])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seq, 2);
+    let (lines, report) = report(&vault);
+    assert_eq!(report.entries, 2, "the first Commit and the signal");
+    assert!(
+        lines[0]
+            .text
+            .starts_with("GuardAlert backend-retention by uid 1000"),
+        "{}",
+        lines[0].text
+    );
+    assert!(lines[0].text.contains("presence none"), "{}", lines[0].text);
+    // It survives a reopen and verifies as part of the chain.
+    drop(vault);
+    let vault = held(&path, &id);
+    assert_eq!(self::report(&vault).1.entries, 2);
+}
+
+#[test]
 fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confirmed() {
     use crypthix_log::{AdminRecord, Draft, KIND_POLICY_CHANGE, Presence, ProtectedAction};
     let (path, id) = make("policy");
@@ -539,6 +571,9 @@ fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confi
             policy: Some([hash; 32]),
             previous_policy: None,
             taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         };
         Draft {
             kind: KIND_POLICY_CHANGE,
@@ -577,4 +612,220 @@ fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confi
     let wrong = Passphrase::new_normalized("coral ladder pepper violet mosaic".to_owned())
         .expect("passphrase");
     assert!(vault.confirm(&Credential::Passphrase(&wrong)).is_err());
+}
+
+#[test]
+fn the_newest_guard_settings_approval_names_the_text_and_a_policy_change_is_never_read_for_it() {
+    use crypthix_log::{
+        AdminRecord, Draft, KIND_APPROVAL, KIND_POLICY_CHANGE, Presence, ProtectedAction,
+    };
+    let (path, id) = make("guardsettings");
+    let mut vault = held(&path, &id);
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        None
+    );
+    let entry = |kind, action, hash: Option<u8>| {
+        let record = AdminRecord {
+            action,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: hash.map(|h| [h; 32]),
+            previous_policy: None,
+            taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
+        };
+        Draft {
+            kind,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    let settings = |hash| entry(KIND_APPROVAL, ProtectedAction::GuardSettings, hash);
+    vault
+        .append_log(vec![settings(Some(1))], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A policy change and another protected action name hashes too; neither is guard.toml.
+    vault
+        .append_log(
+            vec![
+                entry(KIND_POLICY_CHANGE, ProtectedAction::PolicyLoosen, Some(7)),
+                entry(KIND_APPROVAL, ProtectedAction::Unfreeze, Some(8)),
+            ],
+            NOW + 2,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([1; 32]))
+    );
+    vault
+        .append_log(vec![settings(Some(2))], NOW + 3)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([2; 32])),
+        "the newest wins"
+    );
+    // A change back to the defaults names no hash and is not skipped for the older one.
+    vault
+        .append_log(vec![settings(None)], NOW + 4)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(None)
+    );
+}
+
+#[test]
+fn the_newest_notify_approval_names_the_list_and_no_other_action_is_read_for_it() {
+    use crypthix_log::{AdminRecord, Draft, KIND_APPROVAL, Presence, ProtectedAction};
+    let (path, id) = make("notifysettings");
+    let mut vault = held(&path, &id);
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a log that never named a list says none"
+    );
+    let entry = |action, hash: Option<u8>| {
+        let record = AdminRecord {
+            action,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: hash.map(|h| [h; 32]),
+            previous_policy: None,
+            taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
+        };
+        Draft {
+            kind: KIND_APPROVAL,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, Some(1))], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The guard's settings and another protected action name hashes too; neither is the list.
+    vault
+        .append_log(
+            vec![
+                entry(ProtectedAction::GuardSettings, Some(7)),
+                entry(ProtectedAction::Unfreeze, Some(8)),
+            ],
+            NOW + 2,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([1; 32]))
+    );
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([7; 32])),
+        "the guard's own reading is not moved by a list"
+    );
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, Some(2))], NOW + 3)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([2; 32])),
+        "the newest wins"
+    );
+    // A record that names no hash (the daemon writes the hash of an empty text instead) is read
+    // as no list, never as the older one.
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, None)], NOW + 4)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(None)
+    );
+}
+
+#[test]
+fn reading_the_newest_settings_hash_stops_at_the_first_match_and_reads_no_older_segment() {
+    use crypthix_log::{AdminRecord, Draft, KIND_APPROVAL, Presence, ProtectedAction};
+    let (path, id) = make("settingsstop");
+    let mut vault = held(&path, &id);
+    let entry = |action, hash: u8| {
+        let record = AdminRecord {
+            action,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: Some([hash; 32]),
+            previous_policy: None,
+            taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
+        };
+        Draft {
+            kind: KIND_APPROVAL,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, 1)], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    vault
+        .append_log(vec![entry(ProtectedAction::Unfreeze, 2)], NOW + 2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The segment of entry 1 (the first of the log) is lost: a walk of the whole chain fails on
+    // it, one that stops at the newest list never opens it.
+    let mut names: Vec<PathBuf> = fs::read_dir(path.join("store/log"))
+        .expect("log folder")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3, "init's segment and the two appended");
+    let oldest = &names[0];
+    fs::remove_file(oldest).expect("removes the oldest segment");
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([1; 32])),
+        "the walk stops at the newest list"
+    );
+    assert!(
+        vault.latest_guard_settings().is_err(),
+        "a reader that finds no match must go on to the oldest segment and meet the loss"
+    );
 }

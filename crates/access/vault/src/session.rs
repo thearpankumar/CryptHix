@@ -17,7 +17,9 @@ use crypthix_core::root::{
 use crypthix_core::table::{EpochKeyring, EpochKeys};
 use crypthix_core::trust::{ConfigFile, select_certificates};
 use crypthix_crypto::argon2id::KdfParams;
-use crypthix_crypto::key::MacKey;
+use crypthix_crypto::kdf::{self, KdfContext};
+use crypthix_crypto::key::{KdfKey, MacKey};
+use crypthix_crypto::label::KdfKeyLabel;
 use crypthix_crypto::sign::SigningKey;
 use crypthix_keys::{
     Credential, KeysError, UnlockHints, Unlocked, config_seal_key, open_device_key_file, unlock,
@@ -115,6 +117,8 @@ pub struct Ctx {
     pub device_id: DeviceId,
     /// This device's signing key.
     pub signer: SigningKey,
+    /// `K_canary = KDF(RK, -, kdf/canary-seed, vault_id)`, the seed of the guard's decoys (A-14).
+    pub canary_seed: KdfKey,
     /// `K_state`.
     pub state_key: MacKey,
 }
@@ -583,6 +587,13 @@ pub fn open_vault(
         .map_err(|error| VaultError::damage("config seal", &error))?;
     let gear = GearTable::derive(&seed, vault_id)
         .map_err(|error| VaultError::failed("chunker table", &error))?;
+    let canary_seed = kdf::kdf(
+        &root_key,
+        None,
+        KdfKeyLabel::CanarySeed,
+        &KdfContext::new().field(vault_id.as_bytes()),
+    )
+    .map_err(|error| VaultError::failed("canary seed", &error))?;
     let mut opened = Opened {
         ctx: Ctx {
             vault_id: *vault_id,
@@ -595,6 +606,7 @@ pub fn open_vault(
             gear,
             device_id,
             signer,
+            canary_seed,
             state_key,
         },
         root,
@@ -618,6 +630,50 @@ pub fn open_vault(
         opened.retrusted = true;
     }
     Ok(opened)
+}
+
+/// The most bytes of a root file read to open an older root.
+pub(crate) const ROOT_READ: u64 = 2 << 20;
+
+/// An older stored root (FS-79 except monotonicity, which is for the newest root) and the keys
+/// of its epochs. When `expect` is given the file must hash to it first (`Binding`), before
+/// anything in it is looked at.
+///
+/// # Errors
+///
+/// The read, the hash, or the first failing check of FS-79.
+pub(crate) fn read_root(
+    backend: &dyn Backend,
+    ctx: &Ctx,
+    seq: RootSeq,
+    expect: Option<&crypthix_crypto::hash::Hash32>,
+) -> Result<(OpenedRoot, EpochKeyring), VaultError> {
+    let file = backend
+        .get(
+            &StoreKey::Root(seq),
+            ByteRange::prefix(ROOT_READ),
+            ReadMode::Uncached,
+        )
+        .map_err(|e| VaultError::damage("reading a root", &e))?;
+    if let Some(hash) = expect
+        && crypthix_crypto::hash::hash(crypthix_crypto::label::HashLabel::RootChain, &file) != *hash
+    {
+        return Err(VaultError::damage(
+            "the snapshot's root",
+            &crypthix_types::format_error::FormatError::Binding,
+        ));
+    }
+    let (root, _checked) = verify_root(
+        &file,
+        seq,
+        &ctx.unlocked,
+        &ctx.config,
+        &ctx.set,
+        &ctx.certificates,
+        &LastAccepted::Nothing,
+    )?;
+    let ring = epoch_keyring(&ctx.unlocked, &root)?;
+    Ok((root, ring))
 }
 
 /// The keys of every epoch of `root` that is not retired and whose KEK `unlocked` holds.

@@ -4,6 +4,7 @@ mod agent_evidence;
 mod cgroup;
 mod error;
 mod hash_cache;
+mod integrity;
 mod launch_flags;
 mod namespaces;
 mod proc_stat;
@@ -20,6 +21,7 @@ pub use agent_evidence::{
 pub use cgroup::{MAX_CGROUP_LEN, parse_cgroup};
 pub use error::IdentityError;
 pub use hash_cache::{ExeStat, HashCache, MAX_CACHE_ENTRIES, RACY_NANOS};
+pub use integrity::{BinaryIntegrity, Requirement};
 pub use launch_flags::{LaunchFlag, LaunchFlags, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN, passwd_home};
 pub use namespaces::{NamespaceIds, Placement};
 pub use proc_stat::{MAX_STAT_LEN, ProcStat};
@@ -28,6 +30,6 @@ pub use process_identity::{Ancestor, Ancestry, HardeningMode, ProcessIdentity};
 pub use program_id::{ExeHash, FileId, ProgramId};
 #[cfg(target_os = "linux")]
 pub use resolver::{
-    MAX_ANCESTORS, MAX_EXE_BYTES, MAX_HASH_BYTES_PER_RESOLVE, Resolver, ResolverStats,
-    hash_executable,
+    DirectOpener, MAX_ANCESTORS, MAX_EXE_BYTES, MAX_HASH_BYTES_PER_RESOLVE, ProcFile, ProcOpener,
+    Resolver, ResolverStats, hash_executable, own_namespaces,
 };

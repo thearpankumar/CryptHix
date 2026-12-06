@@ -3,8 +3,9 @@
 //! The [`Bus`] trait carries jobs between daemon components. The [`EmbeddedQueue`] is its
 //! persistent in-process implementation (M1): every job is a file of type `0x0D` in
 //! `device/queue/`, authenticated with a MAC under the device's queue key, numbered per sender
-//! and expiring (format spec section 16, FS-86, M-12, T-24, T-52). The RabbitMQ adapter (M2),
-//! signed events (M3) and webhooks (M4) are other items and are not here.
+//! and expiring (format spec section 16, FS-86, M-12, T-24, T-52). The webhooks (M4: notices,
+//! their signature, the outbox of each destination and the HTTPS sender) are the `webhooks`
+//! feature; the RabbitMQ adapter (M2) and signed events (M3) are other items and are not here.
 
 pub mod bus;
 pub mod clock;
@@ -14,6 +15,8 @@ mod queue;
 pub mod queue_fs;
 mod queue_key;
 pub mod queue_name;
+#[cfg(feature = "webhooks")]
+pub mod webhooks;
 
 pub use bus::{
     AckToken, Bus, BusError, Delivery, FullKind, JobId, PresenceWitness, Publish, Received, Refusal,

@@ -36,6 +36,11 @@ impl Arena {
         self.region.level()
     }
 
+    /// Pages in the arena's mapping, which is what the pool's cap counts.
+    pub(crate) fn pages(&self) -> usize {
+        self.region.len() / crate::secure_mem::region::Region::page_size()
+    }
+
     /// Slots in the arena.
     pub(crate) const fn slots(&self) -> usize {
         self.region.len() / SLOT_LEN

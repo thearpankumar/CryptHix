@@ -29,7 +29,7 @@ const FILE: &str = "crypthix/v0/tv-11-pack.json";
 const GROUPS: [(&str, usize); 3] = [
     ("PackBuild", 31),
     ("PackHeaderSeal", 3),
-    ("PackHeaderOpen", 92),
+    ("PackHeaderOpen", 93),
 ];
 
 fn keys(test: &Value) -> PackKeys {

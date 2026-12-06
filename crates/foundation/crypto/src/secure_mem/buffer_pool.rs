@@ -113,6 +113,14 @@ impl BufferPool {
         drop(rejected);
     }
 
+    /// Unmaps every idle buffer, wiped and with no lock held (M-11).
+    pub(crate) fn drain(&self) {
+        let taken: Vec<SecretVec<u8>> = self.lock().iter_mut().flat_map(std::mem::take).collect();
+        let bytes: usize = taken.iter().map(|vec| vec.as_slice().len()).sum();
+        lock_budget::pool_idle_removed(bytes);
+        drop(taken);
+    }
+
     /// Buffers idle now.
     #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) fn idle_count(&self) -> usize {

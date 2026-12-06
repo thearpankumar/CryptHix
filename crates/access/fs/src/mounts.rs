@@ -11,6 +11,7 @@
 //! its mount is looked up in `/proc/self/mountinfo` by the mount ID the descriptor itself
 //! reports, and it must be a `fuse.crypthix` mount of that user at that very path.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::CString;
 use std::fmt;
@@ -38,6 +39,9 @@ pub fn mount_data(device: i32, user: u32, group: u32) -> String {
 pub struct MountInfo {
     /// The mount ID.
     pub id: u32,
+    /// The kernel number of the file system's device (`major << 20 | minor`, the `s_dev` the
+    /// BPF guard sees), or none when the table's `major:minor` does not fit it.
+    pub device: Option<u32>,
     /// Where it is mounted, with the escapes undone.
     pub mount_point: Vec<u8>,
     /// The file system type.
@@ -68,11 +72,30 @@ fn parse_line(line: &[u8]) -> Option<MountInfo> {
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
     Some(MountInfo {
         id: std::str::from_utf8(fields.first()?).ok()?.parse().ok()?,
+        device: fields.get(2).and_then(|field| parse_device(field)),
         mount_point: unescape(fields.get(4)?),
         fstype: text(fstype)?,
         source: text(source)?,
         super_options: text(super_options)?,
     })
+}
+
+/// `major:minor` as the kernel's device number: the major below 2^12 and the minor below 2^20.
+fn parse_device(field: &[u8]) -> Option<u32> {
+    let (major, minor) = std::str::from_utf8(field).ok()?.split_once(':')?;
+    let (major, minor): (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+    (major < 1 << 12 && minor < 1 << 20).then_some(major << 20 | minor)
+}
+
+/// The device numbers of the `fuse.crypthix` mounts in a mount table (O4: the BPF guard refuses
+/// an unmount of these by anyone but the helper).
+#[must_use]
+pub fn vault_devices(table: &[MountInfo]) -> HashSet<u32> {
+    table
+        .iter()
+        .filter(|mount| mount.fstype == MOUNT_FSTYPE)
+        .filter_map(|mount| mount.device)
+        .collect()
 }
 
 /// Undoes the octal escapes of the mount table (`\040` is a space).
@@ -296,5 +319,28 @@ garbage line
         assert!(!authorizes(&table, 99, 1000, b"/home/v/sshfs"));
         assert!(!authorizes(&table, 5000, 1000, b"/home/u/vault"));
         assert!(!authorizes(&[], 97, 1000, b"/home/u/vault"));
+    }
+
+    #[test]
+    fn only_crypthix_mounts_are_vault_devices() {
+        let table = parse_mountinfo(TABLE);
+        assert_eq!(vault_devices(&table), HashSet::from([50, 51, 53]));
+        let other = parse_mountinfo(
+            b"40 25 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n41 25 0:33 / /mnt/f rw - fuse.other o rw\n",
+        );
+        assert!(vault_devices(&other).is_empty());
+    }
+
+    #[test]
+    fn a_device_the_kernel_cannot_number_is_left_out_at_its_edges() {
+        let line = |dev: &str| format!("1 2 {dev} / /x rw - fuse.crypthix c rw\n");
+        let devices = |dev: &str| vault_devices(&parse_mountinfo(line(dev).as_bytes()));
+        assert_eq!(devices("4095:1048575"), [4095 << 20 | 1_048_575].into());
+        assert!(devices("4096:1").is_empty(), "major one over");
+        assert!(devices("1:1048576").is_empty(), "minor one over");
+        assert!(devices("x:1").is_empty());
+        assert!(devices("1").is_empty());
+        // The line itself still reads: only its device is missing.
+        assert_eq!(parse_mountinfo(line("4096:1").as_bytes()).len(), 1);
     }
 }

@@ -23,11 +23,13 @@ crypthix-core = { path = "crates/engine/core" }
 crypthix-keys = { path = "crates/engine/keys" }
 crypthix-store = { path = "crates/engine/store" }
 crypthix-log = { path = "crates/engine/log" }
+crypthix-snapshot = { path = "crates/engine/snapshot" }
 crypthix-vault = { path = "crates/access/vault" }
 crypthix-hardening = { path = "crates/security/hardening" }
 crypthix-api = { path = "crates/access/api" }
-crypthix-fs = { path = "crates/access/fs" }
+crypthix-fs = { path = "crates/access/fs", default-features = false }
 crypthix-policy = { path = "crates/access/policy" }
+crypthix-guard = { path = "crates/security/guard" }
 
 # External crates.
 cargo_metadata = "0.23"

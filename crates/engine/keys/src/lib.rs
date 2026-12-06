@@ -15,6 +15,8 @@ mod log_key_file;
 mod new_epoch;
 mod provider;
 mod slot_file;
+#[cfg(feature = "tpm")]
+pub mod tpm;
 mod vault_sign_file;
 mod wraps;
 

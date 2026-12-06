@@ -9,6 +9,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-crypto.workspace = true
+
+[dev-dependencies]
+crypthix-crypto = { workspace = true, features = ["vectors"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "touch"
+harness = false
+
+[[bench]]
+name = "playbook_step"
+harness = false

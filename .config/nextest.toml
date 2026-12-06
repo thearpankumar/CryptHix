@@ -20,6 +20,7 @@ binary_id(crypthix-crypto::secure_mem_linux) & (
     | test(=a_reserve_larger_than_the_default_is_kept_from_buffers)
     | test(=a_secret_arena_refused_at_fault_time_falls_back_to_locked)
     | test(=secret_memory_accounting_model)
+    | test(=released_arenas_leave_no_secret_mapping_and_a_new_key_maps_another)
 )
 | (binary_id(crypthix-crypto::zstd_memory_linux) & test(=a_small_context_is_locked_when_the_limit_has_room))
 """
@@ -37,7 +38,10 @@ threads-required = "num-test-threads"
 
 # Tests that skip a check the system cannot run say so on standard error and pass; their output
 # is shown at the end of the run, passed or not, so a skip is never mistaken for a full pass.
-# CI sets CRYPTHIX_REQUIRE_SECRETMEM=1, which turns those skips into failures.
+# CI sets CRYPTHIX_REQUIRE_SECRETMEM=1, which turns those skips into failures. The Landlock tests
+# (`crypthix-hardening`'s `landlock::tests` and `crypthixd`'s `sandbox::tests`) skip the same way
+# where the kernel lacks the ABI they need, and fail where CRYPTHIX_REQUIRE_LANDLOCK=<ABI> says
+# the system has it (the newest ABI in use is 6).
 [[profile.default.overrides]]
 filter = """
 (binary_id(crypthix-crypto) & test(/^secure_mem::region::region::tests::(\
@@ -68,6 +72,8 @@ regions_are_wiped_before_they_are_freed\
 | binary_id(crypthixd::process)
 | binary_id(crypthix-cli::daemon_mode)
 | (binary_id(crypthixd) & test(/^startup::tests::/))
+| (binary_id(crypthixd) & test(/^sandbox::tests::/))
+| (binary_id(crypthix-hardening) & test(/^landlock::tests::/))
 """
 success-output = "final"
 

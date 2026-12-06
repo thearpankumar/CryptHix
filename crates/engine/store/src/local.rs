@@ -310,8 +310,19 @@ impl<F: Fs> Backend for LocalBackend<F> {
 
     fn delete(&self, key: &StoreKey) -> Result<DeleteOutcome, BackendError> {
         self.check_alive()?;
-        // The sweep deletes shards and nothing else; a root, config or key is never deleted
-        // (FS-80: a root sequence is never reused).
+        // The sweep deletes shards; a share slot is removed when its owner takes a TPM slot away
+        // (O3: only the key layer deletes a slot, and only one it read as a TPM slot). A root,
+        // config or key is never deleted (FS-80: a root sequence is never reused).
+        if matches!(key, StoreKey::Slot(_)) {
+            let removed = self.fs.remove(&store_path(key)).map_err(map_error)?;
+            // A removal that a crash undoes would keep a slot the user took away.
+            self.sync(Self::parent(&store_path(key)))?;
+            return Ok(if removed {
+                DeleteOutcome::Deleted
+            } else {
+                DeleteOutcome::NotFound
+            });
+        }
         if !matches!(key, StoreKey::Shard(_)) {
             return Err(BackendError::Unsupported);
         }

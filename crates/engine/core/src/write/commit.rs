@@ -161,6 +161,13 @@ pub struct RootExtras {
     /// The head of the genome log the root carries when the commit has no [`CommitLog`] to
     /// append to it: copied from the base root, and present exactly when `ro_compat` bit 0 is.
     pub log_head: Option<LogHead>,
+    /// The snapshot tree (format spec 14.1, key 3): copied from the base root, so no commit
+    /// ever drops a snapshot (FS-21: a writer must not lose what it carries). A commit that
+    /// changes the set is [`Writer::commit_with_snapshots`].
+    pub snapshot_set: Option<TreeRoot<BlobRef>>,
+    /// The snapshot lock state (key 6, E17): pending changes, holds and the tick counter,
+    /// copied from the base root; a commit that changes it gives the new state.
+    pub snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock,
 }
 
 impl RootExtras {
@@ -174,6 +181,8 @@ impl RootExtras {
             device_names: root.device_names().to_vec(),
             superseded_share_sets: root.superseded_share_sets().to_vec(),
             log_head: root.log_head(),
+            snapshot_set: root.snapshot_set().cloned(),
+            snapshot_lock: root.snapshot_lock().clone(),
         }
     }
 }
@@ -283,7 +292,7 @@ impl<'a> Writer<'a> {
         changes: impl IntoIterator<Item = Change<'c>>,
         params: &CommitParams<'_>,
     ) -> Result<CommitOutcome, WriteError> {
-        self.commit_inner(base, changes, params, None)
+        self.commit_inner(base, changes, params, None, None)
     }
 
     /// The marking commit of garbage collection (FS-91): [`commit`](Self::commit) that also
@@ -311,7 +320,29 @@ impl<'a> Writer<'a> {
         params: &CommitParams<'_>,
         candidates: &[crate::table::CandidateEntry],
     ) -> Result<CommitOutcome, WriteError> {
-        self.commit_inner(base, changes, params, Some(candidates))
+        self.commit_inner(base, changes, params, Some(candidates), None)
+    }
+
+    /// The commit of a snapshot change (E11): [`commit`](Self::commit) that also writes the
+    /// tree of `snapshots` (kind 0x07 nodes, sorted by sequence number, strictly increasing,
+    /// at most [`MAX_SNAPSHOTS`](crate::root::MAX_SNAPSHOTS)) and names it in the root in place
+    /// of the base root's. The caller gives the whole list it wants live after the commit: a
+    /// create adds one entry, a prune leaves some out, and an empty list names no tree. The new
+    /// tree is read back from the store through the real tree code and must hold exactly this
+    /// list before the root is put.
+    ///
+    /// # Errors
+    ///
+    /// As [`commit`](Self::commit), `Limit` for a list over the bound, `Schema` for one that is
+    /// not strictly increasing, and `Feature` when the root's features lack `ro_compat` bit 1.
+    pub fn commit_with_snapshots<'c>(
+        &self,
+        base: Base<'_>,
+        changes: impl IntoIterator<Item = Change<'c>>,
+        params: &CommitParams<'_>,
+        snapshots: &[crate::table::SnapshotEntry],
+    ) -> Result<CommitOutcome, WriteError> {
+        self.commit_inner(base, changes, params, None, Some(snapshots))
     }
 
     #[expect(
@@ -324,9 +355,13 @@ impl<'a> Writer<'a> {
         changes: impl IntoIterator<Item = Change<'c>>,
         params: &CommitParams<'_>,
         candidates: Option<&[crate::table::CandidateEntry]>,
+        snapshots: Option<&[crate::table::SnapshotEntry]>,
     ) -> Result<CommitOutcome, WriteError> {
         if !self.limits.is_valid() {
             return Err(FormatError::Limit.into());
+        }
+        if let Some(list) = snapshots {
+            check_snapshot_list(list, params)?;
         }
         // A list longer than a reader accepts would stop every later commit (FS-91): the marking
         // step writes at most `candidate_entries`, and what does not fit waits for a later mark.
@@ -399,6 +434,7 @@ impl<'a> Writer<'a> {
         let key_changes = state.key_entries.clone();
         let key_root = self.write_key_table(&ctx, &mut state, base_reader.as_ref(), epoch)?;
         let candidate_root = self.candidate_root(&ctx, &mut state, candidates, params, epoch)?;
+        let snapshot_root = self.snapshot_root(&ctx, &mut state, snapshots, params, epoch)?;
         // 3. the location tree, whose nodes join the pack being filled and which writes it, and
         // the pack table, which needs every pack written so far.
         state.out.forget_abandoned_locations()?;
@@ -442,11 +478,14 @@ impl<'a> Writer<'a> {
         // The final check reads the medium: nothing kept earlier in this commit answers it.
         let held = start_final_check(base_reader.as_ref(), &overlay, &commit_cache, &commit_nodes);
         self.verify_new_roots(&roots, base_reader.as_ref(), &stored, &made, &signers)?;
+        if let Some(list) = snapshots {
+            self.verify_snapshot_tree(&roots, snapshot_root.as_ref(), list)?;
+        }
         note_caches(&final_nodes, held, &final_cache);
         // 5. seal and sign the root, and only then put it.
         let objects = made.objects();
         let facts = Facts::new(&objects, change_count, None);
-        self.seal_and_put(base, roots, params, candidate_root, &facts)
+        self.seal_and_put(base, roots, params, (candidate_root, snapshot_root), &facts)
     }
 
     /// A commit never mixes epochs in one root: only a rotation changes the active epoch.
@@ -528,7 +567,7 @@ impl<'a> Writer<'a> {
         base: Base<'_>,
         roots: TreeRoots,
         params: &CommitParams<'_>,
-        candidate_root: Option<TreeRoot<BlobRef>>,
+        (candidate_root, snapshot_set): (Option<TreeRoot<BlobRef>>, Option<TreeRoot<BlobRef>>),
         facts: &Facts<'_>,
     ) -> Result<CommitOutcome, WriteError> {
         let log_head = Self::append_to_log(base, params, facts)?;
@@ -547,6 +586,8 @@ impl<'a> Writer<'a> {
                 device_names: params.extras.device_names.clone(),
                 superseded_share_sets: params.extras.superseded_share_sets.clone(),
                 log_head,
+                snapshot_set,
+                snapshot_lock: params.extras.snapshot_lock.clone(),
             },
         };
         let accepted;
@@ -708,6 +749,51 @@ impl<'a> Writer<'a> {
             writer.push(entry)?;
         }
         Ok(Some(writer.finish()?))
+    }
+
+    /// The snapshot tree the new root names: the one the caller asked for, else the base root's.
+    fn snapshot_root(
+        &self,
+        ctx: &Ctx<'_>,
+        state: &mut State<'_>,
+        snapshots: Option<&[crate::table::SnapshotEntry]>,
+        params: &CommitParams<'_>,
+        epoch: Epoch,
+    ) -> Result<Option<TreeRoot<BlobRef>>, WriteError> {
+        let Some(entries) = snapshots else {
+            return Ok(params.extras.snapshot_set.clone());
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let key = self.ring.get(epoch)?.meta_key(MetaKind::Snapshot)?;
+        let State { out, meta, .. } = state;
+        let place = BlobPlacer::new(&ctx.store, out, meta, MetaKind::Snapshot, key, epoch);
+        let mut writer = TreeWriter::new(place, key.split_key());
+        for entry in entries {
+            writer.push(*entry)?;
+        }
+        Ok(Some(writer.finish()?))
+    }
+
+    /// The final check of a snapshot change: the tree the root will name, read from the store
+    /// uncached through the real tree code, holds exactly the list the caller asked for.
+    fn verify_snapshot_tree(
+        &self,
+        roots: &TreeRoots,
+        written: Option<&TreeRoot<BlobRef>>,
+        wanted: &[crate::table::SnapshotEntry],
+    ) -> Result<(), WriteError> {
+        let cache = PackCache::new(self.limits.pack_cache_bytes);
+        let nodes = crate::tree::NodeCache::new(self.limits.node_cache_bytes);
+        let reader = VaultReader::open_for_commit(self.backend, self.ring, roots.clone(), &cache)?
+            .with_commit_nodes(&nodes);
+        let read = reader.snapshot_entries(written)?;
+        if read == wanted {
+            Ok(())
+        } else {
+            Err(FormatError::Binding.into())
+        }
     }
 
     fn write_locations(
@@ -961,6 +1047,24 @@ fn hand_over<'w>(
         records,
         active,
     }
+}
+
+/// What a snapshot list must be before anything is stored: within the bound, strictly
+/// increasing by sequence number, and only in a root whose features have `ro_compat` bit 1.
+fn check_snapshot_list(
+    list: &[crate::table::SnapshotEntry],
+    params: &CommitParams<'_>,
+) -> Result<(), WriteError> {
+    if list.len() > crate::root::MAX_SNAPSHOTS {
+        return Err(FormatError::Limit.into());
+    }
+    if list.windows(2).any(|pair| pair[0].seq >= pair[1].seq) {
+        return Err(FormatError::Schema.into());
+    }
+    if !list.is_empty() && !params.features.has_snapshots() {
+        return Err(FormatError::Feature.into());
+    }
+    Ok(())
 }
 
 /// An object ID and a version.

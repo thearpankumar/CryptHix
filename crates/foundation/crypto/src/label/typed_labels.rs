@@ -9,13 +9,13 @@ derive_labels! {
     SealKeyLabel => SealKey {
         KeyringWrap, VaultSignWrap, DeviceKeyWrap, ConfigSeal, LogKeyWrap, DekWrap, PackKeyWrap,
         IndexKey, KeyTableKey, LocationKey, PackTableKey, RootSeal, ManifestKey, ChunkKey,
-        PackHeaderKey, ShardHeaderKey,
+        PackHeaderKey, ShardHeaderKey, TpmSigner,
     }
 }
 
 derive_labels! {
     /// The labels that derive a [`MacKey`].
-    MacKeyLabel => MacKey { DeviceState, QueueMac, BlobIdKey, PlaintextMacKey, TreeSplitKey, }
+    MacKeyLabel => MacKey { DeviceState, QueueMac, WebhookSecret, BlobIdKey, PlaintextMacKey, TreeSplitKey, }
 }
 
 derive_labels! {

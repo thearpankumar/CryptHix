@@ -3,13 +3,15 @@
 //! the daemon needs no privilege and `user_allow_other` is never set. It answers one question,
 //! asked by the daemon alone, and holds no keys, no state and no plaintext.
 //!
-//! `crypthix-helper --store DIR --socket PATH [--daemon-exe PATH]`: the daemon is the owner of
+//! `crypthix-helper --store DIR --socket PATH [--daemon-exe PATH] [--bpf-guard [--protect PATH]...]`: the daemon is the owner of
 //! the store `DIR`; the socket is made with that owner's name on it and mode `0600`, in a folder
 //! that only root (the helper's user) can write, checked with every folder above it at start.
 
 use std::io::Write;
 use std::process::ExitCode;
 
+#[cfg(all(target_os = "linux", feature = "bpf-lsm"))]
+mod guard;
 #[cfg(target_os = "linux")]
 mod run;
 

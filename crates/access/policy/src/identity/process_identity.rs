@@ -1,12 +1,16 @@
 //! The result of resolving a caller.
 
-use crate::identity::{AgentEvidence, LaunchFlags, Placement, ProgramId};
+use crypthix_hardening::bpf::exec_check::RecordVerdict;
+
+use crate::identity::{AgentEvidence, BinaryIntegrity, LaunchFlags, Placement, ProgramId};
 
 /// How much the daemon can vouch for an identity (M-13, M-20).
 ///
-/// `Full` needs the root helper's exec-time record, which does not exist yet, so nothing in this
-/// crate returns it: every identity is `Degraded`, read from `/proc` with the daemon's own rights
-/// and best effort against a process that rewrites its environment after it started.
+/// `Full` needs the root helper's exec-time record of the process (M-20): made after the process
+/// started, for the file its pinned executable is. The resolver gives it only when it is wired to a
+/// helper and the record verifies; with no helper, no record, a stale record or a record for
+/// another file, the identity is `Degraded`, read from `/proc` with the daemon's own rights and
+/// best effort against a process that rewrites its environment after it started.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HardeningMode {
@@ -92,6 +96,9 @@ pub struct ProcessIdentity {
     /// kernel keeps itself, which a rule by path needs (M-3: a binary in a user-writable place can
     /// be replaced, and a FUSE or network file system can show any owner).
     pub exe_protected: bool,
+    /// What the kernel says about the executable's file: fs-verity and IMA (O5). No evidence
+    /// for a file on a file system the kernel does not keep itself.
+    pub integrity: BinaryIntegrity,
     /// Real, effective, saved and file-system user IDs.
     pub uids: [u32; 4],
     /// The cgroup (v2) path, if the process has one.
@@ -109,6 +116,9 @@ pub struct ProcessIdentity {
     pub placement: Placement,
     /// How much the identity can be trusted.
     pub mode: HardeningMode,
+    /// What the root helper's exec-time record of the process showed (M-20): the reason for
+    /// `mode`.
+    pub exec_record: RecordVerdict,
     /// What agent matching reads of the caller itself (M-4); `cgroup` above is its `cgroup`.
     pub evidence: AgentEvidence,
 }
@@ -125,6 +135,7 @@ impl ProcessIdentity {
             program,
             exe_path,
             exe_protected: false,
+            integrity: BinaryIntegrity::NONE,
             uids: [1000; 4],
             cgroup: None,
             ancestors: Vec::new(),
@@ -133,6 +144,7 @@ impl ProcessIdentity {
             has_tty: true,
             placement: Placement::Host,
             mode: HardeningMode::Degraded,
+            exec_record: RecordVerdict::Missing,
             evidence: AgentEvidence::default(),
         }
     }

@@ -79,3 +79,42 @@ pub(crate) fn with_extra_entry(file: &[u8], file_type: FileType, key: i32) -> Ve
         .expect("encodes");
     frame(file_type, &encoder.finish(&Limits::FORMAT_0).expect("body")).expect("frames")
 }
+
+/// `file` with `key: h'aa'` added to its first protector's map.
+#[cfg(test)]
+pub(crate) fn with_protector_entry(file: &[u8], key: i32) -> Vec<u8> {
+    let body = unframe(file, FileType::DeviceKey).expect("a key file");
+    let document = document(body).expect("a document");
+    let map = document.root().map().expect("map");
+    let mut encoder = crypthix_types::cbor::Encoder::new();
+    encoder
+        .map(|out| {
+            for (existing, value) in map.iter() {
+                if existing == -3 {
+                    out.entry(-3, |e| {
+                        e.array(|list| {
+                            for protector in value.array().expect("array") {
+                                let protector = protector.expect("item").map().expect("map");
+                                list.map(|inner| {
+                                    for (k, v) in protector.iter() {
+                                        inner.raw_entry(k, v.raw());
+                                    }
+                                    inner.entry(key, |e| {
+                                        e.bytes(&[0xaa]);
+                                        Ok(())
+                                    })
+                                })?;
+                            }
+                            Ok(())
+                        })
+                    })?;
+                } else {
+                    out.raw_entry(existing, value.raw());
+                }
+            }
+            Ok(())
+        })
+        .expect("encodes");
+    let body = encoder.finish(&Limits::FORMAT_0).expect("body");
+    frame(FileType::DeviceKey, &body).expect("frames")
+}

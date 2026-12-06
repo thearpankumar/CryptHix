@@ -166,3 +166,37 @@ export function rulesModel(outcome: Outcome): RulesModel {
   }
   return { items };
 }
+
+export interface IncidentItem {
+  /** The incident's number: the entry of the log that opened it. */
+  id: string;
+  open: boolean;
+  text: string;
+}
+
+export interface IncidentsModel {
+  items: IncidentItem[];
+}
+
+/** The incident list: `<n>: open|closed at <time>, ...` one to a line; anything else is dropped. */
+export function incidentsModel(outcome: Outcome): IncidentsModel {
+  if (outcome instanceof ProtocolError) return { items: [] };
+  const items: IncidentItem[] = [];
+  for (const line of textLines(outcome["lines"])) {
+    const match = /^([1-9][0-9]{0,14}): (open|closed at [0-9]{1,18})(.*)$/s.exec(line);
+    if (match) items.push({ id: match[1] as string, open: match[2] === "open", text: sanitize(line, LINE_CODE_POINTS) });
+  }
+  return { items };
+}
+
+export interface IncidentView {
+  lines: string[];
+}
+
+/** One incident: the lines of its view (header, programs, actions, timeline), each made safe. */
+export function incidentModel(outcome: Outcome): IncidentView {
+  if (outcome instanceof ProtocolError) return { lines: [] };
+  return {
+    lines: textLines(outcome["text"]).map((line) => sanitize(line, LINE_CODE_POINTS)),
+  };
+}

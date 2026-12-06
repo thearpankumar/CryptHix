@@ -129,6 +129,7 @@ mod tests {
             (MetaKind::Location, 0x05),
             (MetaKind::PackTable, 0x06),
             (MetaKind::GcCandidate, 0x08),
+            (MetaKind::Snapshot, 0x07),
         ];
         for (kind, code) in kinds {
             let split = SplitKey::derive(&kek(), &context(kind, 2, 1)).expect("derives");

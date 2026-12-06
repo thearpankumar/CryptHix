@@ -13,6 +13,7 @@
 mod common;
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -346,10 +347,11 @@ fn field(pid: u32, name: &str) -> String {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_mount_process_and_the_key_holder_hold_nothing()
- {
+fn vm_the_unit_grants_two_capabilities_the_inspector_keeps_them_and_every_other_process_holds_none()
+{
     let guest = store("caps", ALICE);
-    // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and nothing else.
+    // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and
+    // CAP_DAC_READ_SEARCH (2) and nothing else.
     let mut child = Command::new("setpriv")
         .args([
             "--reuid",
@@ -357,9 +359,9 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
             "--regid",
             &DAEMON.to_string(),
             "--clear-groups",
-            "--inh-caps=+sys_ptrace",
-            "--ambient-caps=+sys_ptrace",
-            "--bounding-set=-all,+sys_ptrace",
+            "--inh-caps=+sys_ptrace,+dac_read_search",
+            "--ambient-caps=+sys_ptrace,+dac_read_search",
+            "--bounding-set=-all,+sys_ptrace,+dac_read_search",
             "--no-new-privs",
         ])
         .arg(guest.bin.join("crypthixd"))
@@ -380,6 +382,7 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
     let holder = common::child_as(front, "key-holder");
     let mount_process = common::child_as(front, "mount-server");
     let decider = common::child_as(front, "decider");
+    let inspector = common::child_as(front, "inspector");
     let (front_eff, front_bnd) = (field(front, "CapEff"), field(front, "CapBnd"));
     let (holder_eff, holder_prm, holder_inh, holder_amb) = (
         field(holder, "CapEff"),
@@ -390,31 +393,37 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
     println!(
         "front: eff {front_eff} bnd {front_bnd}; holder: eff {holder_eff} prm {holder_prm} inh {holder_inh} amb {holder_amb}"
     );
-    let ptrace = format!("{:016x}", 1_u64 << 19);
-    // The unit grants it (the bounding set shows the grant); the decider, which reads callers'
-    // identity from /proc and parses nothing of the kernel's protocol, keeps it, and the front
-    // drops it at start once the decider is started, so the mount process, which parses the
-    // kernel's protocol, starts without it.
-    assert_eq!(front_bnd, ptrace, "the unit's bounding set");
+    let granted = format!("{:016x}", (1_u64 << 19) | (1_u64 << 2));
+    // The unit grants both (the bounding set shows the grant); the inspector, which only opens
+    // the /proc files of a caller that the ptrace check guards and passes the descriptors to the
+    // decider, keeps them, and the front drops them at start once the inspector is started, so
+    // the decider, which Landlock confines, and the mount process, which parses the kernel's
+    // protocol, start without them.
+    assert_eq!(front_bnd, granted, "the unit's bounding set");
     assert_eq!(
         front_eff, "0000000000000000",
         "the front holds a capability"
     );
     assert_eq!(field(front, "CapPrm"), "0000000000000000");
     assert_eq!(field(front, "CapAmb"), "0000000000000000");
-    assert_eq!(field(decider, "CapEff"), ptrace, "the decider's grant");
-    assert_eq!(field(decider, "CapPrm"), ptrace);
-    assert_eq!(field(decider, "CapAmb"), "0000000000000000");
-    for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
-        assert_eq!(
-            field(mount_process, set),
-            "0000000000000000",
-            "the mount process holds a capability ({set})"
-        );
+    assert_eq!(field(inspector, "CapEff"), granted, "the inspector's grant");
+    assert_eq!(field(inspector, "CapPrm"), granted);
+    assert_eq!(field(inspector, "CapInh"), "0000000000000000");
+    assert_eq!(field(inspector, "CapAmb"), "0000000000000000");
+    for (name, pid) in [("decider", decider), ("mount process", mount_process)] {
+        for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+            assert_eq!(
+                field(pid, set),
+                "0000000000000000",
+                "the {name} holds a capability ({set})"
+            );
+        }
     }
-    // Both run under the filter that takes away ptrace and process_vm_readv.
+    // All three run under a filter, and the inspector under no new privileges.
     assert_eq!(field(mount_process, "Seccomp"), "2");
     assert_eq!(field(decider, "Seccomp"), "2");
+    assert_eq!(field(inspector, "Seccomp"), "2");
+    assert_eq!(field(inspector, "NoNewPrivs"), "1");
     for held in [&holder_eff, &holder_prm, &holder_inh, &holder_amb] {
         assert_eq!(
             held, "0000000000000000",
@@ -426,6 +435,54 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
     let _ = child.kill();
     let _ = child.wait();
     let _ = Value::Null;
+}
+
+/// M4 (M-164): the notifier is the one process with a network, and under the unit's bounding set
+/// it holds no capability, no new privileges can be gained and its filter is on. Its sockets and
+/// the real network were exercised on loopback only (R-156): a destination on a real network is
+/// for the maintainer's own run.
+#[test]
+#[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
+fn vm_the_notifier_holds_no_capability_under_the_units_bounding_set_and_runs_under_its_filter() {
+    let guest = store("notifier-caps", ALICE);
+    let mut child = Command::new("setpriv")
+        .args([
+            "--reuid",
+            &DAEMON.to_string(),
+            "--regid",
+            &DAEMON.to_string(),
+            "--clear-groups",
+            "--inh-caps=+sys_ptrace,+dac_read_search",
+            "--ambient-caps=+sys_ptrace,+dac_read_search",
+            "--bounding-set=-all,+sys_ptrace,+dac_read_search",
+            "--no-new-privs",
+        ])
+        .arg(guest.bin.join("crypthixd"))
+        .arg("--store-root")
+        .arg(&guest.root)
+        .arg("--socket")
+        .arg(&guest.socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("setpriv starts the daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Client::connect(&guest.socket).is_err() {
+        assert!(Instant::now() < deadline, "no socket");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let notifier = common::child_as(child.id(), "notifier");
+    for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(
+            field(notifier, set),
+            "0000000000000000",
+            "the notifier holds a capability ({set})"
+        );
+    }
+    assert_eq!(field(notifier, "Seccomp"), "2");
+    assert_eq!(field(notifier, "NoNewPrivs"), "1");
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -440,4 +497,254 @@ fn vm_the_mode_is_degraded_even_where_bpf_lsm_is_active_and_secret_memory_is_use
     let status = guest.as_user(ALICE, "status");
     assert!(status.contains("mode=Str(\"degraded\")"), "{status}");
     // Nothing shows Full: the helper that would make it so does not exist in this item.
+}
+
+/// Not a test of its own: the program the mount test starts as ALICE. It is no `#[ignore]` test,
+/// so the binary started with no argument at all runs it, and the launch check reads no operand. It does nothing
+/// unless `CRYPTHIX_VM_ACTION` is `mount_io`.
+#[test]
+fn mount_io_helper() {
+    let (Some(socket), Some(work), Some(mount)) = (
+        std::env::var_os("CRYPTHIX_VM_SOCKET"),
+        std::env::var_os("CRYPTHIX_VM_WORK"),
+        std::env::var_os("CRYPTHIX_VM_MOUNT"),
+    ) else {
+        return;
+    };
+    let (work, mount) = (PathBuf::from(work), PathBuf::from(mount));
+    let result = (|| -> Result<String, String> {
+        let mut client =
+            Client::connect(Path::new(&socket)).map_err(|e| format!("{:?}", e.kind()))?;
+        let unlock = common::unlock(&mut client, common::PASSPHRASE);
+        if !unlock.ok {
+            return Err(format!("unlock {} {}", unlock.code, unlock.message));
+        }
+        let text = mount.to_str().ok_or("path")?.to_owned();
+        let mounted = client
+            .call(&Request::Mount { path: text.clone() }, &[])
+            .map_err(|e| format!("{:?}", e.kind()))?;
+        if !mounted.ok {
+            return Err(format!("mount {} {}", mounted.code, mounted.message));
+        }
+        let file = mount.join("through.txt");
+        fs::write(&file, b"through the mount").map_err(|e| format!("write {e}"))?;
+        let read = fs::read(&file).map_err(|e| format!("read {e}"))?;
+        fs::create_dir(mount.join("sub")).map_err(|e| format!("mkdir {e}"))?;
+        fs::rename(&file, mount.join("sub/moved.txt")).map_err(|e| format!("rename {e}"))?;
+        fs::remove_file(mount.join("sub/moved.txt")).map_err(|e| format!("remove {e}"))?;
+        let unmounted = client
+            .call(&Request::Unmount { path: text }, &[])
+            .map_err(|e| format!("{:?}", e.kind()))?;
+        Ok(format!(
+            "ok read={} unmount={}",
+            String::from_utf8_lossy(&read),
+            unmounted.ok
+        ))
+    })();
+    let line = result.unwrap_or_else(|e| format!("failed {e}"));
+    fs::write(work.join("mount-result"), line).expect("writes the result");
+}
+
+/// Installs the helper beside the daemon and starts it as root, as the unit does.
+fn start_helper(guest: &Guest) -> Child {
+    let helper_bin = Path::new(common::BIN).with_file_name("crypthix-helper");
+    assert!(
+        helper_bin.exists(),
+        "build crypthix-helper first: {}",
+        helper_bin.display()
+    );
+    fs::copy(&helper_bin, guest.bin.join("crypthix-helper")).expect("copies the helper");
+    fs::set_permissions(
+        guest.bin.join("crypthix-helper"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod");
+    // The helper's folder: a real folder that root alone can write, as the unit makes it.
+    let helper_dir = Path::new(crypthixd::holder::HELPER_SOCKET)
+        .parent()
+        .expect("folder")
+        .to_owned();
+    fs::create_dir_all(&helper_dir).expect("helper folder");
+    fs::set_permissions(&helper_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+    Command::new(guest.bin.join("crypthix-helper"))
+        .arg("--store")
+        .arg(&guest.root)
+        .arg("--socket")
+        .arg(crypthixd::holder::HELPER_SOCKET)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("starts the helper")
+}
+
+/// The policy of ALICE's vault: the one program that does the work may read and write.
+fn write_policy(guest: &Guest) {
+    let vault = fs::read_dir(guest.root.join(ALICE.to_string()))
+        .expect("user folder")
+        .flatten()
+        .map(|e| e.path())
+        .next()
+        .expect("a vault");
+    let config = vault.join("config");
+    fs::create_dir_all(&config).expect("config folder");
+    give(&config, DAEMON, 0o700);
+    // A policy file is policy only if the vault's log names its hash: the seeding tool appends
+    // that entry as the daemon's user while the daemon holds no vault.
+    // The program lives outside the system folders, so the rule pins it by its hash.
+    let program = crypthix_policy::identity::hash_executable(
+        fs::File::open(guest.bin.join("vm")).expect("the test program"),
+    )
+    .expect("its hash");
+    let pin = program
+        .as_bytes()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+            hex
+        });
+    let text = guest.base.join("policy-seed.toml");
+    fs::write(
+        &text,
+        format!(
+            "version = 1\n[[program]]\nref = \"hash:{pin}\"\nkind = \"tool\"\n\
+             [[rule]]\npath = \"**\"\nallow = [\"hash:{pin}\"]\n"
+        ),
+    )
+    .expect("policy");
+    give(&text, DAEMON, 0o600);
+    let seed = Path::new(common::BIN)
+        .with_file_name("examples")
+        .join("seed_policy");
+    assert!(
+        seed.exists(),
+        "build the seeding tool first (cargo build -p crypthixd --example seed_policy): {}",
+        seed.display()
+    );
+    let mut child = Command::new("setpriv")
+        .args([
+            "--reuid",
+            &DAEMON.to_string(),
+            "--regid",
+            &DAEMON.to_string(),
+            "--clear-groups",
+        ])
+        .arg(&seed)
+        .arg(&vault)
+        .arg(&text)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("seed_policy starts");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{}\n", common::PASSPHRASE).as_bytes())
+        .expect("passphrase");
+    assert!(
+        child.wait().expect("seed_policy ends").success(),
+        "seed_policy"
+    );
+    give(&config.join("policy.toml"), DAEMON, 0o600);
+}
+
+/// R-55 (9), W31: the mount served by the mount process under its filter and made by the root
+/// helper under its own: a user mounts, creates, writes, reads, renames and removes a file, and
+/// unmounts, and the mount process, the helper, the decider and the key holder all run under
+/// no new privileges and a seccomp allowlist while they do it. A call missing from a list makes
+/// every mount fail, which only this test sees. Needs the helper and the seeding tool built beside
+/// the daemon (`cargo build -p crypthix-helper` and `cargo build -p crypthixd --example seed_policy`).
+#[test]
+#[ignore = "slow: run at phase end; needs root, /dev/fuse and a virtual machine"]
+fn vm_a_mount_works_with_every_process_under_its_filter() {
+    let guest = store("mountfilters", ALICE);
+    let mut helper = start_helper(&guest);
+    write_policy(&guest);
+    let work = guest.base.join("work");
+    let mount = guest.base.join("mnt");
+    for dir in [&work, &mount] {
+        fs::create_dir_all(dir).expect("dir");
+        give(dir, ALICE, 0o755);
+    }
+    // As the unit starts it, with `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`, which the
+    // inspector keeps: the environment of ALICE's program is mode 0400 and hers, so without it
+    // the launch reads as unreadable and no rule grants anything (R-81).
+    let mut daemon = Command::new("setpriv")
+        .args([
+            "--reuid",
+            &DAEMON.to_string(),
+            "--regid",
+            &DAEMON.to_string(),
+            "--clear-groups",
+            "--inh-caps=+sys_ptrace,+dac_read_search",
+            "--ambient-caps=+sys_ptrace,+dac_read_search",
+            "--bounding-set=-all,+sys_ptrace,+dac_read_search",
+            "--no-new-privs",
+        ])
+        .arg(guest.bin.join("crypthixd"))
+        .arg("--store-root")
+        .arg(&guest.root)
+        .arg("--socket")
+        .arg(&guest.socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("setpriv starts the daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Client::connect(&guest.socket).is_err() {
+        assert!(Instant::now() < deadline, "no socket");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let front = daemon.id();
+    let mount_process = common::child_as(front, "mount-server");
+    for (name, pid) in [
+        ("the helper", helper.id()),
+        ("the front", front),
+        ("the mount process", mount_process),
+        ("the decider", common::child_as(front, "decider")),
+        ("the inspector", common::child_as(front, "inspector")),
+        ("the key holder", common::child_as(front, "key-holder")),
+    ] {
+        assert_eq!(field(pid, "Seccomp"), "2", "{name} has no filter");
+        assert_eq!(field(pid, "NoNewPrivs"), "1", "{name} can gain privileges");
+    }
+    // No argument and a terminal for its input, as a user's shell starts it: a hash pin refuses
+    // a program whose arguments the launch check cannot read, and the test name would be one, as
+    // would an input that is not a terminal. The other tests the binary runs are pure checks.
+    let terminal =
+        rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+            .expect("a pseudo-terminal");
+    rustix::pty::unlockpt(&terminal).expect("unlocks it");
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            rustix::pty::ptsname(&terminal, Vec::new())
+                .expect("its name")
+                .to_str()
+                .expect("a text name"),
+        )
+        .expect("its other end");
+    let out = Command::new(guest.bin.join("vm"))
+        .stdin(input)
+        .env_clear()
+        .env("CRYPTHIX_VM_SOCKET", &guest.socket)
+        .env("CRYPTHIX_VM_WORK", &work)
+        .env("CRYPTHIX_VM_MOUNT", &mount)
+        .uid(ALICE)
+        .gid(ALICE)
+        .output()
+        .expect("runs");
+    let result = fs::read_to_string(work.join("mount-result")).unwrap_or_else(|_| {
+        panic!(
+            "no result: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    println!("mount through the filters: {result}");
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert_eq!(result, "ok read=through the mount unmount=true");
 }

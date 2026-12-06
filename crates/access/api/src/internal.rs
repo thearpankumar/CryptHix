@@ -5,7 +5,9 @@
 //! exact: a length that does not match, an unknown operation or flag, or more than the limits
 //! is refused.
 
-use crate::request::{Decision, ErrorCode, Field, MAX_PATH, Request};
+use crate::request::{
+    Decision, ErrorCode, Field, MAX_PATH, Offer, Request, RollbackMode, RollbackScope, SnapshotAt,
+};
 
 /// The most fields of one reply.
 pub const MAX_FIELDS: usize = 32;
@@ -94,13 +96,21 @@ impl HolderRequest {
     ///
     /// [`InternalError`] for a path over [`MAX_PATH`]: nothing is written with a length that
     /// does not match its body.
+    #[expect(clippy::too_many_lines, reason = "a flat match over every request")]
     pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let offender_text: String;
         // A revocation names the policy it is for as hex in the text field, and its rule in the
         // number field.
         let revoke_text = match &self.request {
-            Request::Revoke { policy, .. } => crate::request::hash_hex(policy),
+            Request::Revoke { policy: hash, .. } | Request::GuardExcept { program: hash, .. } => {
+                crate::request::hash_hex(hash)
+            }
             _ => String::new(),
         };
+        let windows;
+        let scope_text;
+        let tpm_text;
+        let notify_text;
         let (op, flag, path, decision, id) = match &self.request {
             Request::Status => (1_u8, false, "", 0, 0),
             Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
@@ -113,6 +123,54 @@ impl HolderRequest {
             Request::Unmount { path } => (9, false, path.as_str(), 0, 0),
             Request::MountStatus => (10, false, "", 0, 0),
             Request::Log => (11, false, "", 0, 0),
+            Request::SnapshotList => (19, false, "", 0, 0),
+            Request::SnapshotCreate => (20, false, "", 0, 0),
+            Request::SnapshotRestore { path, at } => match at {
+                SnapshotAt::Seq(n) => (21, false, path.as_str(), 1, *n),
+                SnapshotAt::Time(n) => (21, false, path.as_str(), 2, *n),
+            },
+            Request::SnapshotRestoreAll { at, polkit } => match at {
+                SnapshotAt::Seq(n) => (22, *polkit, "", 1, *n),
+                SnapshotAt::Time(n) => (22, *polkit, "", 2, *n),
+            },
+            Request::Rollback {
+                offender,
+                scope,
+                mode,
+                snapshot,
+            } => {
+                offender_text = offender
+                    .as_ref()
+                    .map_or_else(String::new, crate::request::hash_hex);
+                (
+                    33,
+                    *mode == RollbackMode::Polkit,
+                    offender_text.as_str(),
+                    u8::from(*scope == RollbackScope::Vault)
+                        | u8::from(*mode == RollbackMode::DryRun) << 1,
+                    snapshot.unwrap_or(0),
+                )
+            }
+            Request::SnapshotDelete { seq, polkit } => (23, *polkit, "", 0, *seq),
+            Request::SnapshotUnpin { seq, polkit } => (24, *polkit, "", 0, *seq),
+            Request::SnapshotPending => (25, false, "", 0, 0),
+            Request::SnapshotCancel { id } => (26, false, "", 0, *id),
+            Request::RetentionSet {
+                hourly,
+                daily,
+                weekly,
+                presence,
+            } => {
+                // The three windows are text in the path field, "hourly,daily,weekly"; the
+                // offer is the decision byte.
+                windows = format!("{hourly},{daily},{weekly}");
+                let offer = match presence {
+                    Offer::None => 0,
+                    Offer::Passphrase => 1,
+                    Offer::Polkit => 2,
+                };
+                (27, false, windows.as_str(), offer, 0)
+            }
             Request::Prompts => (12, false, "", 0, 0),
             Request::Approve {
                 id,
@@ -123,8 +181,70 @@ impl HolderRequest {
             Request::Review { polkit } => (15, *polkit, "", 0, 0),
             Request::AgentAdd { section, polkit } => (16, *polkit, section.as_str(), 0, 0),
             Request::Rules => (17, false, "", 0, 0),
-            Request::AgentScope { cgroup, id } => (19, false, cgroup.as_str(), 0, *id),
+            Request::GuardStatus => (28, false, "", 0, 0),
+            Request::GuardLearning => (29, false, "", 0, 0),
+            Request::GuardExcept { polkit, .. } => (30, *polkit, revoke_text.as_str(), 0, 0),
+            Request::GuardUnfreeze { scope, polkit } => {
+                scope_text = crate::request::scope_text(scope.as_ref());
+                (31, *polkit, scope_text.as_str(), 0, 0)
+            }
+            Request::GuardConfig { text, polkit } => (32, *polkit, text.as_str(), 0, 0),
+            Request::AgentScope { cgroup, id } => (49, false, cgroup.as_str(), 0, *id),
             Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
+            Request::IncidentList => (34, false, "", 0, 0),
+            Request::IncidentShow { incident } => (35, false, "", 0, *incident),
+            Request::IncidentClose { incident, polkit } => (36, *polkit, "", 0, *incident),
+            Request::IncidentRotate { incident, polkit } => (37, *polkit, "", 0, *incident),
+            Request::IncidentRevoke { incident, polkit } => (38, *polkit, "", 0, *incident),
+            Request::TpmStatus => (39, false, "", 0, 0),
+            Request::TpmEnrol {
+                pcrs,
+                pin,
+                consent,
+                polkit,
+            } => {
+                tpm_text = crate::request::pcrs_text(pcrs);
+                (
+                    40,
+                    *polkit,
+                    tpm_text.as_str(),
+                    u8::from(*pin) | (u8::from(*consent) << 1),
+                    0,
+                )
+            }
+            Request::TpmRemove { polkit } => (41, *polkit, "", 0, 0),
+            Request::TpmReseal {
+                states,
+                pin,
+                polkit,
+            } => {
+                tpm_text = crate::request::states_text(states);
+                (42, *polkit, tpm_text.as_str(), u8::from(*pin), 0)
+            }
+            Request::UnlockTpm { pin } => (43, *pin, "", 0, 0),
+            Request::NotifyList => (44, false, "", 0, 0),
+            Request::NotifyAdd {
+                format,
+                url,
+                polkit,
+            } => {
+                notify_text = format!("{format} {url}");
+                (45, *polkit, notify_text.as_str(), 0, 0)
+            }
+            Request::NotifyRemove { id, polkit } => {
+                notify_text = crate::request::id16_hex(id);
+                (46, *polkit, notify_text.as_str(), 0, 0)
+            }
+            Request::NotifyTest { id } => {
+                notify_text = id
+                    .as_ref()
+                    .map_or_else(String::new, crate::request::id16_hex);
+                (47, false, notify_text.as_str(), 0, 0)
+            }
+            Request::NotifyKey { id, polkit } => {
+                notify_text = crate::request::id16_hex(id);
+                (48, *polkit, notify_text.as_str(), 0, 0)
+            }
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -149,6 +269,7 @@ impl HolderRequest {
     /// # Errors
     ///
     /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    #[expect(clippy::too_many_lines, reason = "a flat match over every request")]
     pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
         let mut cursor = Cursor(bytes);
         if cursor.u8()? != VERSION {
@@ -178,7 +299,11 @@ impl HolderRequest {
             return Err(InternalError);
         }
         // The two fields of an approval are zero in every other request: one reading only.
-        if op != 13 && op != 18 && op != 19 && (decision != 0 || id != 0) {
+        if !matches!(
+            op,
+            13 | 18 | 21 | 22 | 23 | 24 | 26 | 33 | 35 | 36 | 37 | 38 | 49
+        ) && (id != 0 || (decision != 0 && !matches!(op, 27 | 33 | 40 | 42)))
+        {
             return Err(InternalError);
         }
         let request = match (op, flag, path.is_empty()) {
@@ -194,6 +319,41 @@ impl HolderRequest {
             (10, false, true) => Request::MountStatus,
             (11, false, true) => Request::Log,
             (12, false, true) => Request::Prompts,
+            (19, false, true) => Request::SnapshotList,
+            (20, false, true) => Request::SnapshotCreate,
+            (21, false, false) => Request::SnapshotRestore {
+                path,
+                at: snapshot_at(decision, id)?,
+            },
+            (22, polkit, true) => Request::SnapshotRestoreAll {
+                at: snapshot_at(decision, id)?,
+                polkit,
+            },
+            (33, polkit, _) => {
+                let dry_run = decision & 2 != 0;
+                if decision > 3 || (dry_run && polkit) {
+                    return Err(InternalError);
+                }
+                Request::Rollback {
+                    offender: if path.is_empty() {
+                        None
+                    } else {
+                        Some(crate::request::hash_from_hex(&path).ok_or(InternalError)?)
+                    },
+                    scope: if decision & 1 != 0 {
+                        RollbackScope::Vault
+                    } else {
+                        RollbackScope::Affected
+                    },
+                    mode: match (dry_run, polkit) {
+                        (true, _) => RollbackMode::DryRun,
+                        (false, true) => RollbackMode::Polkit,
+                        (false, false) => RollbackMode::Passphrase,
+                    },
+                    snapshot: Some(id).filter(|seq| *seq != 0),
+                }
+            }
+            (23..=27, ..) => lock_request(op, flag, &path, decision, id)?,
             (13, polkit, true) => {
                 let decision = Decision::from_code(decision).ok_or(InternalError)?;
                 if id > crate::request::MAX_ID {
@@ -212,7 +372,81 @@ impl HolderRequest {
                 polkit,
             },
             (17, false, true) => Request::Rules,
-            (19, false, _) => {
+            (28, false, true) => Request::GuardStatus,
+            (29, false, true) => Request::GuardLearning,
+            (30, polkit, false) => Request::GuardExcept {
+                program: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (31, polkit, false) => Request::GuardUnfreeze {
+                scope: crate::request::scope_from_text(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (32, polkit, _) => Request::GuardConfig { text: path, polkit },
+            (34, false, true) => Request::IncidentList,
+            (39, false, true) => Request::TpmStatus,
+            (40, polkit, _) if decision <= 3 => Request::TpmEnrol {
+                pcrs: crate::request::pcrs_from_text(&path).ok_or(InternalError)?,
+                pin: decision & 1 != 0,
+                consent: decision & 2 != 0,
+                polkit,
+            },
+            (41, polkit, true) => Request::TpmRemove { polkit },
+            (42, polkit, _) if decision <= 1 => Request::TpmReseal {
+                states: crate::request::states_from_text(&path).ok_or(InternalError)?,
+                pin: decision == 1,
+                polkit,
+            },
+            (43, pin, true) => Request::UnlockTpm { pin },
+            (44, false, true) => Request::NotifyList,
+            (45, polkit, false) => {
+                let (format, url) = path.split_once(' ').ok_or(InternalError)?;
+                if format.is_empty() || url.is_empty() {
+                    return Err(InternalError);
+                }
+                Request::NotifyAdd {
+                    format: format.to_owned(),
+                    url: url.to_owned(),
+                    polkit,
+                }
+            }
+            (46, polkit, false) => Request::NotifyRemove {
+                id: crate::request::id16_from_hex(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (48, polkit, false) => Request::NotifyKey {
+                id: crate::request::id16_from_hex(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (47, false, _) => Request::NotifyTest {
+                id: if path.is_empty() {
+                    None
+                } else {
+                    Some(crate::request::id16_from_hex(&path).ok_or(InternalError)?)
+                },
+            },
+            (35, false, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
+                Request::IncidentShow { incident: id }
+            }
+            (36..=38, polkit, true)
+                if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) =>
+            {
+                match op {
+                    36 => Request::IncidentClose {
+                        incident: id,
+                        polkit,
+                    },
+                    37 => Request::IncidentRotate {
+                        incident: id,
+                        polkit,
+                    },
+                    _ => Request::IncidentRevoke {
+                        incident: id,
+                        polkit,
+                    },
+                }
+            }
+            (49, false, _) => {
                 if id > crate::request::MAX_ID {
                     return Err(InternalError);
                 }
@@ -377,12 +611,281 @@ impl HolderReply {
     }
 }
 
+/// The snapshot a restore names: a number of 1 to `MAX_ID` (decision 1) or a time (decision 2).
+fn snapshot_at(decision: u8, id: u64) -> Result<SnapshotAt, InternalError> {
+    if id > crate::request::MAX_ID {
+        return Err(InternalError);
+    }
+    match (decision, id) {
+        (1, seq) if seq >= 1 => Ok(SnapshotAt::Seq(seq)),
+        (2, time) => Ok(SnapshotAt::Time(time)),
+        _ => Err(InternalError),
+    }
+}
+
+/// The requests of the snapshot lock (E17) in the internal message: one reading only.
+fn lock_request(
+    op: u8,
+    flag: bool,
+    path: &str,
+    decision: u8,
+    id: u64,
+) -> Result<Request, InternalError> {
+    let numbered = (1..=crate::request::MAX_ID).contains(&id);
+    match (op, flag, path.is_empty(), decision) {
+        (23, polkit, true, 0) if numbered => Ok(Request::SnapshotDelete { seq: id, polkit }),
+        (24, polkit, true, 0) if numbered => Ok(Request::SnapshotUnpin { seq: id, polkit }),
+        (25, false, true, 0) if id == 0 => Ok(Request::SnapshotPending),
+        (26, false, true, 0) if numbered => Ok(Request::SnapshotCancel { id }),
+        (27, false, false, offer) if id == 0 => {
+            let mut parts = path.split(',').map(|part| {
+                part.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n <= crate::request::MAX_ID)
+            });
+            let (Some(Some(hourly)), Some(Some(daily)), Some(Some(weekly)), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(InternalError);
+            };
+            // One reading only: the text is what the encoder writes, and not all zero.
+            if path != format!("{hourly},{daily},{weekly}")
+                || (hourly == 0 && daily == 0 && weekly == 0)
+            {
+                return Err(InternalError);
+            }
+            let presence = match offer {
+                0 => Offer::None,
+                1 => Offer::Passphrase,
+                2 => Offer::Polkit,
+                _ => return Err(InternalError),
+            };
+            Ok(Request::RetentionSet {
+                hourly,
+                daily,
+                weekly,
+                presence,
+            })
+        }
+        _ => Err(InternalError),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn guard_requests() -> Vec<Request> {
+        vec![
+            Request::GuardLearning,
+            Request::GuardUnfreeze {
+                scope: None,
+                polkit: true,
+            },
+            Request::GuardUnfreeze {
+                scope: Some([0x12; 32]),
+                polkit: false,
+            },
+            Request::GuardConfig {
+                text: "[playbook]\nfreeze_score = 250\n".to_owned(),
+                polkit: false,
+            },
+            Request::GuardExcept {
+                program: [0xcd; 32],
+                polkit: true,
+            },
+            Request::GuardExcept {
+                program: [0; 32],
+                polkit: false,
+            },
+        ]
+    }
+
+    fn rollback_requests() -> Vec<Request> {
+        vec![
+            Request::Rollback {
+                offender: Some([7; 32]),
+                scope: RollbackScope::Vault,
+                mode: RollbackMode::Passphrase,
+                snapshot: Some(4),
+            },
+            Request::Rollback {
+                offender: None,
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::DryRun,
+                snapshot: None,
+            },
+            Request::Rollback {
+                offender: Some([8; 32]),
+                scope: RollbackScope::Affected,
+                mode: RollbackMode::Polkit,
+                snapshot: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn an_incident_request_with_a_stray_byte_or_a_number_out_of_range_is_not_one() {
+        let message = |request| HolderRequest {
+            uid: 1,
+            gid: 1,
+            pid: 5,
+            start_ticks: 6,
+            request,
+        };
+        let good = message(Request::IncidentShow { incident: 40 })
+            .encode()
+            .expect("encodes");
+        assert!(HolderRequest::decode(&good).is_ok());
+        // The answer byte (index 20 of the header) is zero in an incident request.
+        let mut stray = good.clone();
+        stray[good.len() - 2 - 8 - 1] = 1;
+        assert!(
+            HolderRequest::decode(&stray).is_err(),
+            "a stray answer byte"
+        );
+        let mut zero = good.clone();
+        let at = good.len() - 2 - 8;
+        zero[at..at + 8].copy_from_slice(&0_u64.to_be_bytes());
+        assert!(HolderRequest::decode(&zero).is_err(), "number zero");
+        zero[at..at + 8].copy_from_slice(&(crate::request::MAX_ID + 1).to_be_bytes());
+        assert!(
+            HolderRequest::decode(&zero).is_err(),
+            "a number past the range"
+        );
+        let list = message(Request::IncidentList).encode().expect("encodes");
+        let mut flagged = list.clone();
+        flagged[list.len() - 2 - 8 - 2] = 1;
+        assert!(
+            HolderRequest::decode(&flagged).is_err(),
+            "a list takes no flag"
+        );
+    }
+
+    fn incident_requests() -> Vec<Request> {
+        vec![
+            Request::IncidentList,
+            Request::IncidentShow { incident: 40 },
+            Request::IncidentClose {
+                incident: 41,
+                polkit: false,
+            },
+            Request::IncidentClose {
+                incident: crate::request::MAX_ID,
+                polkit: true,
+            },
+            Request::IncidentRotate {
+                incident: 42,
+                polkit: false,
+            },
+            Request::IncidentRevoke {
+                incident: crate::request::MAX_ID,
+                polkit: true,
+            },
+        ]
+    }
+
+    fn scope_requests() -> Vec<Request> {
+        vec![
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: 12,
+            },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: crate::request::MAX_ID,
+            },
+        ]
+    }
+
+    fn tpm_requests() -> Vec<Request> {
+        vec![
+            Request::TpmStatus,
+            Request::TpmEnrol {
+                pcrs: vec![],
+                pin: false,
+                consent: true,
+                polkit: false,
+            },
+            Request::TpmEnrol {
+                pcrs: vec![0, 4, 7, 23],
+                pin: true,
+                consent: false,
+                polkit: true,
+            },
+            Request::TpmRemove { polkit: false },
+            Request::TpmRemove { polkit: true },
+            Request::TpmReseal {
+                states: vec![vec![[1; 32], [2; 32]], vec![[3; 32]]],
+                pin: true,
+                polkit: false,
+            },
+            Request::TpmReseal {
+                states: vec![],
+                pin: false,
+                polkit: true,
+            },
+            Request::UnlockTpm { pin: true },
+            Request::UnlockTpm { pin: false },
+            Request::NotifyList,
+            Request::NotifyAdd {
+                format: "siem".into(),
+                url: "https://siem.example.org:6514/in".into(),
+                polkit: false,
+            },
+            Request::NotifyRemove {
+                id: [7; 16],
+                polkit: true,
+            },
+            Request::NotifyTest { id: None },
+            Request::NotifyTest { id: Some([9; 16]) },
+            Request::NotifyKey {
+                id: [7; 16],
+                polkit: false,
+            },
+            Request::NotifyKey {
+                id: [7; 16],
+                polkit: true,
+            },
+        ]
+    }
+
     fn requests() -> Vec<Request> {
         vec![
+            Request::SnapshotList,
+            Request::SnapshotCreate,
+            Request::SnapshotRestore {
+                path: "a/b".into(),
+                at: SnapshotAt::Seq(9),
+            },
+            Request::SnapshotRestore {
+                path: "é".repeat(MAX_PATH / 2),
+                at: SnapshotAt::Time(1_700_000_000),
+            },
+            Request::SnapshotRestoreAll {
+                at: SnapshotAt::Seq(9),
+                polkit: false,
+            },
+            Request::SnapshotRestoreAll {
+                at: SnapshotAt::Time(1_700_000_000),
+                polkit: true,
+            },
+            Request::SnapshotDelete {
+                seq: 9,
+                polkit: true,
+            },
+            Request::SnapshotUnpin {
+                seq: 1,
+                polkit: false,
+            },
+            Request::SnapshotPending,
+            Request::SnapshotCancel { id: 5 },
+            Request::RetentionSet {
+                hourly: 0,
+                daily: 30,
+                weekly: 12,
+                presence: Offer::Polkit,
+            },
             Request::Prompts,
             Request::Approve {
                 id: 42,
@@ -402,15 +905,8 @@ mod tests {
             },
             Request::Review { polkit: true },
             Request::Review { polkit: false },
-            Request::AgentScope {
-                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
-                id: 12,
-            },
-            Request::AgentScope {
-                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
-                id: crate::request::MAX_ID,
-            },
             Request::Rules,
+            Request::GuardStatus,
             Request::Revoke {
                 rule: 3,
                 policy: [0xab; 32],
@@ -481,7 +977,14 @@ mod tests {
 
     #[test]
     fn every_request_round_trips() {
-        for request in requests() {
+        for request in requests()
+            .into_iter()
+            .chain(guard_requests())
+            .chain(rollback_requests())
+            .chain(incident_requests())
+            .chain(tpm_requests())
+            .chain(scope_requests())
+        {
             let message = HolderRequest {
                 uid: 1234,
                 gid: 77,
@@ -494,6 +997,86 @@ mod tests {
                 Ok(message)
             );
         }
+    }
+
+    #[test]
+    fn no_request_needs_more_descriptors_than_the_front_and_the_key_holder_take() {
+        for request in requests()
+            .into_iter()
+            .chain(tpm_requests())
+            .chain(scope_requests())
+        {
+            assert!(
+                request.descriptors() <= crate::fds::MAX_REQUEST_FDS,
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notify_request_of_another_shape_than_the_encoder_writes_is_refused() {
+        let wire = |request: Request| {
+            HolderRequest {
+                uid: 1,
+                gid: 2,
+                pid: 3,
+                start_ticks: 4,
+                request,
+            }
+            .encode()
+            .expect("within the limits")
+        };
+        // The fixed part is 4 + 4 + 4 + 8 + 1 + 1 (version, uid, gid, pid, ticks, then op).
+        let op_at = 21;
+        let mut named = wire(Request::NotifyRemove {
+            id: [7; 16],
+            polkit: false,
+        });
+        named[op_at] = 44;
+        assert!(HolderRequest::decode(&named).is_err(), "a list names none");
+        let mut zero = wire(Request::NotifyRemove {
+            id: [7; 16],
+            polkit: false,
+        });
+        let text_at = zero.len() - 32;
+        zero[text_at..].fill(b'0');
+        assert!(HolderRequest::decode(&zero).is_err(), "an ID of zeros");
+        let mut key_zero = wire(Request::NotifyKey {
+            id: [7; 16],
+            polkit: false,
+        });
+        let key_text_at = key_zero.len() - 32;
+        key_zero[key_text_at..].fill(b'0');
+        assert!(HolderRequest::decode(&key_zero).is_err(), "no ID of zeros");
+        let mut upper = wire(Request::NotifyTest {
+            id: Some([0xab; 16]),
+        });
+        let last = upper.len() - 1;
+        upper[last] = b'B';
+        assert!(
+            HolderRequest::decode(&upper).is_err(),
+            "one spelling of an ID"
+        );
+        let mut flagged = wire(Request::NotifyTest { id: None });
+        flagged[op_at + 1] = 1;
+        assert!(
+            HolderRequest::decode(&flagged).is_err(),
+            "a test asks no presence"
+        );
+        let mut nonsense = wire(Request::NotifyAdd {
+            format: "slack".into(),
+            url: "https://a.org/".into(),
+            polkit: false,
+        });
+        let space = nonsense
+            .iter()
+            .position(|b| *b == b' ')
+            .expect("a space between the format and the URL");
+        nonsense[space] = b'x';
+        assert!(
+            HolderRequest::decode(&nonsense).is_err(),
+            "no format and URL"
+        );
     }
 
     #[test]

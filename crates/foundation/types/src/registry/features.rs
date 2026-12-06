@@ -19,19 +19,29 @@ impl Features {
         incompat: 0,
     };
 
-    /// The bits this build writes and understands: `ro_compat` bit 0, the genome log. A root or
-    /// config with another `ro_compat` bit is read but never written to, and with another
-    /// `incompat` bit is refused (FS-21).
-    pub const KNOWN: Self = Self::new(0, 1 << Self::RO_COMPAT_LOG, 0);
+    /// The bits this build writes and understands: `ro_compat` bit 0, the genome log, and bit 1,
+    /// the snapshots. A root or config with another `ro_compat` bit is read but never written
+    /// to, and with another `incompat` bit is refused (FS-21).
+    pub const KNOWN: Self = Self::new(
+        0,
+        1 << Self::RO_COMPAT_LOG | 1 << Self::RO_COMPAT_SNAPSHOTS,
+        0,
+    );
 
     /// `ro_compat` bit 0: the genome log is present. Reserved for Phase 3.
     pub const RO_COMPAT_LOG: u32 = 0;
-    /// `ro_compat` bit 1: snapshots are present. Reserved for Phase 3.
+    /// `ro_compat` bit 1: snapshots are present (`snapshot_set`, format spec 14.1).
     pub const RO_COMPAT_SNAPSHOTS: u32 = 1;
     /// `ro_compat` bit 2: erasure coding with m > 0. Reserved for Phase 4.
     pub const RO_COMPAT_ERASURE: u32 = 2;
     /// `incompat` bit 3: several devices may write. Reserved for Phase 4.
     pub const INCOMPAT_MULTI_WRITER: u32 = 3;
+
+    /// Whether `ro_compat` bit 1, snapshots, is set.
+    #[must_use]
+    pub const fn has_snapshots(self) -> bool {
+        self.ro_compat >> Self::RO_COMPAT_SNAPSHOTS & 1 == 1
+    }
 
     /// Builds a feature set from its three raw bit sets.
     #[must_use]
@@ -118,16 +128,22 @@ mod tests {
     const KNOWN: Features = Features::EMPTY;
 
     #[test]
-    fn this_build_knows_the_log_bit_and_no_other() {
-        // FS-21, format spec 15: bit 0 is the genome log; bits 1 to 3 are for later items.
+    fn this_build_knows_the_log_and_snapshot_bits_and_no_other() {
+        // FS-21, format spec 15: bit 0 is the genome log, bit 1 the snapshots (v0.53); bits 2
+        // and 3 are for later items.
         assert_eq!(
             Features::KNOWN,
-            Features::new(0, 1 << Features::RO_COMPAT_LOG, 0)
+            Features::new(
+                0,
+                1 << Features::RO_COMPAT_LOG | 1 << Features::RO_COMPAT_SNAPSHOTS,
+                0
+            )
         );
         let log = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
         assert_eq!(log.check_write(Features::KNOWN), Ok(()));
+        let snapshots = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
+        assert_eq!(snapshots.check_write(Features::KNOWN), Ok(()));
         for later in [
-            Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0),
             Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0),
             Features::new(0, 0, 1 << Features::INCOMPAT_MULTI_WRITER),
         ] {

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crypthix_api::fds;
 
+use crate::guard_proto::Query;
 use crate::helper_proto::{MAX_REPLY, Operation, Request, Status};
 
 /// How long the helper may take to answer.
@@ -102,6 +103,23 @@ pub fn request_unmount(
         path: path.to_vec(),
     };
     match call(socket, &request)? {
+        (Status::Ok, None) => Ok(()),
+        (Status::Ok, Some(_)) => Err(ClientError::Garbled),
+        (status, _) => Err(ClientError::Refused(status)),
+    }
+}
+
+/// Registers the calling process as the key holder, the one process the helper takes mounts from.
+///
+/// # Errors
+///
+/// [`ClientError`]: the helper cannot be reached, or another key holder is alive.
+pub fn register_holder(socket: &Path) -> Result<(), ClientError> {
+    let stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    fds::send_frame(&stream, &Query::RegisterHolder.encode(), &[])?;
+    match read_answer(&stream)? {
         (Status::Ok, None) => Ok(()),
         (Status::Ok, Some(_)) => Err(ClientError::Garbled),
         (status, _) => Err(ClientError::Refused(status)),

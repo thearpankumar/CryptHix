@@ -20,6 +20,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crypthix_fs::leak::inside;
+use crypthix_fs::leak::stores::{AGENT_STORES, store_measure};
 use crypthix_policy::agent::{MAX_AGENT_NAME, is_agent_name};
 
 /// What to run and in which scope.
@@ -33,6 +35,91 @@ pub struct Plan {
     pub args: Vec<OsString>,
     /// What the launcher says it did or could not do about the agent's stores (M-27).
     pub notes: Vec<String>,
+    /// Variables the launcher sets for the agent's tree, none that the user already set (A9).
+    pub env: Vec<(OsString, OsString)>,
+    /// Variables the launcher takes away from the agent's tree, each said in a note (A9).
+    pub unset: Vec<OsString>,
+    /// Folders the launcher makes, private to the user, before it starts the agent (A9).
+    pub make_dirs: Vec<PathBuf>,
+}
+
+/// The least free space a temporary folder in the runtime directory needs: the runtime
+/// directory is memory, so a smaller machine keeps `TMPDIR` where it is.
+pub const TMP_MIN_FREE: u64 = 256 << 20;
+
+/// What the launcher looks at to decide on the agent's environment (A9).
+#[derive(Clone, Debug)]
+pub struct Environment {
+    /// The user's home.
+    pub home: PathBuf,
+    /// Where the vaults are mounted.
+    pub vaults: Vec<PathBuf>,
+    /// `PYTHONPYCACHEPREFIX`, if set.
+    pub pycache_prefix: Option<PathBuf>,
+    /// Whether `TMPDIR` is set already.
+    pub tmpdir_set: bool,
+    /// The user's runtime directory, if there is one.
+    pub runtime_dir: Option<PathBuf>,
+    /// The free bytes of the runtime directory.
+    pub runtime_free: u64,
+}
+
+/// `plan` with what leak-path control adds: the temporary folder, a foreign bytecode mirror taken
+/// away, and a note naming the agent's transcript folders (A9, M-27). The arguments are never
+/// changed, and no path outside the vault is rewritten for the tool: a variable is only set when
+/// it was not, and only taken away when it points a vault's bytecode outside the vault.
+#[must_use]
+pub fn with_environment(mut plan: Plan, agent: &str, id: &str, env: &Environment) -> Plan {
+    if env
+        .pycache_prefix
+        .as_deref()
+        .is_some_and(|prefix| !inside(&env.vaults, prefix))
+    {
+        plan.unset.push(OsString::from("PYTHONPYCACHEPREFIX"));
+        plan.notes.push(
+            "PYTHONPYCACHEPREFIX was removed for the agent's tree: it sent the bytecode of files \
+             in a vault to a folder outside it (python -I and -E would ignore this)"
+                .to_owned(),
+        );
+    }
+    if !env.tmpdir_set {
+        match env.runtime_dir.as_deref() {
+            Some(runtime) if env.runtime_free >= TMP_MIN_FREE => {
+                let dir = runtime.join(format!("crypthix-agent-{agent}-{id}"));
+                plan.env
+                    .push((OsString::from("TMPDIR"), dir.clone().into_os_string()));
+                plan.make_dirs.push(dir);
+            }
+            Some(_) => plan.notes.push(
+                "TMPDIR was left as it is: the runtime directory has not got room for an agent's \
+                 temporary files"
+                    .to_owned(),
+            ),
+            None => plan.notes.push(
+                "TMPDIR was left as it is: there is no runtime directory for a private one"
+                    .to_owned(),
+            ),
+        }
+    }
+    if !env.home.is_absolute() {
+        return plan;
+    }
+    if let Some(store) = AGENT_STORES.iter().find(|store| store.id == agent) {
+        let measured = store_measure(*store, &env.home, &env.vaults);
+        if measured.files > 0 {
+            plan.notes.push(format!(
+                "{agent}: its transcripts and history are kept under ~/{} ({}), outside the \
+                 vault, as plain text; `crypthix doctor leaks` lists the fix",
+                store
+                    .places
+                    .first()
+                    .and_then(|p| p.split('/').next())
+                    .unwrap_or(""),
+                measured.text(),
+            ));
+        }
+    }
+    plan
 }
 
 /// The longest launch id.
@@ -77,7 +164,7 @@ pub fn plan(agent: &str, user_args: &[OsString], id: &str) -> Result<Plan, Strin
             "cursor-agent",
             &[],
             "cursor: the agent has no option that keeps its history from holding what it read; \
-             a scan for these stores is a later part of crypthix (leak-path control)",
+             `crypthix doctor leaks` lists the folders of the agents it knows",
         ),
         other => (
             other,
@@ -92,6 +179,9 @@ pub fn plan(agent: &str, user_args: &[OsString], id: &str) -> Result<Plan, Strin
         program: OsString::from(program),
         args,
         notes: vec![note.to_owned()],
+        env: Vec::new(),
+        unset: Vec::new(),
+        make_dirs: Vec::new(),
     })
 }
 
@@ -234,11 +324,59 @@ fn own_cgroup() -> Result<String, String> {
         .ok_or_else(|| "this system has no unified (v2) control group hierarchy".to_owned())
 }
 
+/// The id of a launch: the process ID in 8 hex digits and 6 more that tell two launches of one
+/// process apart. The next launch reads the process ID to know whether a temporary folder is
+/// left behind (`stale_folders`).
 fn launch_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    format!("{:x}{:x}", std::process::id(), nanos & 0xff_ffff)
+    format!("{:08x}{:06x}", std::process::id(), nanos & 0xff_ffff)
+}
+
+/// The folders `crypthix-agent-<agent>-<id>` of `runtime` that an earlier launch left: owned by
+/// the user, private, not a link, and named for a process that no longer exists. The launcher
+/// replaces itself with the agent, so it never gets to remove its folder; the next launch does
+/// (A9, T-190).
+fn stale_folders(runtime: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(runtime) else {
+        return Vec::new();
+    };
+    let me = rustix::process::getuid().as_raw();
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("crypthix-agent-"))
+                .and_then(|rest| rest.rsplit_once('-'))
+                .map(|(_, id)| id)
+            else {
+                return false;
+            };
+            let Some(pid) = id
+                .get(..8)
+                .filter(|_| id.len() == 14 && id.chars().all(|c| c.is_ascii_hexdigit()))
+                .and_then(|pid| u32::from_str_radix(pid, 16).ok())
+            else {
+                return false;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            meta.is_dir() && meta.uid() == me && meta.mode().trailing_zeros() >= 6 && !alive(pid)
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Removes the folders of launches that are over.
+fn sweep(runtime: &Path) {
+    for dir in stale_folders(runtime, |pid| Path::new(&format!("/proc/{pid}")).exists()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Whether `systemd-run --user --scope` can make a scope here: it runs `true` in one.
@@ -256,6 +394,65 @@ fn systemd_works(id: &str) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         )),
         Err(e) => Err(format!("systemd-run cannot be started: {e}")),
+    }
+}
+
+/// The variables of `plan` set and taken away on `command`.
+fn with_env<'a>(
+    command: &'a mut std::process::Command,
+    plan: &Plan,
+) -> &'a mut std::process::Command {
+    for name in &plan.unset {
+        command.env_remove(name);
+    }
+    for (name, value) in &plan.env {
+        command.env(name, value);
+    }
+    command
+}
+
+/// What this machine and process show of the agent's surroundings.
+fn environment() -> Environment {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute());
+    let runtime_free = runtime_dir
+        .as_deref()
+        .and_then(|dir| rustix::fs::statvfs(dir).ok())
+        .map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize));
+    let vaults = crate::doctor::vault_mounts();
+    Environment {
+        home: std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from),
+        vaults,
+        pycache_prefix: std::env::var_os("PYTHONPYCACHEPREFIX").map(PathBuf::from),
+        tmpdir_set: std::env::var_os("TMPDIR").is_some(),
+        runtime_dir,
+        runtime_free,
+    }
+}
+
+/// Makes `dir` readable by the user alone; one that exists already must be the user's too.
+fn make_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+            if meta.is_dir()
+                && meta.mode().trailing_zeros() >= 6
+                && meta.uid() == rustix::process::getuid().as_raw()
+            {
+                Ok(())
+            } else {
+                Err(
+                    "the temporary folder for the agent exists and is not private to you"
+                        .to_owned(),
+                )
+            }
+        }
+        Err(e) => Err(format!(
+            "the temporary folder for the agent cannot be made: {e}"
+        )),
     }
 }
 
@@ -313,11 +510,11 @@ fn run_under_systemd(
     say: &mut dyn std::io::Write,
 ) -> Result<i32, String> {
     // If this launcher is killed the agent gets SIGTERM, so it never runs with nobody above it.
-    let mut child = crypthix_hardening::child::die_with_parent(
-        std::process::Command::new("systemd-run").args(systemd_args(plan)),
-    )
-    .spawn()
-    .map_err(|e| format!("systemd-run cannot be started: {e}"))?;
+    let mut command = std::process::Command::new("systemd-run");
+    command.args(systemd_args(plan));
+    let mut child = crypthix_hardening::child::die_with_parent(with_env(&mut command, plan))
+        .spawn()
+        .map_err(|e| format!("systemd-run cannot be started: {e}"))?;
     let uid = rustix::process::geteuid().as_raw();
     let start = std::time::Instant::now();
     let mut registered = Err("the scope did not appear".to_owned());
@@ -355,7 +552,15 @@ pub fn run(
 ) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
     let id = launch_id();
-    let plan = plan(agent, user_args, &id)?;
+    let plan = with_environment(plan(agent, user_args, &id)?, agent, &id, &environment());
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && runtime.is_absolute()
+    {
+        sweep(&runtime);
+    }
+    for dir in &plan.make_dirs {
+        make_private_dir(dir)?;
+    }
     for note in &plan.notes {
         let _ = writeln!(say, "crypthix: {note}");
     }
@@ -376,9 +581,9 @@ pub fn run(
             if let Some(why) = warning {
                 let _ = writeln!(say, "crypthix: {}", unregistered_note(&why));
             }
-            let e = std::process::Command::new(&plan.program)
-                .args(&plan.args)
-                .exec();
+            let mut command = std::process::Command::new(&plan.program);
+            command.args(&plan.args);
+            let e = with_env(&mut command, &plan).exec();
             Err(format!(
                 "{} cannot be started: {e}",
                 plan.program.to_string_lossy()
@@ -398,6 +603,150 @@ mod tests {
 
     fn os(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    fn environment(home: &Path) -> Environment {
+        Environment {
+            home: home.to_path_buf(),
+            vaults: vec![PathBuf::from("/mnt/vault")],
+            pycache_prefix: None,
+            tmpdir_set: false,
+            runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            runtime_free: TMP_MIN_FREE,
+        }
+    }
+
+    fn base(agent: &str) -> Plan {
+        plan(agent, &os(&["--go"]), "ab12").expect("plan")
+    }
+
+    #[test]
+    fn the_agents_tree_gets_a_private_temporary_folder_only_when_there_is_room_and_none_was_set() {
+        let home = fake_root("env-home");
+        let given = with_environment(base("codex"), "codex", "ab12", &environment(&home));
+        assert_eq!(
+            given.env,
+            vec![(
+                OsString::from("TMPDIR"),
+                OsString::from("/run/user/1000/crypthix-agent-codex-ab12")
+            )]
+        );
+        assert_eq!(
+            given.make_dirs,
+            vec![PathBuf::from("/run/user/1000/crypthix-agent-codex-ab12")]
+        );
+        assert_eq!(
+            given.args,
+            base("codex").args,
+            "the arguments are never changed"
+        );
+        let mut small = environment(&home);
+        small.runtime_free = TMP_MIN_FREE - 1;
+        let kept = with_environment(base("codex"), "codex", "ab12", &small);
+        assert_eq!(kept.env.len(), 0);
+        assert!(
+            kept.notes
+                .iter()
+                .any(|n| n.contains("TMPDIR") && n.contains("room")),
+            "{:?}",
+            kept.notes
+        );
+        let mut mine = environment(&home);
+        mine.tmpdir_set = true;
+        assert_eq!(
+            with_environment(base("codex"), "codex", "ab12", &mine)
+                .env
+                .len(),
+            0
+        );
+        let mut none = environment(&home);
+        none.runtime_dir = None;
+        let nodir = with_environment(base("codex"), "codex", "ab12", &none);
+        assert_eq!(nodir.env.len(), 0);
+        assert!(
+            nodir.notes.iter().any(|n| n.contains("TMPDIR")),
+            "{:?}",
+            nodir.notes
+        );
+    }
+
+    #[test]
+    fn a_bytecode_mirror_outside_the_vault_is_taken_away_loudly_and_one_inside_is_kept() {
+        let home = fake_root("env-pyc");
+        let mut outside = environment(&home);
+        outside.pycache_prefix = Some(PathBuf::from("/home/me/.cache/pyc"));
+        let taken = with_environment(base("claude-code"), "claude-code", "ab12", &outside);
+        assert_eq!(taken.unset, vec![OsString::from("PYTHONPYCACHEPREFIX")]);
+        assert!(
+            taken
+                .notes
+                .iter()
+                .any(|n| n.contains("PYTHONPYCACHEPREFIX") && n.contains("removed")),
+            "{:?}",
+            taken.notes
+        );
+        // A prefix that climbs out of the vault and back is outside it.
+        let mut climbing = environment(&home);
+        climbing.pycache_prefix = Some(PathBuf::from("/mnt/vault/../out"));
+        let climbed = with_environment(base("claude-code"), "claude-code", "ab12", &climbing);
+        assert_eq!(climbed.unset, vec![OsString::from("PYTHONPYCACHEPREFIX")]);
+        let mut inside = environment(&home);
+        inside.pycache_prefix = Some(PathBuf::from("/mnt/vault/.pyc"));
+        let kept = with_environment(base("claude-code"), "claude-code", "ab12", &inside);
+        assert_eq!(kept.unset.len(), 0);
+        assert_eq!(
+            with_environment(
+                base("claude-code"),
+                "claude-code",
+                "ab12",
+                &environment(&home)
+            )
+            .unset
+            .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_transcript_folder_of_an_agent_is_named_with_its_size_when_it_is_outside_the_vault() {
+        let home = fake_root("env-store");
+        std::fs::create_dir_all(home.join(".claude/projects/p")).expect("dirs");
+        std::fs::write(home.join(".claude/projects/p/s.jsonl"), vec![b'x'; 2000]).expect("file");
+        let noted = with_environment(
+            base("claude-code"),
+            "claude-code",
+            "ab12",
+            &environment(&home),
+        );
+        let note = noted
+            .notes
+            .iter()
+            .find(|n| n.contains("plain text"))
+            .expect("note");
+        assert!(
+            note.contains("2000 bytes") && note.contains("outside the vault"),
+            "{note}"
+        );
+        assert!(note.contains("crypthix doctor leaks"), "{note}");
+        assert!(
+            !note.contains(home.to_str().expect("utf8")),
+            "no path of the home: {note}"
+        );
+        let mut vaulted = environment(&home);
+        vaulted.vaults = vec![home.clone()];
+        let quiet = with_environment(base("claude-code"), "claude-code", "ab12", &vaulted);
+        assert!(
+            !quiet.notes.iter().any(|n| n.contains("plain text")),
+            "{:?}",
+            quiet.notes
+        );
+        let other = with_environment(base("mybot"), "mybot", "ab12", &environment(&home));
+        assert!(!other.notes.iter().any(|n| n.contains("plain text")));
+        // No home (HOME unset) means nothing is read from the working folder.
+        let mut homeless = environment(&home);
+        homeless.home = PathBuf::new();
+        let silent = with_environment(base("claude-code"), "claude-code", "ab12", &homeless);
+        assert!(!silent.notes.iter().any(|n| n.contains("plain text")));
     }
 
     #[test]
@@ -471,6 +820,34 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_a_launch_that_is_over_is_found_and_one_that_runs_or_is_not_ours_is_left() {
+        let root = fake_root("sweep");
+        let mk = |name: &str, mode: u32| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).expect("dir");
+            std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .expect("mode");
+            dir
+        };
+        // 0x7ffffff0 is above every process ID the kernel gives out.
+        let gone = mk("crypthix-agent-codex-7ffffff0123456", 0o700);
+        let running = mk(
+            &format!("crypthix-agent-codex-{:08x}123456", std::process::id()),
+            0o700,
+        );
+        let _open = mk("crypthix-agent-codex-7ffffff1123456", 0o755);
+        let _short = mk("crypthix-agent-codex-ab12", 0o700);
+        let _other = mk("somebody-else-7ffffff2123456", 0o700);
+        std::fs::write(root.join("crypthix-agent-codex-7ffffff3123456"), b"").expect("file");
+        std::os::unix::fs::symlink(&gone, root.join("crypthix-agent-codex-7ffffff4123456"))
+            .expect("link");
+        let found = stale_folders(&root, |pid| pid == std::process::id());
+        assert_eq!(found, vec![gone.clone()]);
+        sweep(&root);
+        assert!(running.exists() && !gone.exists());
+    }
+
+    #[test]
     fn the_unregistered_note_is_one_plain_sentence() {
         assert_eq!(
             unregistered_note("no daemon"),
@@ -524,6 +901,35 @@ mod tests {
     }
 
     #[test]
+    fn the_launch_id_names_the_process_so_the_next_launch_can_tell_it_is_over() {
+        let id = launch_id();
+        assert_eq!(id.len(), 14);
+        assert_eq!(
+            u32::from_str_radix(&id[..8], 16).expect("hex"),
+            std::process::id()
+        );
+        assert!(plan("codex", &[], &id).is_ok());
+    }
+
+    #[test]
+    fn a_private_folder_is_made_or_found_the_users_and_a_link_or_an_open_one_is_refused() {
+        let root = fake_root("private");
+        let dir = root.join("mine");
+        make_private_dir(&dir).expect("made");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&dir).expect("meta")) & 0o777,
+            0o700
+        );
+        make_private_dir(&dir).expect("again");
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("mode");
+        assert!(make_private_dir(&dir).is_err(), "readable by others");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).expect("link");
+        assert!(make_private_dir(&link).is_err(), "a link");
+    }
+
+    #[test]
     fn the_scope_systemd_made_is_found_below_the_users_own_manager_with_its_inode() {
         use std::os::unix::fs::MetadataExt;
         let root = fake_root("find");
@@ -558,6 +964,29 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_variables_of_a_plan_are_set_and_taken_away_on_the_command() {
+        let mut plan = base("codex");
+        plan.env
+            .push((OsString::from("TMPDIR"), OsString::from("/x")));
+        plan.unset.push(OsString::from("PYTHONPYCACHEPREFIX"));
+        let mut command = std::process::Command::new("true");
+        command.env("PYTHONPYCACHEPREFIX", "/out");
+        with_env(&mut command, &plan);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("TMPDIR"),
+            Some(std::ffi::OsStr::new("/x"))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new("PYTHONPYCACHEPREFIX"), None)));
+    }
+
+    #[test]
+    fn what_this_process_shows_of_its_surroundings_has_an_absolute_runtime_directory() {
+        let seen = super::environment();
+        assert!(seen.runtime_dir.is_none_or(|dir| dir.is_absolute()));
     }
 
     #[test]

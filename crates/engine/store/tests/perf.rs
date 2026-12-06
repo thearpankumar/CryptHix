@@ -354,6 +354,12 @@ impl crypthix_store::RootSource for Synthetic {
     ) -> Result<Vec<crypthix_store::Candidate>, crypthix_store::GcError> {
         Ok(self.list.clone())
     }
+    fn pinned(
+        &self,
+        _: crypthix_types::id::RootSeq,
+    ) -> Result<Vec<crypthix_types::id::RootSeq>, crypthix_store::GcError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Mark and sweep over `packs` shard files on disk: (time of the mark, of the sweep, peak

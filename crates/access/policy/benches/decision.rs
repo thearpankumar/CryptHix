@@ -50,7 +50,15 @@ fn main() -> ExitCode {
     let paths: Vec<NormalPath> = (0..64)
         .map(|n| {
             let project = (n * 37) % (RULES / 2);
-            let leaf = ["src/main.rs", ".env", "docs/a/b/c.md", ".ssh/id_rsa"][n % 4];
+            // Two of the six are copies an editor makes, decided through the shadow list (A9).
+            let leaf = [
+                "src/main.rs",
+                ".env",
+                "docs/a/b/c.md",
+                ".ssh/id_rsa",
+                "src/.main.rs.swp",
+                ".env~",
+            ][n % 6];
             NormalPath::parse(format!("projects/p{project}/{leaf}").as_bytes()).unwrap()
         })
         .collect();

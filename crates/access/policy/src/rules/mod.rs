@@ -7,6 +7,7 @@ mod class;
 mod decide;
 mod decision;
 mod defaults;
+mod leak;
 mod mcp;
 mod normal_path;
 mod path_error;
@@ -27,6 +28,10 @@ pub use change::{ChangeKind, classify_change};
 pub use class::PathClass;
 pub use decide::Evaluation;
 pub use decision::{Decision, Operation, Reason, Verdict};
+pub use leak::{
+    BadShadow, MAX_SHADOW_EXTRAS, MAX_SHADOW_PATTERN, SHADOW_LIST_VERSION, SHADOW_PATTERNS,
+    ShadowSet,
+};
 pub use normal_path::{MAX_SEGMENTS, NormalPath};
 pub use path_error::PathError;
 pub use pattern::{MAX_PATTERN_LEN, MAX_PATTERN_SEGMENTS, Pattern};
@@ -42,5 +47,7 @@ pub use program_ref::{
     launch_is_untrusted_for_secrets, launch_is_untrusted_for_steering,
 };
 pub(crate) use program_ref::{program_stem, search_dir_is_protected};
-pub use revoke::{RevokeError, StandingRule, revoke_rule, standing_rules};
+pub use revoke::{
+    RevokeError, StandingRule, Withdrawn, revoke_rule, standing_rules, withdraw_program,
+};
 pub use signal::{Signal, dependency_file};

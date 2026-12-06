@@ -15,6 +15,7 @@ use crate::index::IndexEntry;
 use crate::read::VaultReader;
 use crate::table::{
     BlobRef, CandidateEntry, IndirectSource, KeyEntry, LocatedSource, LocationEntry, PackRecord,
+    SnapshotEntry,
 };
 use crate::tree::{NodeSource, TreeEntry, TreeReader, TreeRef, TreeRoot};
 
@@ -28,6 +29,8 @@ pub(crate) struct Resealed<'w> {
     pub(crate) active: Epoch,
     /// The candidate tree of the base root and of the new root.
     pub(crate) candidates: Option<(&'w TreeRoot<BlobRef>, &'w TreeRoot<BlobRef>)>,
+    /// The snapshot tree of the base root and of the new root.
+    pub(crate) snapshots: Option<(&'w TreeRoot<BlobRef>, &'w TreeRoot<BlobRef>)>,
 }
 
 impl Resealed<'_> {
@@ -120,7 +123,18 @@ impl VaultReader<'_> {
     ) -> Result<(), ReadError> {
         self.verify_resealed_index(old, written)?;
         self.verify_resealed_key_table(old, written)?;
-        self.verify_resealed_candidates(old, written)?;
+        self.verify_resealed_flat::<CandidateEntry>(
+            old,
+            written,
+            MetaKind::GcCandidate,
+            written.candidates,
+        )?;
+        self.verify_resealed_flat::<SnapshotEntry>(
+            old,
+            written,
+            MetaKind::Snapshot,
+            written.snapshots,
+        )?;
         self.verify_resealed_locations(old, written)?;
         self.verify_resealed_pack_table(old, written)
     }
@@ -210,35 +224,29 @@ impl VaultReader<'_> {
         )
     }
 
-    fn verify_resealed_candidates(
+    /// A tree of one entry type that the rotation wrote again (the candidate tree and the
+    /// snapshot tree): every node is one it stored under the new epoch and every entry equals
+    /// the base tree's entry in the same place.
+    fn verify_resealed_flat<E: TreeEntry + PartialEq>(
         &self,
         old: &VaultReader<'_>,
         written: &Resealed<'_>,
+        kind: MetaKind,
+        roots: Option<(&TreeRoot<BlobRef>, &TreeRoot<BlobRef>)>,
     ) -> Result<(), ReadError> {
-        let Some((before, after)) = written.candidates else {
+        let Some((before, after)) = roots else {
             return Ok(());
         };
         let mut new_locations = self.location_tree()?;
-        let source = IndirectSource::new(
-            self.packs(),
-            MetaKind::GcCandidate,
-            &mut new_locations,
-            &self.table,
-        );
-        let mut tree = TreeReader::<CandidateEntry, _, _>::new(after.clone(), self.ring, source)?;
+        let source = IndirectSource::new(self.packs(), kind, &mut new_locations, &self.table);
+        let mut tree = TreeReader::<E, _, _>::new(after.clone(), self.ring, source)?;
         let mut old_locations = old.location_tree()?;
-        let old_source = IndirectSource::new(
-            old.packs(),
-            MetaKind::GcCandidate,
-            &mut old_locations,
-            &old.table,
-        );
-        let mut old_tree =
-            TreeReader::<CandidateEntry, _, _>::new(before.clone(), old.ring, old_source)?;
+        let old_source = IndirectSource::new(old.packs(), kind, &mut old_locations, &old.table);
+        let mut old_tree = TreeReader::<E, _, _>::new(before.clone(), old.ring, old_source)?;
         let mut entries = old_tree.iter();
         walk(
             &mut tree,
-            &written.of(MetaKind::GcCandidate),
+            &written.of(kind),
             written.active,
             &mut entries,
             &mut |entry, old| same(entry, old),
@@ -259,8 +267,13 @@ impl VaultReader<'_> {
         let mut tree = self.location_tree()?;
         let mut old_tree = old.location_tree()?;
         let mut entries = old_tree.iter();
-        let found_by_id =
-            [MetaKind::Index, MetaKind::KeyTable, MetaKind::GcCandidate].map(MetaKind::code);
+        let found_by_id = [
+            MetaKind::Index,
+            MetaKind::KeyTable,
+            MetaKind::GcCandidate,
+            MetaKind::Snapshot,
+        ]
+        .map(MetaKind::code);
         let expected = written
             .nodes
             .iter()

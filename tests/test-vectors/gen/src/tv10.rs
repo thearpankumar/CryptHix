@@ -343,17 +343,23 @@ fn structure_tests() -> Vec<TestCase> {
         )),
         "Ok",
     ));
+    tests.push(parse(
+        "location-entry",
+        "a meta key of kind 7, a snapshot node, is located (v0.53)",
+        "LocKeyShape",
+        map(&with(
+            &location_fields(),
+            -1,
+            bstr(&[&[7u8][..], &[7; 32]].concat()),
+        )),
+        "Ok",
+    ));
     for (comment, key, expect) in [
         ("a 32-byte key", [&[2u8][..], &[7; 31]].concat(), "Schema"),
         ("a 34-byte key", [&[2u8][..], &[7; 33]].concat(), "Schema"),
         (
             "a meta key of kind 1",
             [&[1u8][..], &[7; 32]].concat(),
-            "Schema",
-        ),
-        (
-            "a meta key of kind 7",
-            [&[7u8][..], &[7; 32]].concat(),
             "Schema",
         ),
         (
@@ -3021,6 +3027,39 @@ fn located_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "Ok",
         Some(vec![0x33; 16]),
     ));
+
+    // A snapshot node (kind 0x07) shares the key K_loc_e with the location node: in the pack under
+    // the location key of kind 0x05, only the kind byte of the AAD says it is not one.
+    let as_snapshot = forest.seal_as(&leaf_of(&entries), 7, 2, &k1, 2);
+    let snapshot_key = [&[5u8][..], &as_snapshot.id].concat();
+    let snapshot_pack = packed(
+        &mut stream,
+        &kek,
+        &ctx_l,
+        &[(snapshot_key, as_snapshot.bytes.clone())],
+        2,
+    );
+    tests.push(load_case(
+        "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a location node",
+        "LocatedKind",
+        &Load {
+            kind: "location",
+            kek: &kek,
+            packs: vec![&snapshot_pack],
+            root: located_ref(
+                &as_snapshot,
+                Some(2),
+                &snapshot_pack.record,
+                snapshot_pack.at[0],
+            ),
+            level: 0,
+            count: 2,
+            records: vec![snapshot_pack.record.clone()],
+            lookup: Some(k1.clone()),
+        },
+        "Decrypt",
+        None,
+    ));
     tests
 }
 
@@ -3472,6 +3511,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "a candidate node and a location node are sealed under the same key K_loc_e (10.4): only the kind byte of the AAD (FS-57) tells them apart, so a node sealed as another kind does not open as a candidate node (Decrypt)",
         ),
         (
+            "LocatedKind",
+            &["FS-57", "FS-58", "M-8", "T-35", "T-86"],
+            "a snapshot node (kind 0x07) is sealed under the same key K_loc_e as a location node, so a node sealed as one does not open as the other: only the kind byte of the AAD tells them apart (Decrypt)",
+        ),
+        (
             "CandidateEdit",
             &["FS-95", "FS-91", "M-50", "T-98"],
             "an edit of the candidate tree gives the tree of a build from nothing of the entries that are left (FS-95 item 9)",
@@ -3521,6 +3565,10 @@ pub(crate) fn reads_set() -> VectorSet {
             ("PackResolve", resolve_tests(&seed)),
             ("InlineRecord", table_tests()),
             ("LocatedTree", located_tests(&seed)),
+            (
+                "TreeKind",
+                vec![crate::tv10_candidates::tree_tests(&seed).1],
+            ),
         ],
     }
     .with_used_notes()
@@ -3529,7 +3577,7 @@ pub(crate) fn reads_set() -> VectorSet {
 /// `TreeRead`: the trees of sealed nodes and the sealed-size cases of FS-95.
 fn tree_read_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     let mut tests = tree_tests(seed);
-    tests.extend(crate::tv10_candidates::tree_tests(seed));
+    tests.extend(crate::tv10_candidates::tree_tests(seed).0);
     let forest = Forest::labelled(seed, "sealed-size");
     tests.extend(crate::split::sealed_size_cases(
         &forest.kek,

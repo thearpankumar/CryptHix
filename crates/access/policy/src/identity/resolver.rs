@@ -13,7 +13,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,16 +24,18 @@ use rustix::process::{self, Pid, PidfdFlags};
 
 use crypthix_crypto::hash::Hasher;
 use crypthix_crypto::label::HashLabel;
+use crypthix_hardening::bpf::exec_check::{ExecRecords, RecordVerdict};
+pub use crypthix_hardening::proc_inspect::ProcFile;
 
 mod revalidate;
 
 use revalidate::LiveCache;
 
 use crate::identity::{
-    AgentEvidence, Ancestor, Ancestry, ExeHash, ExeStat, FileId, HardeningMode, HashCache,
-    IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN, MAX_ENVIRON_LEN,
-    MAX_STAT_LEN, MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus, ProcessIdentity,
-    ProgramId, env_markers, parse_cgroup, script_args,
+    AgentEvidence, Ancestor, Ancestry, BinaryIntegrity, ExeHash, ExeStat, FileId, HardeningMode,
+    HashCache, IdentityError, LaunchFlag, LaunchFlags, MAX_CGROUP_LEN, MAX_CMDLINE_LEN,
+    MAX_ENVIRON_LEN, MAX_STAT_LEN, MAX_STATUS_LEN, NamespaceIds, Placement, ProcStat, ProcStatus,
+    ProcessIdentity, ProgramId, env_markers, parse_cgroup, script_args,
 };
 
 /// The longest chain of parents followed.
@@ -69,9 +71,25 @@ pub struct Resolver {
     stats: ResolverStats,
     live: LiveCache,
     own: NamespaceIds,
+    /// What the kernel's IMA does, read when the resolver is made.
+    ima: crypthix_hardening::verity::Ima,
     /// What one resolution may hash, and what is left of it in the one that runs.
     allowance: u64,
     remaining: u64,
+    /// Where the root helper's exec-time records are read (M-20), if there is a helper.
+    records: Option<Records>,
+    /// Who opens the files the ptrace check guards.
+    opener: Opener,
+}
+
+/// The source of exec-time records, in a type that can be printed.
+#[derive(Clone)]
+struct Records(Arc<dyn ExecRecords + Send + Sync>);
+
+impl std::fmt::Debug for Records {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Records")
+    }
 }
 
 /// The home directories of users in `/etc/passwd`, read again when the file changes, so a lookup
@@ -139,11 +157,50 @@ impl SearchCache {
     }
 }
 
+/// Opens the `/proc` files of a process that the kernel guards with the ptrace check
+/// (`ProcFile`): the program file, the environment, the namespaces and the input's place.
+///
+/// The resolver reads everything else through the process's directory itself. A process that
+/// Landlock confines cannot pass the check for another process's files, whatever its
+/// capabilities, so the daemon's decider has the descriptors opened by the inspector
+/// ([`crypthix_hardening::proc_inspect`]) and every other caller opens them itself
+/// ([`DirectOpener`]). Whoever opens, the resolver checks the process is still running after the
+/// open, so a PID that was reused in between is never read as the process.
+pub trait ProcOpener: Send + Sync {
+    /// Opens `file` of the process `pid`, whose `/proc` directory is `dir`.
+    ///
+    /// # Errors
+    ///
+    /// The error the open gave, `ENOENT` for a process that is gone.
+    fn open(&self, dir: BorrowedFd<'_>, pid: u32, file: ProcFile) -> std::io::Result<OwnedFd>;
+}
+
+/// Opens the file through the process's directory, as the calling process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectOpener;
+
+impl ProcOpener for DirectOpener {
+    fn open(&self, dir: BorrowedFd<'_>, _pid: u32, file: ProcFile) -> std::io::Result<OwnedFd> {
+        Ok(fs::openat(dir, file.name(), file.flags(), Mode::empty())?)
+    }
+}
+
+/// The opener a resolver and the processes it holds share, in a type that can be printed.
+#[derive(Clone)]
+struct Opener(Arc<dyn ProcOpener>);
+
+impl std::fmt::Debug for Opener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opener")
+    }
+}
+
 /// A process held by its pidfd, with its `/proc` directory opened after it.
 struct Target {
     pid: u32,
     pidfd: OwnedFd,
     dir: OwnedFd,
+    opener: Opener,
 }
 
 /// What was read of a process the first time, and is read again at the end.
@@ -166,14 +223,16 @@ struct Inspected {
     program: ProgramId,
     exe_path: Vec<u8>,
     exe_protected: bool,
+    integrity: BinaryIntegrity,
     launch: LaunchFlags,
     placement: Placement,
     evidence: AgentEvidence,
     cached: bool,
+    exec_record: RecordVerdict,
 }
 
 impl Target {
-    fn open(pid: u32) -> Result<Self, IdentityError> {
+    fn open(pid: u32, opener: &Opener) -> Result<Self, IdentityError> {
         let raw = i32::try_from(pid).map_err(|_| IdentityError::NoSuchProcess)?;
         let process = Pid::from_raw(raw).ok_or(IdentityError::NoSuchProcess)?;
         let pidfd = process::pidfd_open(process, PidfdFlags::empty()).map_err(no_such_process)?;
@@ -183,7 +242,12 @@ impl Target {
             Mode::empty(),
         )
         .map_err(no_such_process)?;
-        let target = Self { pid, pidfd, dir };
+        let target = Self {
+            pid,
+            pidfd,
+            dir,
+            opener: opener.clone(),
+        };
         // The directory was opened after the pidfd: if the process has not exited, nothing else
         // can have been given its PID, so the directory is this process's.
         target.ensure_running()?;
@@ -214,23 +278,50 @@ impl Target {
         ProcStat::parse(&self.read("stat", MAX_STAT_LEN)?)
     }
 
+    /// Opens `file` of the process through the opener, and fails unless the process is still
+    /// running afterwards: the pidfd has not signalled, so the PID was not given to another and
+    /// whoever opened by PID opened this process's file.
+    fn open_file(&self, file: ProcFile) -> Result<OwnedFd, IdentityError> {
+        let fd = self
+            .opener
+            .0
+            .open(self.dir.as_fd(), self.pid, file)
+            .map_err(|e| match e.raw_os_error() {
+                Some(3 | 2) => IdentityError::NoSuchProcess,
+                Some(other) => io_error(other),
+                None => IdentityError::Denied,
+            });
+        self.ensure_running()?;
+        fd
+    }
+
+    /// Reads `file` of the process, at most `max` bytes. A longer file is a
+    /// [`IdentityError::Limit`].
+    fn read_file(&self, file: ProcFile, max: usize) -> Result<Vec<u8>, IdentityError> {
+        let mut bytes = Vec::new();
+        File::from(self.open_file(file)?)
+            .take(max as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max {
+            return Err(IdentityError::Limit);
+        }
+        Ok(bytes)
+    }
+
+    /// The program file as a place only (`O_PATH`): it can be measured and its link read, and no
+    /// `open` of its file system has run, which a file system that a user serves can hold for as
+    /// long as it likes. [`readable`] gives the file to read from it.
     fn open_exe(&self) -> Result<File, IdentityError> {
-        let fd = fs::openat(
-            &self.dir,
-            "exe",
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| io_error(e.raw_os_error()))?;
-        Ok(File::from(fd))
+        self.open_file(ProcFile::Exe).map(File::from)
     }
 
     fn exe_file_id(&self) -> Result<FileId, IdentityError> {
         Ok(file_id(&self.open_exe()?.metadata()?))
     }
 
-    fn namespace(&self, name: &str) -> Option<FileId> {
-        let stat = fs::statat(&self.dir, name, fs::AtFlags::empty()).ok()?;
+    /// The device and inode of a namespace, from the descriptor of its file.
+    fn namespace(&self, file: ProcFile) -> Option<FileId> {
+        let stat = fs::fstat(self.open_file(file).ok()?).ok()?;
         Some(FileId {
             dev: stat.st_dev,
             ino: stat.st_ino,
@@ -239,11 +330,57 @@ impl Target {
 
     fn namespaces(&self) -> Option<NamespaceIds> {
         Some(NamespaceIds {
-            mnt: self.namespace("ns/mnt")?,
-            pid: self.namespace("ns/pid")?,
-            user: self.namespace("ns/user")?,
+            mnt: self.namespace(ProcFile::NsMnt)?,
+            pid: self.namespace(ProcFile::NsPid)?,
+            user: self.namespace(ProcFile::NsUser)?,
         })
     }
+
+    /// Whether the process's standard input is a terminal: the link of its place, read from the
+    /// descriptor that stands for it. An input that cannot be read is not a terminal.
+    fn input_is_terminal(&self) -> bool {
+        self.open_file(ProcFile::Fd0)
+            .and_then(|fd| path_of(fd.as_fd()))
+            .is_ok_and(|link| link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty"))
+    }
+}
+
+/// The file a place (`O_PATH`) stands for, opened for reading by this process, through the link of
+/// its own descriptor. The open runs on this thread: where the file's file system stalls, only the
+/// request that asked for it waits. It is the same file, or an error.
+fn readable(place: &File) -> Result<File, IdentityError> {
+    let file = File::from(
+        fs::open(
+            format!("/proc/self/fd/{}", place.as_raw_fd()),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io_error(e.raw_os_error()))?,
+    );
+    if file_id(&file.metadata()?) == file_id(&place.metadata()?) {
+        Ok(file)
+    } else {
+        Err(IdentityError::Changed)
+    }
+}
+
+/// The namespaces of the running process, read by itself.
+///
+/// # Errors
+///
+/// [`IdentityError`] when they cannot be read.
+pub fn own_namespaces() -> Result<NamespaceIds, IdentityError> {
+    Target::open(std::process::id(), &Opener(Arc::new(DirectOpener)))?
+        .namespaces()
+        .ok_or(IdentityError::Denied)
+}
+
+/// Where the open file `fd` is, as `/proc/self/fd/N` says: the link the process's own `exe` or
+/// `fd/0` would give, read through a descriptor of this process, which needs no ptrace check.
+fn path_of(fd: BorrowedFd<'_>) -> Result<Vec<u8>, IdentityError> {
+    fs::readlink(format!("/proc/self/fd/{}", fd.as_raw_fd()), Vec::new())
+        .map(std::ffi::CString::into_bytes)
+        .map_err(|e| io_error(e.raw_os_error()))
 }
 
 /// Reads `name` in the directory `dir`, at most `max` bytes.
@@ -447,19 +584,39 @@ impl Resolver {
     ///
     /// [`IdentityError`] when the daemon's own namespaces cannot be read.
     pub fn new() -> Result<Self, IdentityError> {
-        let own = Target::open(std::process::id())?
-            .namespaces()
-            .ok_or(IdentityError::Denied)?;
-        Ok(Self {
+        Ok(Self::with_opener(Arc::new(DirectOpener), own_namespaces()?))
+    }
+
+    /// A resolver for the running process that has the files the ptrace check guards opened by
+    /// `opener` (the daemon's decider, which Landlock confines), and `own` as this process's
+    /// namespaces, read before the confinement by `own_namespaces`: a confined process cannot
+    /// open its own namespace files either.
+    #[must_use]
+    pub fn with_opener(opener: Arc<dyn ProcOpener>, own: NamespaceIds) -> Self {
+        let opener = Opener(opener);
+        Self {
             cache: HashCache::new(),
             homes: HomeCache::default(),
             search: SearchCache::default(),
             stats: ResolverStats::default(),
             live: LiveCache::default(),
             own,
+            ima: crypthix_hardening::verity::system_ima(),
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
             remaining: MAX_HASH_BYTES_PER_RESOLVE,
-        })
+            records: None,
+            opener,
+        }
+    }
+
+    /// Reads the root helper's exec-time record of each caller from `source` (M-20): an identity
+    /// is [`HardeningMode::Full`] only when the record of the process, made after it started,
+    /// names the file its pinned executable is. A source that cannot be asked, a missing record,
+    /// a stale one and one for another file all leave the identity `Degraded`.
+    #[must_use]
+    pub fn with_exec_records(mut self, source: Arc<dyn ExecRecords + Send + Sync>) -> Self {
+        self.records = Some(Records(source));
+        self
     }
 
     /// What the resolver has done so far.
@@ -530,12 +687,28 @@ impl Resolver {
         self.live.procs()
     }
 
-    /// The hardening mode of every identity this resolver gives: always
-    /// [`HardeningMode::Degraded`], since the root helper's exec-time record (M-20) is not
-    /// there to read.
+    /// The hardening mode for the verdict on an identity's exec-time record: `Full` only for a
+    /// verified one (M-13, M-20).
     #[must_use]
-    pub const fn mode(&self) -> HardeningMode {
-        HardeningMode::Degraded
+    pub const fn mode_of(verdict: &RecordVerdict) -> HardeningMode {
+        match verdict {
+            RecordVerdict::Verified { .. } => HardeningMode::Full,
+            _ => HardeningMode::Degraded,
+        }
+    }
+
+    /// The verdict of the helper's record for the process `tgid` that started at `start_ticks`
+    /// and runs the file `meta` describes, read through the pinned descriptor and never by path.
+    fn judge_record(&self, tgid: u32, start_ticks: u64, meta: &Metadata) -> RecordVerdict {
+        let Some(Records(source)) = &self.records else {
+            return RecordVerdict::Missing;
+        };
+        // A helper that cannot be asked gives no record: the identity stays degraded, is told as
+        // unavailable and not as missing, and the daemon keeps serving.
+        let Ok(record) = source.record(tgid, start_ticks) else {
+            return RecordVerdict::Unavailable;
+        };
+        crypthix_hardening::bpf::exec_check::judge(record, start_ticks, meta.dev(), meta.ino())
     }
 
     /// Resolves the caller `id`, a PID or the TID of any thread (the FUSE request carries the
@@ -558,7 +731,7 @@ impl Resolver {
     ) -> Result<(ProcessIdentity, Vec<Held>, Option<OwnedFd>), IdentityError> {
         self.remaining = self.allowance;
         let (pid, thread) = thread_group(id)?;
-        let target = Target::open(pid)?;
+        let target = Target::open(pid, &self.opener)?;
         let watcher = target
             .pidfd
             .try_clone()
@@ -584,7 +757,7 @@ impl Resolver {
         thread: Option<OwnedFd>,
         target: Target,
     ) -> Result<(ProcessIdentity, Vec<Held>, Option<OwnedFd>), IdentityError> {
-        let inspected = self.inspect(target)?;
+        let inspected = self.inspect(target, true)?;
         if inspected.cached {
             self.stats.cache_hits += 1;
         } else {
@@ -600,14 +773,30 @@ impl Resolver {
             program,
             exe_path,
             exe_protected,
-            launch,
+            integrity,
+            mut launch,
             placement,
             evidence,
+            exec_record,
             ..
         } = inspected;
         let (stat, uids) = (first.stat, first.status.uids);
         let mut held = vec![first];
-        let (ancestors, ancestry) = self.walk_ancestors(&mut held)?;
+        let (ancestors, mut ancestry) = self.walk_ancestors(&mut held)?;
+        // An ancestor whose environment or command line could not be read may carry what steers
+        // the caller (a loader variable, an agent's marker): it is unknown, as an ancestor that
+        // could not be held is, and the caller's launch is untrusted as when its own cannot be
+        // read. No ancestor is let off: a process that exited is already an unreadable chain and
+        // a kernel thread's empty environment reads without error.
+        if ancestors
+            .iter()
+            .any(|a| a.launch.contains(LaunchFlag::EnvironmentUnreadable))
+        {
+            launch.insert(LaunchFlag::EnvironmentUnreadable);
+            if ancestry == Ancestry::Complete {
+                ancestry = Ancestry::Unreadable;
+            }
+        }
 
         #[cfg(test)]
         hook::run();
@@ -624,6 +813,7 @@ impl Resolver {
             program,
             exe_path,
             exe_protected,
+            integrity,
             uids,
             cgroup: evidence.cgroup.clone(),
             ancestors,
@@ -631,7 +821,8 @@ impl Resolver {
             launch,
             has_tty: stat.tty_nr != 0,
             placement,
-            mode: self.mode(),
+            mode: Self::mode_of(&exec_record),
+            exec_record,
             evidence,
         };
         Ok((identity, held, thread))
@@ -639,7 +830,10 @@ impl Resolver {
 
     /// Reads what identifies the process `target` and how it was launched (M-3, M-17): its
     /// program, the launch flags, its namespaces, and what the final check compares.
-    fn inspect(&mut self, target: Target) -> Result<Inspected, IdentityError> {
+    ///
+    /// The helper is asked for the exec-time record of the caller only (`caller`): nothing reads an
+    /// ancestor's, and a question for each of up to 16 parents would be a round trip each.
+    fn inspect(&mut self, target: Target, caller: bool) -> Result<Inspected, IdentityError> {
         let stat = target.stat()?;
         let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
         if stat.state == b'Z' || stat.state == b'X' {
@@ -649,16 +843,23 @@ impl Resolver {
         let exe_meta = exe_file.metadata()?;
         let exe_id = file_id(&exe_meta);
         let trusted_fs = on_trusted_file_system(&exe_file);
-        let exe_path = fs::readlinkat(&target.dir, "exe", Vec::new())
-            .map_err(|e| io_error(e.raw_os_error()))?
-            .into_bytes();
+        // The link of the descriptor just opened: the file the kernel runs, not a path read
+        // again that an `exec` could have changed.
+        let exe_path = path_of(exe_file.as_fd())?;
         let exe_stat = stat_of(&exe_file)?;
+        // Through the descriptor the hash is read from, and only where the kernel keeps the file
+        // system itself: a FUSE or network file system answers any `ioctl` (O5, R-34 (12)).
+        let integrity = if trusted_fs {
+            BinaryIntegrity::read(readable(&exe_file)?.as_fd(), &self.ima)
+        } else {
+            BinaryIntegrity::NONE
+        };
         // The same process instance, with the same file and the same image, was hashed when it
         // was first held: its image cannot change while it runs, so it is not hashed again
         // whatever file system it lives on (the file-system rule below is for another file).
         let (hash, cached) = match self.live.known_hash(target.pid, &stat, &exe_stat) {
             Some(hash) => (hash, true),
-            None => self.exe_hash(exe_file, exe_stat, trusted_fs)?,
+            None => self.exe_hash(&exe_file, exe_stat, trusted_fs)?,
         };
 
         let mut launch = LaunchFlags::none();
@@ -668,7 +869,7 @@ impl Resolver {
             launch.insert(LaunchFlag::UntrustedFileSystem);
         }
         let uid = status.uids[0];
-        let environ = target.read("environ", MAX_ENVIRON_LEN).ok();
+        let environ = target.read_file(ProcFile::Environ, MAX_ENVIRON_LEN).ok();
         match &environ {
             Some(environ) => {
                 launch.add_environ(environ, uid, || self.homes.home(uid));
@@ -678,13 +879,9 @@ impl Resolver {
         }
         let cmdline = target.read("cmdline", MAX_CMDLINE_LEN).ok();
         match &cmdline {
-            Some(cmdline) => launch.add_cmdline(&exe_path, cmdline, || {
-                // An input that cannot be read is not a terminal.
-                fs::readlinkat(&target.dir, "fd/0", Vec::new()).is_ok_and(|link| {
-                    let link = link.as_bytes();
-                    link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty")
-                })
-            }),
+            Some(cmdline) => {
+                launch.add_cmdline(&exe_path, cmdline, || target.input_is_terminal());
+            }
             None => launch.insert(LaunchFlag::EnvironmentUnreadable),
         }
         let cgroup_raw = target.read("cgroup", MAX_CGROUP_LEN).ok();
@@ -709,6 +906,11 @@ impl Resolver {
         let namespaces = target.namespaces();
         let placement = Placement::of(&self.own, namespaces.as_ref(), status.nspid_depth);
         let mode_bits = exe_meta.mode();
+        let exec_record = if caller {
+            self.judge_record(target.pid, stat.start_ticks, &exe_meta)
+        } else {
+            RecordVerdict::Missing
+        };
         let program = ProgramId { file: exe_id, hash };
         Ok(Inspected {
             held: Held {
@@ -726,10 +928,12 @@ impl Resolver {
             program,
             exe_path,
             exe_protected: trusted_fs && exe_meta.uid() == 0 && mode_bits & 0o022 == 0,
+            integrity,
             launch,
             placement,
             evidence,
             cached,
+            exec_record,
         })
     }
 
@@ -738,7 +942,7 @@ impl Resolver {
     /// cached.
     fn exe_hash(
         &mut self,
-        file: File,
+        place: &File,
         stat: ExeStat,
         trusted_fs: bool,
     ) -> Result<(ExeHash, bool), IdentityError> {
@@ -748,7 +952,7 @@ impl Resolver {
         if stat.size > self.remaining {
             return Err(IdentityError::Limit);
         }
-        let hash = hash_file(file, &stat)?;
+        let hash = hash_file(readable(place)?, &stat)?;
         self.remaining -= stat.size;
         if !trusted_fs {
             return Ok((hash, false));
@@ -778,7 +982,9 @@ impl Resolver {
                 Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
                 Hop::Follow => {}
             }
-            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(target)) else {
+            let Ok(link) =
+                Target::open(ppid, &self.opener).and_then(|target| self.inspect(target, false))
+            else {
                 return Ok((ancestors, Ancestry::Unreadable));
             };
             ancestors.push(Ancestor {
@@ -812,7 +1018,11 @@ impl Resolver {
             && link.target.exe_file_id()? == link.exe
             && status.tracer_pid == link.status.tracer_pid
             && status.uids == link.status.uids
-            && link.target.read("environ", MAX_ENVIRON_LEN).ok() == link.environ
+            && link
+                .target
+                .read_file(ProcFile::Environ, MAX_ENVIRON_LEN)
+                .ok()
+                == link.environ
             && link.target.read("cmdline", MAX_CMDLINE_LEN).ok() == link.cmdline;
         if same {
             Ok(())
@@ -833,6 +1043,12 @@ mod tests {
 
     use super::*;
     use crate::identity::{Ancestry, FileId, HardeningMode, LaunchFlag, Placement};
+    use crypthix_hardening::bpf::exec_check::{ExecRecords, NS_PER_TICK, RecordVerdict};
+    use crypthix_hardening::bpf::layout::{ExecRecord, kernel_dev};
+
+    fn direct() -> Opener {
+        Opener(Arc::new(DirectOpener))
+    }
 
     struct Reaped(Child);
     impl Drop for Reaped {
@@ -926,6 +1142,108 @@ mod tests {
         ExeHash::from_hash(&hash::hash(HashLabel::File, &bytes))
     }
 
+    /// A source of records that answers with one chosen reply and counts its questions.
+    struct Source {
+        reply: Result<Option<ExecRecord>, String>,
+        asked: std::sync::Mutex<Vec<(u32, u64)>>,
+    }
+
+    impl ExecRecords for Source {
+        fn record(&self, tgid: u32, start_ticks: u64) -> Result<Option<ExecRecord>, String> {
+            self.asked.lock().expect("lock").push((tgid, start_ticks));
+            self.reply.clone()
+        }
+    }
+
+    /// The record the helper would hold for `identity`'s process: its file, `after` ticks past
+    /// its start.
+    fn record_for(identity: &ProcessIdentity, after: i64) -> ExecRecord {
+        let at = identity
+            .start_ticks
+            .checked_add_signed(after)
+            .expect("in range");
+        ExecRecord {
+            dev: kernel_dev(identity.program.file.dev).expect("a device the kernel's numbers hold"),
+            kind: 1,
+            ino: identity.program.file.ino,
+            cgroup: 1,
+            uid: 0,
+            at_ns: at * NS_PER_TICK,
+        }
+    }
+
+    fn mode_with(
+        child: u32,
+        reply: impl FnOnce(&ProcessIdentity) -> Result<Option<ExecRecord>, String>,
+    ) -> (ProcessIdentity, Vec<(u32, u64)>) {
+        let plain = Resolver::new()
+            .expect("resolver")
+            .resolve(child)
+            .expect("resolves");
+        let source = std::sync::Arc::new(Source {
+            reply: reply(&plain),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut resolver = Resolver::new()
+            .expect("resolver")
+            .with_exec_records(source.clone());
+        let identity = resolver.resolve(child).expect("resolves");
+        let asked = source.asked.lock().expect("lock").clone();
+        (identity, asked)
+    }
+
+    #[test]
+    fn a_record_of_this_file_made_after_the_start_makes_the_identity_full() {
+        let child = sleeper();
+        let (identity, asked) = mode_with(child.0.id(), |p| Ok(Some(record_for(p, 1))));
+        assert_eq!(identity.mode, HardeningMode::Full);
+        assert_eq!(identity.exec_record, RecordVerdict::Verified { kind: 1 });
+        assert!(
+            asked.contains(&(child.0.id(), identity.start_ticks)),
+            "{asked:?}"
+        );
+        assert_eq!(
+            asked.len(),
+            1,
+            "the caller only, one round trip and not one for each ancestor: {asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_stale_or_foreign_record_or_a_source_that_fails_leaves_it_degraded() {
+        let child = sleeper();
+        for (name, expected) in [
+            ("missing", RecordVerdict::Missing),
+            ("stale", RecordVerdict::Stale),
+            ("another file", RecordVerdict::Mismatch),
+            ("source down", RecordVerdict::Unavailable),
+        ] {
+            let (identity, _) = mode_with(child.0.id(), |p| match name {
+                "missing" => Ok(None),
+                "stale" => Ok(Some(record_for(p, -1))),
+                "another file" => {
+                    let mut r = record_for(p, 1);
+                    r.ino += 1;
+                    Ok(Some(r))
+                }
+                _ => Err("the helper is not there".to_owned()),
+            });
+            assert_eq!(identity.mode, HardeningMode::Degraded, "{name}");
+            assert_eq!(identity.exec_record, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn with_no_source_the_mode_is_degraded_and_nothing_is_asked() {
+        let child = sleeper();
+        let identity = Resolver::new()
+            .expect("resolver")
+            .resolve(child.0.id())
+            .expect("resolves");
+        assert_eq!(identity.mode, HardeningMode::Degraded);
+        assert_eq!(identity.exec_record, RecordVerdict::Missing);
+    }
+
     #[test]
     fn a_child_is_resolved_to_its_file_hash_parent_and_user() {
         let child = sleeper();
@@ -957,6 +1275,70 @@ mod tests {
         let mut operands = LaunchFlags::none();
         operands.insert(LaunchFlag::UnparsedArguments);
         assert_eq!(identity.launch, operands);
+    }
+
+    #[test]
+    fn the_identity_records_the_verity_state_of_the_file_the_kernel_runs() {
+        use std::os::fd::AsFd;
+        let child = sleeper();
+        let mut resolver = Resolver::new().expect("resolver");
+        let identity = resolver.resolve(child.0.id()).expect("resolves");
+        // The same question asked of the file itself, by another descriptor: the answer is the
+        // file's, whatever its path.
+        let file = File::open(sleep_path()).expect("opens");
+        let direct = crypthix_hardening::verity::measure(file.as_fd()).expect("measures");
+        assert_eq!(identity.integrity.verity_protected(), direct.protected());
+        if let crypthix_hardening::verity::VerityState::Enabled(digest) = direct {
+            assert_eq!(identity.integrity.verity, Some(digest));
+        } else {
+            assert_eq!(identity.integrity.verity, None);
+        }
+    }
+
+    /// A copy of `sleep` with fs-verity on, in the folder `CRYPTHIX_VERITY_DIR` names (ext4 or
+    /// btrfs with the feature, in the virtual machine at phase end; the `fsverity` tool enables
+    /// it), is recorded as verity-protected with the digest the kernel measures, and the same
+    /// bytes in another file are not.
+    #[test]
+    #[ignore = "slow: run at phase end; needs a verity file system"]
+    fn a_verity_executable_is_recorded_with_its_digest_and_a_plain_copy_is_not() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::PathBuf::from(
+            std::env::var("CRYPTHIX_VERITY_DIR")
+                .expect("CRYPTHIX_VERITY_DIR names a verity file system"),
+        );
+        let sealed = dir.join(format!("sleep-verity-{}", std::process::id()));
+        let plain = dir.join(format!("sleep-plain-{}", std::process::id()));
+        for path in [&sealed, &plain] {
+            std::fs::copy(sleep_path(), path).expect("copies");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let status = Command::new("fsverity")
+            .arg("enable")
+            .arg(&sealed)
+            .status()
+            .expect("fsverity tool");
+        assert!(status.success(), "fsverity enable failed");
+        let mut resolver = Resolver::new().expect("resolver");
+        for (path, protected) in [(&sealed, true), (&plain, false)] {
+            let child = start(command(path).arg("30"));
+            let identity = resolver.resolve(child.0.id()).expect("resolves");
+            assert_eq!(identity.integrity.verity_protected(), protected, "{path:?}");
+            let file = File::open(path).expect("opens");
+            let direct = crypthix_hardening::verity::measure(file.as_fd()).expect("measures");
+            if protected {
+                assert_eq!(
+                    Some(direct),
+                    identity
+                        .integrity
+                        .verity
+                        .map(crypthix_hardening::verity::VerityState::Enabled)
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&plain);
+        let _ = std::fs::remove_file(&sealed);
     }
 
     #[test]
@@ -1181,6 +1563,66 @@ mod tests {
         assert_eq!(identity.ancestors[1].pid, child.0.id());
     }
 
+    /// An opener that gives the program file as a place only, as the inspector does, and that
+    /// refuses the environment of the process `blind_to`, as a reader without
+    /// `CAP_DAC_READ_SEARCH` is refused.
+    struct Chosen {
+        blind_to: Option<u32>,
+    }
+
+    impl ProcOpener for Chosen {
+        fn open(&self, dir: BorrowedFd<'_>, pid: u32, file: ProcFile) -> std::io::Result<OwnedFd> {
+            if file == ProcFile::Environ && self.blind_to == Some(pid) {
+                return Err(std::io::Error::from_raw_os_error(13));
+            }
+            let flags = if file == ProcFile::Exe {
+                OFlags::PATH | OFlags::CLOEXEC
+            } else {
+                file.flags()
+            };
+            Ok(fs::openat(dir, file.name(), flags, Mode::empty())?)
+        }
+    }
+
+    fn resolver_with(opener: Chosen) -> Resolver {
+        Resolver::with_opener(Arc::new(opener), own_namespaces().expect("namespaces"))
+    }
+
+    #[test]
+    fn a_program_file_that_is_a_place_only_is_read_by_the_resolver_itself() {
+        let child = sleeper();
+        settle(child.0.id());
+        let identity = resolver_with(Chosen { blind_to: None })
+            .resolve(child.0.id())
+            .expect("resolves through a place");
+        assert_eq!(identity.program.hash, independent_hash(&sleep_path()));
+        assert!(identity.exe_path.ends_with(b"sleep"));
+        assert!(!identity.launch.contains(LaunchFlag::EnvironmentUnreadable));
+    }
+
+    #[test]
+    fn an_ancestor_whose_environment_cannot_be_read_makes_the_launch_untrusted() {
+        let child = sleeper();
+        settle(child.0.id());
+        // The test process is the sleeper's parent.
+        let identity = resolver_with(Chosen {
+            blind_to: Some(std::process::id()),
+        })
+        .resolve(child.0.id())
+        .expect("resolves");
+        assert_eq!(identity.ancestors[0].pid, std::process::id());
+        assert!(
+            identity.launch.contains(LaunchFlag::EnvironmentUnreadable),
+            "the caller's launch is read as clean: {:?}",
+            identity.launch
+        );
+        assert_eq!(
+            identity.ancestry,
+            Ancestry::Unreadable,
+            "the chain is read as complete"
+        );
+    }
+
     fn children_of(pid: u32) -> Vec<u32> {
         let text =
             std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
@@ -1320,12 +1762,12 @@ mod tests {
         let child = sleeper();
         let mut resolver = Resolver::new().expect("resolver");
         let first = resolver
-            .inspect(Target::open(child.0.id()).expect("opens"))
+            .inspect(Target::open(child.0.id(), &direct()).expect("opens"), true)
             .expect("inspects")
             .held;
         let (stat, exe) = (first.stat, first.exe);
         let held = |stat: ProcStat, exe: FileId| Held {
-            target: Target::open(child.0.id()).expect("opens"),
+            target: Target::open(child.0.id(), &direct()).expect("opens"),
             stat,
             status: first.status,
             exe,
@@ -1454,13 +1896,13 @@ mod tests {
         let file = || File::open(&path).expect("open");
         let stat = stat_of(&file()).expect("fstat");
         for _ in 0..2 {
-            let (hash, cached) = resolver.exe_hash(file(), stat, false).expect("hashes");
+            let (hash, cached) = resolver.exe_hash(&file(), stat, false).expect("hashes");
             assert_eq!(hash, independent_hash(&path));
             assert!(!cached);
         }
         assert!(resolver.cache.get(&stat).is_none());
-        resolver.exe_hash(file(), stat, true).expect("hashes");
-        assert!(resolver.exe_hash(file(), stat, true).expect("hashes").1);
+        resolver.exe_hash(&file(), stat, true).expect("hashes");
+        assert!(resolver.exe_hash(&file(), stat, true).expect("hashes").1);
     }
 
     #[test]
@@ -1479,7 +1921,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(Target::open(pid).map(|_| ()), Err(IdentityError::Exited));
+        assert_eq!(
+            Target::open(pid, &direct()).map(|_| ()),
+            Err(IdentityError::Exited)
+        );
     }
 
     #[test]
@@ -1561,7 +2006,7 @@ mod tests {
     fn a_thread_that_left_its_group_fails_closed() {
         // The thread's directory is read again at the end: a group that is not the one found
         // first is a changed caller.
-        let own = Target::open(std::process::id()).expect("opens");
+        let own = Target::open(std::process::id(), &direct()).expect("opens");
         let dir = fs::open(
             "/proc/self",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,

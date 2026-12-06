@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 /// Every source format spec 20.1 lists.
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 9] = [
     "blake3",
     "ed25519-speccheck",
+    "rfc4231",
     "rfc5869",
     "rfc8032",
     "rfc8439",

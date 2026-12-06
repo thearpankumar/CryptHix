@@ -15,11 +15,18 @@ crypthix-crypto.workspace = true
 crypthix-api.workspace = true
 crypthix-hardening.workspace = true
 crypthix-vault.workspace = true
-fuser = { version = "0.19", default-features = false }
+fuser = { version = "0.19", default-features = false, optional = true }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process"] }
+
+[features]
+default = ["server"]
+# The FUSE server layer. The command line turns it off: it needs the scan and the mount table
+# only, and keeps `fuser` out of the process that holds the passphrase (M-53).
+server = ["dep:fuser"]
 
 [dev-dependencies]
 crypthix-keys.workspace = true
+crypthix-policy.workspace = true
 crypthix-store.workspace = true
 crypthix-types.workspace = true
 

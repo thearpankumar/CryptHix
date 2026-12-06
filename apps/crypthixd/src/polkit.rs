@@ -5,8 +5,8 @@
 //! The decider runs `pkcheck` on a thread of its own, with a time limit, so a dialog that
 //! nobody answers holds up neither its answers to the mount process nor the key holder's other
 //! questions; the key holder polls for the verdict and takes it only for the subject and the
-//! action hash it asked about. The child gets no capability: the decider clears its inheritable
-//! and ambient sets at start ([`crate::decider::drop_inherited_capabilities`]) and its filter
+//! action hash it asked about. The child gets no capability: the decider holds none and clears
+//! every set at start ([`crypthix_hardening::process::drop_all_capabilities`]) and its filter
 //! sets `no_new_privs`, so a file capability or a set-user-ID bit gives it nothing.
 
 use std::collections::HashMap;
@@ -24,7 +24,8 @@ pub const PKCHECK: &str = "/usr/bin/pkcheck";
 /// The most checks the decider keeps at once, running or waiting to be polled.
 pub const MAX_JOBS: usize = 8;
 
-/// `pkcheck` run as a child process with an empty environment, killed after a time limit.
+/// `pkcheck` run as a child process with an empty environment, killed through its pidfd after a
+/// time limit.
 pub struct Pkcheck {
     program: std::path::PathBuf,
     wait: Duration,
@@ -48,30 +49,53 @@ impl Pkcheck {
     }
 }
 
+/// `program` with an empty environment and `/dev/null` as its standard input, output and error.
+/// `/dev/null` is opened for reading only, since the decider's Landlock rules let it write
+/// nothing there: what the child writes is lost either way.
+///
+/// # Errors
+///
+/// `/dev/null` cannot be opened.
+pub fn command(program: &std::path::Path) -> std::io::Result<Command> {
+    let null = std::fs::File::open("/dev/null")?;
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .stdin(Stdio::from(null.try_clone()?))
+        .stdout(Stdio::from(null.try_clone()?))
+        .stderr(Stdio::from(null));
+    Ok(command)
+}
+
+/// How long after the limit the child's own timer fires.
+const TIMER_GRACE: Duration = Duration::from_secs(1);
+
+/// How long after the timer the decider keeps looking for the child's end.
+const REAP_GRACE: Duration = Duration::from_secs(1);
+
 impl PolkitCheck for Pkcheck {
     fn check(&self, subject: &PolkitSubject, _: &[u8; 32]) -> PolkitAnswer {
-        let Ok(mut child) = Command::new(&self.program)
-            .args(pkcheck_args(subject))
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+        let Ok(mut child) = command(&self.program).and_then(|mut c| {
+            c.args(pkcheck_args(subject));
+            crypthix_hardening::process::end_child_after(&mut c, self.wait + TIMER_GRACE);
+            c.spawn()
+        }) else {
             return PolkitAnswer::Unavailable;
         };
+        // The child ends itself: its timer (set before the program runs, kept by `exec`) sends it
+        // SIGALRM a second after our limit. The decider holds no call that signals another
+        // process, so nothing here can stop a child or any other process from outside.
         let started = Instant::now();
+        let reap_until = self.wait + TIMER_GRACE + REAP_GRACE;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return pkcheck_answer(status.code()),
-                Ok(None) if started.elapsed() < self.wait => {
+                Ok(None) if started.elapsed() < reap_until => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return PolkitAnswer::Unavailable;
-                }
+                // shortcut: a child that outlives its timer (SIGALRM ignored) is left to end on
+                // its own; the unit's limits bound how many there can be.
+                _ => return PolkitAnswer::Unavailable,
             }
         }
     }
@@ -223,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hung_pkcheck_is_killed_at_the_limit_and_is_not_a_presence() {
+    fn a_hung_pkcheck_ends_itself_at_the_limit_and_is_not_a_presence() {
         // F-117: a dialog that nobody answers ends in `Unavailable`, which shows no presence.
         let hung = script("hung", "exec sleep 30");
         let started = Instant::now();
@@ -233,7 +257,7 @@ mod tests {
         assert_eq!(answer, PolkitAnswer::Unavailable);
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "killed, not waited for"
+            "ended by its timer, not waited for"
         );
         let _ = fs::remove_file(hung);
     }
@@ -244,7 +268,7 @@ mod tests {
         // decider clears its inheritable set at start (a shell or a service manager may have
         // left one: this very test process holds one), and so does this thread, as every thread
         // the decider makes after that starts with the same.
-        crate::decider::drop_inherited_capabilities().expect("clears");
+        crypthix_hardening::process::drop_all_capabilities().expect("clears");
         let out = script("out", "").with_extension("txt");
         let spy = script(
             "spy",

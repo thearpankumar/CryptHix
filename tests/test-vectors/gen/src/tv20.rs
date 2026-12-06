@@ -286,6 +286,106 @@ fn log_name_tests() -> Vec<TestCase> {
     ]
 }
 
+/// The names under `snapshots/` (FS-92, v0.53): a snapshot record is named by its number in 20
+/// digits, from 1; a name of that shape that is not canonical is a mismatch, another is ignored.
+fn snapshot_name_tests() -> Vec<TestCase> {
+    let ok = ["SnapshotName"];
+    let name = |number: &str| format!("snapshots/{number}.chx");
+    vec![
+        name_case(
+            "a snapshot",
+            &ok,
+            "Ok",
+            &name("00000000000000000007"),
+            "snapshot",
+        ),
+        name_case(
+            "the largest number, 2^64 - 1, in 20 digits",
+            &ok,
+            "Ok",
+            &name("18446744073709551615"),
+            "snapshot",
+        ),
+        name_case(
+            "number 1, the first",
+            &ok,
+            "Ok",
+            &name("00000000000000000001"),
+            "snapshot",
+        ),
+        name_case(
+            "a snapshot of 19 digits",
+            &ok,
+            "NameMismatch",
+            &name("0000000000000000007"),
+            "",
+        ),
+        name_case(
+            "a snapshot of 21 digits",
+            &ok,
+            "NameMismatch",
+            &name("000000000000000000007"),
+            "",
+        ),
+        name_case(
+            "a snapshot of number 0",
+            &ok,
+            "NameMismatch",
+            &name("00000000000000000000"),
+            "",
+        ),
+        name_case(
+            "a number above 2^64 - 1",
+            &ok,
+            "NameMismatch",
+            &name("99999999999999999999"),
+            "",
+        ),
+        name_case(
+            "a snapshot with a hash after the number, the shape of a log segment",
+            &ok,
+            "Ok",
+            &format!("snapshots/00000000000000000007-{}.chx", hex_of(0xcd, 32)),
+            "ignored",
+        ),
+        name_case(
+            "a snapshot with a letter among the digits is ignored",
+            &ok,
+            "Ok",
+            &name("0000000000000000000a"),
+            "ignored",
+        ),
+        name_case(
+            "a snapshot with another extension is ignored",
+            &ok,
+            "Ok",
+            "snapshots/00000000000000000007.tmp",
+            "ignored",
+        ),
+        name_case(
+            "a snapshot in another directory under snapshots/ is ignored",
+            &ok,
+            "Ok",
+            "snapshots/extra/00000000000000000007.chx",
+            "ignored",
+        ),
+        name_case(
+            "a snapshot name outside snapshots/ is no snapshot",
+            &ok,
+            "Ok",
+            "keys/00000000000000000007.chx",
+            "ignored",
+        ),
+        name_case(
+            "a name under snapshots/ that fits no pattern is ignored",
+            &ok,
+            "Ok",
+            "snapshots/notes.txt",
+            "ignored",
+        ),
+    ]
+}
+
 /// A reference reading of FS-91: which of `roots` (seq, `issued_at`) are kept at `now`.
 fn kept(roots: &[(u64, u64)], now: u64, min_age: u64, min_count: usize, max_age: u64) -> Vec<u64> {
     let mut order: Vec<(u64, u64)> = roots.to_vec();
@@ -649,6 +749,7 @@ fn name_value_tests() -> Vec<TestCase> {
     ]
 }
 
+#[allow(clippy::too_many_lines, reason = "the notes of the set are one table")]
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-20-store-and-collection.json",
@@ -674,6 +775,11 @@ pub(crate) fn set() -> VectorSet {
                 "LogName",
                 &["FS-92", "FS-85", "M-63", "T-86"],
                 "A log segment is named by its last entry's number (20 digits) and hash (lowercase hex); a name of that shape that is not canonical is a mismatch, another name is ignored.",
+            ),
+            (
+                "SnapshotName",
+                &["FS-92", "FS-06", "M-80", "T-130"],
+                "A snapshot record is named by its number in 20 digits, from 1; a name of that shape that is not canonical is a mismatch, another name is ignored.",
             ),
             (
                 "Golden",
@@ -748,6 +854,7 @@ pub(crate) fn set() -> VectorSet {
             // Last, so that no earlier case changes its number.
             ("VaultFile", crate::tv20_file::file_tests()),
             ("LogNames", log_name_tests()),
+            ("SnapshotNames", snapshot_name_tests()),
         ],
     }
 }

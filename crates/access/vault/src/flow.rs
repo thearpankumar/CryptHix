@@ -9,7 +9,7 @@
 
 use crypthix_core::error::WriteError;
 use crypthix_core::root::{LastAccepted, MAX_EPOCHS, OpenedRoot, RootInputs, RotationPolicy};
-use crypthix_core::table::EpochKeys;
+use crypthix_core::table::{CandidateEntry, EpochKeys, SnapshotEntry};
 use crypthix_core::write::{
     Base, Change, CommitLog, CommitOutcome, CommitParams, RootExtras, RotateParams, RotateStats,
     Writer, WriterLimits,
@@ -19,6 +19,7 @@ use crypthix_log::{Appended, Tail};
 use crypthix_store::{DeviceState, Fs, WriterLock, write_state};
 use crypthix_types::backend::Backend;
 use crypthix_types::format_error::FormatError;
+use crypthix_types::snapshot_lock::SnapshotLock;
 
 use crate::epoch::CheckedEpoch;
 use crate::error::VaultError;
@@ -35,6 +36,13 @@ pub struct Landed {
     pub state: DeviceState,
     /// The active epoch of the new root.
     pub epoch: CheckedEpoch,
+}
+
+/// Makes `opened` the vault that a landed commit left.
+pub(crate) fn advance(opened: &mut Opened, landed: Landed) {
+    opened.root = landed.root;
+    opened.state = Some(landed.state);
+    opened.log_tail = landed.log_tail;
 }
 
 fn finish(
@@ -152,6 +160,39 @@ pub fn commit_with_entries<'c>(
     now: u64,
     extra: Vec<crypthix_log::Draft>,
 ) -> Result<Landed, VaultError> {
+    commit_extras(opened, lock, backend, fs, changes, now, extra, Extras::None)
+}
+
+/// What else a commit writes into its root besides trees and log entries.
+#[derive(Clone, Copy)]
+pub(crate) enum Extras<'a> {
+    /// Nothing: the base root's snapshot tree and candidate list are carried over.
+    None,
+    /// The whole snapshot list the new root names (E11): a create adds one entry, a prune
+    /// leaves some out.
+    Snapshots(&'a [SnapshotEntry]),
+    /// The whole candidate list the new root names (the marking commit of garbage collection).
+    Candidates(&'a [CandidateEntry]),
+    /// The snapshot list and the lock state the new root names (E17).
+    SnapshotsLock(&'a [SnapshotEntry], &'a SnapshotLock),
+    /// The lock state the new root names, the snapshot list carried over (E17).
+    Lock(&'a SnapshotLock),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one commit, which the callers above name"
+)]
+pub(crate) fn commit_extras<'c>(
+    opened: &Opened,
+    lock: &WriterLock,
+    backend: &dyn Backend,
+    fs: &dyn Fs,
+    changes: impl IntoIterator<Item = Change<'c>>,
+    now: u64,
+    extra: Vec<crypthix_log::Draft>,
+    what: Extras<'_>,
+) -> Result<Landed, VaultError> {
     let ctx = &opened.ctx;
     let active = ctx.epoch.active();
     let lookup = CertLookup::of(ctx);
@@ -171,20 +212,32 @@ pub fn commit_with_entries<'c>(
         signer: &ctx.signer,
         device_id: ctx.device_id,
         other_signers: &[],
-        extras: RootExtras::of(&opened.root),
+        extras: {
+            let mut extras = RootExtras::of(&opened.root);
+            if let Extras::SnapshotsLock(_, lock) | Extras::Lock(lock) = what {
+                extras.snapshot_lock = lock.clone();
+            }
+            extras
+        },
         min_format_version: 0,
         features: ctx.config.verified().facts().features,
         now,
         log: log.as_ref().map(|log| log as &dyn CommitLog),
     };
-    let outcome = Writer::new(backend, &ctx.ring, &ctx.gear, WriterLimits::DEFAULT)
-        .commit(Base::After(&opened.root), changes, &params)
-        .map_err(|error| match error {
-            WriteError::Format(FormatError::Path) => {
-                VaultError::Refused(format!("commit: {error:?}"))
-            }
-            _ => commit_failure("commit", &error, log.as_ref()),
-        })?;
+    let writer = Writer::new(backend, &ctx.ring, &ctx.gear, WriterLimits::DEFAULT);
+    let base = Base::After(&opened.root);
+    let outcome = match what {
+        Extras::None | Extras::Lock(_) => writer.commit(base, changes, &params),
+        Extras::Snapshots(list) => writer.commit_with_snapshots(base, changes, &params, list),
+        Extras::Candidates(list) => writer.commit_with_candidates(base, changes, &params, list),
+        Extras::SnapshotsLock(list, _) => {
+            writer.commit_with_snapshots(base, changes, &params, list)
+        }
+    }
+    .map_err(|error| match error {
+        WriteError::Format(FormatError::Path) => VaultError::Refused(format!("commit: {error:?}")),
+        _ => commit_failure("commit", &error, log.as_ref()),
+    })?;
     let epoch = CheckedEpoch::from_unlocked(&ctx.unlocked, ctx.epoch.epoch())?;
     finish(
         opened,

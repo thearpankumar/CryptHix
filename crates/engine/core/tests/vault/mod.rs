@@ -334,6 +334,8 @@ impl TestVault {
             device_names: Vec::new(),
             superseded_share_sets: Vec::new(),
             log_head: None,
+            snapshot_set: None,
+            snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
         }
     }
 
@@ -468,6 +470,48 @@ impl TestVault {
             log,
         };
         Writer::new(backend, &self.ring, &self.gear, self.limits).commit(base, changes, &params)
+    }
+
+    /// A commit of a vault whose config sets `features` that names `snapshots` as the live
+    /// snapshots (`None`: leave the base root's set as it is).
+    pub(crate) fn commit_snapshots(
+        &self,
+        backend: &dyn Backend,
+        base: Base<'_>,
+        changes: Vec<Change<'_>>,
+        features: Features,
+        snapshots: Option<&[crypthix_core::table::SnapshotEntry]>,
+    ) -> Result<CommitOutcome, WriteError> {
+        let mut config = self.config;
+        config.features = features;
+        let config = VerifiedConfig::from_verified(config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active = ActiveEpoch::from_verified(self.epoch, self.epoch_hash, &self.kek);
+        let extras = match base {
+            Base::After(root) => RootExtras::of(root),
+            Base::Empty => Self::extras(),
+        };
+        let params = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras,
+            min_format_version: 0,
+            features,
+            now: 1_700_000_000,
+            log: None,
+        };
+        let writer = Writer::new(backend, &self.ring, &self.gear, self.limits);
+        match snapshots {
+            Some(list) => writer.commit_with_snapshots(base, changes, &params, list),
+            None => writer.commit(base, changes, &params),
+        }
     }
 
     /// A rotation of a vault whose config sets `features`, with `log` to append to.

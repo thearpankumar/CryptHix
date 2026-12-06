@@ -22,8 +22,20 @@ impl Policy {
     /// specific rule of the policy that has one, the greater class among rules of one rank. A
     /// rule can raise a path (`secret` for `private/**`) and cannot lower what a built-in
     /// pattern says.
+    ///
+    /// A file that copies another (an editor's swap or backup, a bytecode cache) gets the
+    /// greater class of the files it may be a copy of (A9, M-27).
     #[must_use]
     pub fn class_of(&self, path: &NormalPath) -> PathClass {
+        self.shadow
+            .originals(path)
+            .iter()
+            .map(|original| self.intrinsic_class(original))
+            .fold(self.intrinsic_class(path), PathClass::max)
+    }
+
+    /// The class the patterns and rules give `path` itself, whatever it copies.
+    fn intrinsic_class(&self, path: &NormalPath) -> PathClass {
         let mut builtin = PathClass::Ordinary;
         self.builtin_class_index.candidates(path, |number| {
             if let Some((pattern, class)) = self.builtin_classes.get(number as usize)
@@ -100,6 +112,14 @@ impl Policy {
         crate::agent::find(&self.agents, &self.generic_agent, caller).is_some()
     }
 
+    /// The name of the agent profile the caller's tree matched, if it did (U1, A7): what the
+    /// guard names a tree by, so only the programs of one agent add up together.
+    #[must_use]
+    pub fn agent_name(&self, caller: &ProcessIdentity) -> Option<String> {
+        crate::agent::find(&self.agents, &self.generic_agent, caller)
+            .map(|hit| hit.profile.name().to_owned())
+    }
+
     /// As [`decide`](Self::decide), also naming the agent profile the caller's tree matched, if
     /// it did (U1, M-4).
     #[must_use]
@@ -109,7 +129,57 @@ impl Policy {
         path: &NormalPath,
         operation: Operation,
     ) -> Evaluation<'a> {
-        let class = self.class_of(path);
+        // A copy of a secret is judged by what the caller may do with the secret too, never
+        // by the secret class alone, so an editor that may open the file can still make its
+        // swap and backup files (M-26), and a program that may not cannot read them (T-70).
+        // Making a copy needs the right to read the original, not to change it.
+        let own_class = self.intrinsic_class(path);
+        let own = self.evaluate_class(caller, path, operation, own_class);
+        let originals = self.shadow.originals(path);
+        if originals.is_empty() {
+            return own;
+        }
+        let class = originals
+            .iter()
+            .map(|original| self.intrinsic_class(original))
+            .fold(own_class, PathClass::max);
+        let Some(original) = originals
+            .into_iter()
+            .find(|original| self.intrinsic_class(original) == PathClass::Secret)
+        else {
+            return Self::with_class(own, class);
+        };
+        let copied = match operation {
+            Operation::Write => Operation::Read,
+            other => other,
+        };
+        let theirs = self.evaluate_class(caller, &original, copied, PathClass::Secret);
+        let strict = |verdict| match verdict {
+            Verdict::Deny => 2,
+            Verdict::Ask => 1,
+            _ => 0,
+        };
+        let mut chosen = if strict(theirs.decision.verdict) > strict(own.decision.verdict) {
+            theirs
+        } else {
+            own
+        };
+        chosen.decision.operation = operation;
+        Self::with_class(chosen, PathClass::Secret)
+    }
+
+    fn with_class(mut evaluation: Evaluation<'_>, class: PathClass) -> Evaluation<'_> {
+        evaluation.decision.class = class;
+        evaluation
+    }
+
+    fn evaluate_class<'a>(
+        &'a self,
+        caller: &ProcessIdentity,
+        path: &NormalPath,
+        operation: Operation,
+        class: PathClass,
+    ) -> Evaluation<'a> {
         let Some(hit) = crate::agent::find(&self.agents, &self.generic_agent, caller) else {
             return Evaluation {
                 decision: self.decide_plain(caller, path, operation, class),
@@ -227,7 +297,11 @@ impl Policy {
                 .iter()
                 .any(|program| program.matches_trusted(caller))
             {
-                Some((1, Verdict::Ask, Reason::RuleAsk))
+                if Self::integrity_unmet(rule, caller) {
+                    Some((withheld.0, withheld.1, Reason::UnverifiedBinary))
+                } else {
+                    Some((1, Verdict::Ask, Reason::RuleAsk))
+                }
             } else {
                 None
             };
@@ -292,10 +366,12 @@ impl Policy {
                     .iter()
                     .find(|program| program.matches_named(caller))
                     .map(|program| {
-                        if trusted && program.matches_trusted(caller) {
-                            (false, Reason::SteeringApproved)
-                        } else {
+                        if !(trusted && program.matches_trusted(caller)) {
                             (true, Reason::SteeringFile)
+                        } else if Self::integrity_unmet(rule, caller) {
+                            (true, Reason::UnverifiedBinary)
+                        } else {
+                            (false, Reason::SteeringApproved)
                         }
                     })
             };
@@ -310,6 +386,14 @@ impl Policy {
             Some((_, true, reason)) => (Verdict::Deny, reason),
             None => (Verdict::Deny, Reason::SteeringFile),
         }
+    }
+
+    /// Whether `rule` asks for evidence about the program's file (O5, M-3, M-79) that the kernel
+    /// did not give. An unmet requirement withholds every grant of the rule: allow, ask and
+    /// steering write.
+    fn integrity_unmet(rule: &Rule, caller: &ProcessIdentity) -> bool {
+        rule.integrity
+            .is_some_and(|requirement| !caller.integrity.satisfies(requirement))
     }
 
     /// Whether an allow of `grant` in `rule` holds for this caller and path: a caller that is
@@ -329,6 +413,9 @@ impl Policy {
             } else {
                 Reason::UnprotectedProgram
             });
+        }
+        if Self::integrity_unmet(rule, caller) {
+            return Err(Reason::UnverifiedBinary);
         }
         let launch = caller.launch;
         // An interpreter the check cannot read the arguments of may run code it was given.
@@ -420,6 +507,153 @@ mod tests {
 
     const SSH_RULE: &str =
         "version = 1\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\", \"/usr/bin/git\"]\n";
+
+    /// A caller whose file has fs-verity enabled, with a digest the kernel measured.
+    fn with_verity(mut caller: ProcessIdentity) -> ProcessIdentity {
+        use crypthix_hardening::verity::{Algorithm, Digest};
+        caller.integrity.verity = Some(Digest {
+            algorithm: Algorithm::Sha256,
+            bytes: vec![9; 32],
+        });
+        caller
+    }
+
+    const VERITY_RULE: &str = "version = 1\n[[rule]]\npath = \".ssh/**\"\nallow = [\"/usr/bin/ssh\"]\nintegrity = \"verity\"\n";
+    const IMA_RULE: &str = "version = 1\n[[rule]]\npath = \"src/**\"\nallow = [\"/usr/bin/cc\"]\nintegrity = \"ima\"\n";
+
+    #[test]
+    fn a_rule_that_requires_verity_withholds_the_grant_from_a_file_without_it() {
+        let policy = policy(VERITY_RULE);
+        let plain = identity("/usr/bin/ssh", 1);
+        assert_eq!(
+            read(&policy, &plain, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary),
+            "a secret grant to a program with no verity"
+        );
+        assert_eq!(
+            read(&policy, &with_verity(plain.clone()), ".ssh/id_rsa"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+        // IMA evidence does not stand in for verity.
+        let mut ima = plain;
+        ima.integrity.ima_appraised = true;
+        assert_eq!(
+            read(&policy, &ima, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary)
+        );
+        // The withheld grant is the default at its rule's rank: a less specific allow does not
+        // override it.
+        let both = policy_with_broad_allow();
+        assert_eq!(
+            read(&both, &identity("/usr/bin/ssh", 1), ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary)
+        );
+    }
+
+    fn policy_with_broad_allow() -> Policy {
+        policy(&format!(
+            "{VERITY_RULE}[[rule]]\npath = \"**\"\nallow = [\"/usr/bin/ssh\"]\n"
+        ))
+    }
+
+    #[test]
+    fn a_rule_that_requires_ima_needs_an_appraised_file_and_an_ordinary_path_is_asked_about() {
+        let policy = policy(IMA_RULE);
+        let plain = identity("/usr/bin/cc", 2);
+        assert_eq!(
+            read(&policy, &plain, "src/a.c"),
+            (Verdict::Ask, Reason::UnverifiedBinary)
+        );
+        assert_eq!(
+            read(&policy, &with_verity(plain.clone()), "src/a.c"),
+            (Verdict::Ask, Reason::UnverifiedBinary),
+            "verity does not stand in for IMA"
+        );
+        let mut ima = plain;
+        ima.integrity.ima_appraised = true;
+        assert_eq!(
+            read(&policy, &ima, "src/a.c"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+    }
+
+    /// M-79: a file that does not meet a rule's requirement gets no grant from that rule, and a
+    /// steering-write approval is the most sensitive grant there is (M-6: it puts persistence
+    /// files in place), so the requirement binds it too.
+    #[test]
+    fn a_steering_write_approval_needs_the_rules_integrity_requirement_too() {
+        let rule = "version = 1\n[[rule]]\npath = \".git/hooks/**\"\n\
+                    steering_write = [\"/usr/bin/git\"]\nintegrity = \"verity\"\n";
+        let required = policy(rule);
+        let plain = identity("/usr/bin/git", 3);
+        let write = |caller: &ProcessIdentity| {
+            decide(&required, caller, ".git/hooks/pre-commit", Operation::Write)
+        };
+        assert_eq!(
+            write(&plain),
+            (Verdict::Deny, Reason::UnverifiedBinary),
+            "a git with no verity put a hook in place"
+        );
+        assert_eq!(
+            write(&with_verity(plain.clone())),
+            (Verdict::Allow, Reason::SteeringApproved)
+        );
+        // IMA does not stand in for verity here either.
+        let mut ima = plain.clone();
+        ima.integrity.ima_appraised = true;
+        assert_eq!(write(&ima), (Verdict::Deny, Reason::UnverifiedBinary));
+        // With no requirement the approval is as before.
+        let open = policy(
+            "version = 1\n[[rule]]\npath = \".git/hooks/**\"\nsteering_write = [\"/usr/bin/git\"]\n",
+        );
+        assert_eq!(
+            decide(&open, &plain, ".git/hooks/pre-commit", Operation::Write),
+            (Verdict::Allow, Reason::SteeringApproved)
+        );
+    }
+
+    /// An `ask` of a rule with a requirement does not ask for a file that fails it: on a secret
+    /// path that is a deny, on an ordinary one the default ask, and the reason says why.
+    #[test]
+    fn an_ask_entry_needs_the_rules_integrity_requirement_too() {
+        let secret = policy(
+            "version = 1\n[[rule]]\npath = \".ssh/**\"\nask = [\"/usr/bin/ssh\"]\nintegrity = \"verity\"\n",
+        );
+        let plain = identity("/usr/bin/ssh", 1);
+        assert_eq!(
+            read(&secret, &plain, ".ssh/id_rsa"),
+            (Verdict::Deny, Reason::UnverifiedBinary)
+        );
+        assert_eq!(
+            read(&secret, &with_verity(plain.clone()), ".ssh/id_rsa"),
+            (Verdict::Ask, Reason::RuleAsk)
+        );
+        let ordinary = policy(
+            "version = 1\n[[rule]]\npath = \"src/**\"\nask = [\"/usr/bin/cc\"]\nintegrity = \"ima\"\n",
+        );
+        assert_eq!(
+            read(&ordinary, &identity("/usr/bin/cc", 2), "src/a.c"),
+            (Verdict::Ask, Reason::UnverifiedBinary)
+        );
+    }
+
+    #[test]
+    fn a_rule_with_no_requirement_ignores_the_evidence_and_an_unknown_requirement_is_refused() {
+        let policy = policy(SSH_RULE);
+        assert_eq!(
+            read(&policy, &identity("/usr/bin/ssh", 1), ".ssh/id_rsa"),
+            (Verdict::Allow, Reason::RuleAllow)
+        );
+        for bad in ["sha256", "VERITY", "", "verity,ima"] {
+            let text = format!(
+                "version = 1\n[[rule]]\npath = \"a\"\nallow = [\"/usr/bin/ssh\"]\nintegrity = \"{bad}\"\n"
+            );
+            assert!(
+                Policy::parse(text.as_bytes()).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+    }
 
     /// A broad rule names its programs for every path it matches, secrets included, and a more
     /// specific rule that names other programs does not take it back; a deny names the program
@@ -1380,6 +1614,8 @@ mod tests {
             "class = \"ordinary\"\n",
             "editor_secrets = true\n",
             "project = \"a\"\n",
+            "integrity = \"verity\"\n",
+            "integrity = \"ima\"\n",
         ][extra];
         format!(
             "[[rule]]\npath = \"{}\"\n{list} = [\"{}\"]\n{extra}",
@@ -1406,13 +1642,18 @@ mod tests {
         let mut no_tty = identity(ORDER_PROGRAMS[0], 1);
         no_tty.has_tty = false;
         callers.push(no_tty);
+        // Evidence about the file: verity, an IMA signature, both (rules may require either).
+        callers.push(with_verity(identity(ORDER_PROGRAMS[0], 1)));
+        let mut ima = identity(ORDER_PROGRAMS[2], 3);
+        ima.integrity.ima_appraised = true;
+        callers.push(ima);
         callers
     }
 
     proptest! {
         #[test]
         fn the_order_of_the_rules_never_changes_a_decision(
-            rules in proptest::collection::vec((0..ORDER_PATTERNS.len(), 0..4usize, 0..ORDER_PROGRAMS.len(), 0..6usize), 1..10)
+            rules in proptest::collection::vec((0..ORDER_PATTERNS.len(), 0..4usize, 0..ORDER_PROGRAMS.len(), 0..8usize), 1..10)
                 .prop_flat_map(|rules| (Just(rules.clone()), Just(rules).prop_shuffle())),
         ) {
             let text = |list: &[(usize, usize, usize, usize)]| {
@@ -1562,6 +1803,23 @@ allow = [\"/usr/bin/tool{}\"]",
             policy
                 .decide(&agent_cat, &path(".env"), Operation::Lookup)
                 .hides_existence()
+        );
+    }
+
+    #[test]
+    fn an_agent_tree_is_refused_the_copies_of_a_secret_as_it_is_the_secret_and_not_those_of_code() {
+        let policy = Policy::default();
+        let cat = in_launched_scope(identity("/usr/bin/cat", 1));
+        for copy in ["keys/.a.pem.swp", "keys/a.pem~", "w/.env~", "w/.#.env"] {
+            for op in [Operation::Read, Operation::Write, Operation::Lookup] {
+                let seen = policy.decide(&cat, &path(copy), op);
+                assert_eq!(seen.verdict, Verdict::Deny, "{copy} {op:?}");
+                assert_eq!(seen.class, PathClass::Secret, "{copy} {op:?}");
+            }
+        }
+        assert_eq!(
+            read(&policy, &cat, "src/.main.rs.swp"),
+            (Verdict::Allow, Reason::AgentCode)
         );
     }
 

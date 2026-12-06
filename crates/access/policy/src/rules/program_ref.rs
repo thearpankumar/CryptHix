@@ -407,6 +407,7 @@ pub(crate) mod test_support {
             },
             exe_path: path.as_bytes().to_vec(),
             exe_protected: true,
+            integrity: crate::identity::BinaryIntegrity::NONE,
             uids: [1000; 4],
             cgroup: None,
             ancestors: Vec::new(),
@@ -415,6 +416,7 @@ pub(crate) mod test_support {
             has_tty: true,
             placement: Placement::Host,
             mode: HardeningMode::Degraded,
+            exec_record: crypthix_hardening::bpf::exec_check::RecordVerdict::Missing,
             evidence: crate::identity::AgentEvidence::default(),
         }
     }

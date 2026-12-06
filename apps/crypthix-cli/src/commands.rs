@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crypthix_api::request::Coverage;
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
@@ -24,7 +25,9 @@ use crate::hardening;
 use crate::init::{InitParams, init_into};
 use crate::secret_input::{self, MIN_BITS};
 use crate::session::{Opened, Trust, hex, open_vault, parse_hex16};
+use crypthix_types::registry::SnapshotOrigin;
 use crypthix_vault::read;
+use crypthix_vault::snapshot::{At, RestoreScope};
 
 /// How long a writer waits for the vault's lock before it says another writer holds it.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -37,7 +40,8 @@ pub(crate) fn now() -> u64 {
 
 /// Whether a daemon that answers takes the command: everything but the usage text, `init`, which
 /// makes the vault, and `secrets import`, which needs the vault's writer lock and the passphrase
-/// in this process (R-45).
+/// in this process (R-45). A whole-vault restore goes through it too, with presence: the
+/// passphrase travels as a pipe, as for an `always` answer (E11, A14).
 fn goes_through_daemon(command: &Command) -> bool {
     !matches!(
         command,
@@ -45,6 +49,7 @@ fn goes_through_daemon(command: &Command) -> bool {
             | Command::Init { .. }
             | Command::SecretsImport { .. }
             | Command::AgentRun { .. }
+            | Command::DoctorLeaks
     )
 }
 
@@ -75,6 +80,7 @@ pub fn run(
                 crate::agent_run::run(agent, args, &socket, err).map_err(CliError::Failed)?;
             std::process::exit(code)
         }
+        Command::DoctorLeaks => crate::doctor::leaks(out),
         Command::Init { generate } => init(global, /* generated */ *generate, out, err),
         Command::SecretsImport { root, files } => {
             secrets_import(global, root.as_deref(), files, out, err)
@@ -90,6 +96,19 @@ pub fn run(
             force,
         } => get(global, path, target, /* replace */ *force, out),
         Command::Verify => verify(global, out),
+        Command::SnapshotList => snapshot_list(global, out),
+        Command::SnapshotCreate => snapshot_create(global, out),
+        Command::Restore { path, at } => restore(global, path.as_deref(), *at, out),
+        Command::SnapshotPending => lock_pending(global, out),
+        Command::SnapshotCancel { id } => lock_cancel(global, *id, out),
+        Command::SnapshotDelete { seq, polkit } => lock_request(global, *seq, *polkit, false, out),
+        Command::SnapshotUnpin { seq, polkit } => lock_request(global, *seq, *polkit, true, out),
+        Command::RetentionSet {
+            hourly,
+            daily,
+            weekly,
+            polkit,
+        } => lock_retention(global, [*hourly, *daily, *weekly], *polkit, out),
         Command::Log { verify, all } => log(global, *verify, *all, out),
         Command::Rotate { root } => rotate(global, /* root rotation */ *root, out),
         Command::Status => status(global, out),
@@ -102,8 +121,24 @@ pub fn run(
         | Command::AgentAdd { .. }
         | Command::Review { .. }
         | Command::Revoke { .. }
+        | Command::Guard { .. }
+        | Command::GuardLearning
+        | Command::GuardExcept { .. }
+        | Command::GuardUnfreeze { .. }
+        | Command::GuardConfig { .. }
+        | Command::TpmStatus
+        | Command::TpmEnrol { .. }
+        | Command::TpmRemove { .. }
+        | Command::TpmReseal { .. }
+        | Command::NotifyList
+        | Command::NotifyAdd { .. }
+        | Command::NotifyRemove { .. }
+        | Command::NotifyKey { .. }
+        | Command::NotifyTest { .. }
+        | Command::Rollback { .. }
+        | Command::Incident(_)
         | Command::Approve { .. } => Err(CliError::Failed(format!(
-            "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add and review are for the daemon (start crypthixd, or give --socket)",
+            "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add, guard, notify, rollback, incident and review are for the daemon (start crypthixd, or give --socket)",
             crate::daemon::socket_path(global).display()
         ))),
     }
@@ -714,6 +749,366 @@ fn log(global: &Global, verify: bool, all: bool, out: &mut dyn Write) -> Result<
     say(out, &format!("{}\n", report.summary()))
 }
 
+/// The snapshots, each record verified, one line each.
+fn snapshot_list(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, Access::Read)?;
+    let all = crypthix_vault::snapshot::list(&session.backend, &session.opened)?;
+    if all.is_empty() {
+        return say(out, "no snapshots\n");
+    }
+    for info in all {
+        say(out, &format!("{info}\n"))?;
+    }
+    Ok(())
+}
+
+fn snapshot_create(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let made = crypthix_vault::snapshot::create(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        SnapshotOrigin::Hand,
+    )?;
+    say(out, &snapshot_made_text(made.seq, made.root_seq))
+}
+
+/// The approver of a protected change made in this process: the passphrase that opened the
+/// vault is the presence. The program is not hashed here: the field is zero.
+fn direct_approver() -> crypthix_vault::lock::Approver {
+    crypthix_vault::lock::Approver {
+        presence: crypthix_vault::lock::Presence::Passphrase,
+        uid: rustix::process::geteuid().as_raw(),
+        program: [0; 32],
+    }
+}
+
+fn refuse_polkit_direct(polkit: bool) -> Result<(), CliError> {
+    if polkit {
+        return Err(CliError::Usage(
+            "--polkit needs the daemon: this process has no polkit check; it takes the passphrase \
+             that opened the vault as presence"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// What `snapshot pending` prints, the same through the daemon.
+pub(crate) fn pending_text(lines: &str, count: u64, windows: [u64; 3]) -> String {
+    let [hourly, daily, weekly] = windows;
+    let kept = format!("retention in force: {hourly} hours, {daily} days, {weekly} weeks\n");
+    if count == 0 {
+        format!("no change is pending\n{kept}")
+    } else {
+        format!("{lines}\n{kept}")
+    }
+}
+
+fn lock_pending(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let session = open_session(global, Access::Read)?;
+    let all = crypthix_vault::lock::pending(&session.opened, now())?;
+    let policy = crypthix_vault::lock::effective_policy(&session.opened);
+    let lines: Vec<String> = all.iter().map(ToString::to_string).collect();
+    say(
+        out,
+        &pending_text(
+            &lines.join("\n"),
+            all.len() as u64,
+            [policy.hourly_hours, policy.daily_days, policy.weekly_weeks],
+        ),
+    )
+}
+
+fn lock_cancel(global: &Global, id: u64, out: &mut dyn Write) -> Result<(), CliError> {
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    crypthix_vault::lock::cancel(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        id,
+    )?;
+    say(out, &cancelled_text(id))
+}
+
+/// The line `snapshot cancel` prints, the same through the daemon.
+pub(crate) fn cancelled_text(id: u64) -> String {
+    format!("pending change {id} cancelled\n")
+}
+
+fn lock_request(
+    global: &Global,
+    seq: u64,
+    polkit: bool,
+    unpin: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    refuse_polkit_direct(polkit)?;
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let who = direct_approver();
+    let asked = if unpin {
+        crypthix_vault::lock::request_unpin(
+            &mut session.opened,
+            lock,
+            &session.backend,
+            &session.fs,
+            now(),
+            seq,
+            &who,
+        )?
+    } else {
+        crypthix_vault::lock::request_delete(
+            &mut session.opened,
+            lock,
+            &session.backend,
+            &session.fs,
+            now(),
+            seq,
+            &who,
+        )?
+    };
+    say(out, &requested_text(asked.id, &asked.to_string()))
+}
+
+/// The lines a request prints, the same through the daemon.
+pub(crate) fn requested_text(id: u64, line: &str) -> String {
+    format!("{line}\ncancel it with `crypthix snapshot cancel {id}`\n")
+}
+
+fn lock_retention(
+    global: &Global,
+    windows: [u64; 3],
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    use crypthix_vault::lock::RetentionOutcome;
+    refuse_polkit_direct(polkit)?;
+    let policy = crypthix_vault::lock::Policy::new(windows[0], windows[1], windows[2])
+        .map_err(|error| CliError::Usage(error.to_string()))?;
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let who = direct_approver();
+    let outcome = crypthix_vault::lock::set_retention(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        policy,
+        Some(&who),
+    )?;
+    match outcome {
+        RetentionOutcome::Unchanged => say(out, "retention is already so\n"),
+        RetentionOutcome::Applied => say(out, "retention keeps more: in force at once\n"),
+        RetentionOutcome::Pending(info) => say(out, &requested_text(info.id, &info.to_string())),
+    }
+}
+
+/// The line `snapshot create` prints, the same through the daemon.
+pub(crate) fn snapshot_made_text(seq: u64, root_seq: u64) -> String {
+    format!("snapshot {seq} of root {root_seq}\n")
+}
+
+fn restore(
+    global: &Global,
+    path: Option<&str>,
+    at: At,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let scope = match path {
+        Some(path) => {
+            IndexPath::try_new(path.as_bytes())
+                .map_err(|e| CliError::Usage(format!("vault path refused: {e:?}")))?;
+            RestoreScope::Path(path)
+        }
+        None => RestoreScope::All,
+    };
+    let mut session = open_session(global, Access::Write)?;
+    let lock = session
+        .lock
+        .as_ref()
+        .ok_or_else(|| CliError::Failed("no lock".to_owned()))?;
+    let done = crypthix_vault::snapshot::restore(
+        &mut session.opened,
+        lock,
+        &session.backend,
+        &session.fs,
+        now(),
+        at,
+        scope,
+    )?;
+    say(
+        out,
+        &restored_text(path, at, done.root_seq, done.changes, done.pre_snapshot, 0),
+    )
+}
+
+/// What a rollback answered, as the daemon's fields give it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RollbackReport {
+    pub dry_run: bool,
+    pub snapshot: u64,
+    pub first_anomaly: u64,
+    pub changes: u64,
+    pub collisions: u64,
+    pub kept_clean: u64,
+    pub unattributed: u64,
+    pub canaries: u64,
+    pub flagged: u64,
+    pub attribution: Coverage,
+    pub root: u64,
+    pub pinned: u64,
+    pub lines: String,
+}
+
+/// The text `rollback` prints: what was (or would be) put back, what was kept and why, and
+/// what needs a look, then the files. Decoys are counted, never named. A real run that changed
+/// nothing says so, and still says what it kept and what the guard's record lacks.
+pub(crate) fn rollback_text(r: &RollbackReport) -> String {
+    let from = format!(
+        "snapshot {} (the newest taken before the first anomaly, at @{}",
+        r.snapshot, r.first_anomaly
+    );
+    let unchanged = !r.dry_run && r.root == 0;
+    let head = if r.dry_run {
+        format!("dry run, nothing was changed: a rollback to {from}) would change")
+    } else if unchanged {
+        format!("nothing was changed by the rollback to {from}):")
+    } else {
+        format!("rolled back to {from}, root {}): changed", r.root)
+    };
+    let mut out = if unchanged {
+        head
+    } else {
+        format!("{head} {} file{}", r.changes, plural(r.changes))
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if unchanged && r.collisions == 0 && r.unattributed == 0 {
+        notes.push("the files already match the snapshot".to_owned());
+    }
+    if r.canaries > 0 {
+        notes.push(format!(
+            "{} decoy{} put back",
+            r.canaries,
+            plural(r.canaries)
+        ));
+    }
+    if r.collisions > 0 {
+        notes.push(format!(
+            "{} left as {} because another program changed {} too",
+            r.collisions,
+            if r.collisions == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            if r.collisions == 1 { "it" } else { "them" },
+        ));
+    }
+    if r.kept_clean > 0 {
+        notes.push(format!(
+            "{} clean edit{} kept",
+            r.kept_clean,
+            plural(r.kept_clean)
+        ));
+    }
+    if r.unattributed > 0 {
+        notes.push(format!(
+            "{} file{} differ{} that no program is known to have changed (put back only with --whole)",
+            r.unattributed,
+            plural(r.unattributed),
+            if r.unattributed == 1 { "s" } else { "" },
+        ));
+    }
+    if r.flagged > 0 {
+        notes.push(format!(
+            "{} restored file{} to review before you trust {} (an executable or a steering file)",
+            r.flagged,
+            plural(r.flagged),
+            if r.flagged == 1 { "it" } else { "them" },
+        ));
+    }
+    if r.pinned > 0 {
+        notes.push(format!(
+            "the tree it replaced is kept as pinned snapshot {}",
+            r.pinned
+        ));
+    }
+    for (n, note) in notes.iter().enumerate() {
+        out.push_str(if n == 0 && unchanged { " " } else { "; " });
+        out.push_str(note);
+    }
+    out.push('\n');
+    match r.attribution {
+        Coverage::Partial => out.push_str(
+            "warning: the guard's record of who changed what is incomplete (it dropped paths at a bound or forgot a program): files the program changed may be left as they are, which --whole puts back, and a clean edit it lost may be put back over\n",
+        ),
+        Coverage::None => out.push_str(
+            "warning: the guard holds no record of that program's changes (the daemon may have restarted): nothing can be told apart, so --whole puts back every difference (the pinned snapshot keeps the tree as it was)\n",
+        ),
+        Coverage::Complete => {}
+    }
+    out.push_str(&r.lines);
+    out
+}
+
+fn plural(n: u64) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// The line `restore` prints, the same through the daemon.
+pub(crate) fn restored_text(
+    path: Option<&str>,
+    at: At,
+    root: Option<u64>,
+    changes: u64,
+    pre_snapshot: Option<u64>,
+    left: u64,
+) -> String {
+    let what = path.unwrap_or("the whole vault");
+    let from = match at {
+        At::Seq(n) => format!("snapshot {n}"),
+        At::Time(t) => format!("the newest snapshot at or before @{t}"),
+    };
+    let Some(root) = root else {
+        return format!("nothing to restore: {what} already matches {from}\n");
+    };
+    let plural = if changes == 1 { "" } else { "s" };
+    let kept = pre_snapshot.map_or_else(String::new, |n| {
+        format!("; the tree as it was is kept as pinned snapshot {n}")
+    });
+    let left = if left == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {left} entr{} the snapshot lacks {} left in place (the daemon deletes nothing: \
+             use --direct to remove them)",
+            if left == 1 { "y" } else { "ies" },
+            if left == 1 { "was" } else { "were" },
+        )
+    };
+    format!("restored {what} from {from}: {changes} change{plural} (root {root}){kept}{left}\n")
+}
+
 fn rotate(global: &Global, root: bool, out: &mut dyn Write) -> Result<(), CliError> {
     if root {
         return Err(CliError::Usage(read::ROOT_ROTATION_REFUSAL.to_owned()));
@@ -813,6 +1208,102 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+
+    fn report() -> RollbackReport {
+        RollbackReport {
+            dry_run: false,
+            snapshot: 7,
+            first_anomaly: 1_700_000_000,
+            changes: 500,
+            collisions: 2,
+            kept_clean: 40,
+            unattributed: 0,
+            canaries: 0,
+            flagged: 3,
+            attribution: Coverage::Complete,
+            root: 12,
+            pinned: 0,
+            lines: "restore a\n".into(),
+        }
+    }
+
+    #[test]
+    fn a_rollback_report_says_what_was_changed_kept_and_left_to_review() {
+        let text = rollback_text(&report());
+        assert_eq!(
+            text,
+            "rolled back to snapshot 7 (the newest taken before the first anomaly, at @1700000000, root 12): changed 500 files; 2 left as they are because another program changed them too; 40 clean edits kept; 3 restored files to review before you trust them (an executable or a steering file)\nrestore a\n"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_says_so_and_changes_nothing_in_its_words() {
+        let mut dry = report();
+        dry.dry_run = true;
+        dry.root = 0;
+        let text = rollback_text(&dry);
+        assert!(
+            text.starts_with("dry run, nothing was changed: a rollback to snapshot 7"),
+            "{text}"
+        );
+        assert!(text.contains("would change 500 files"), "{text}");
+    }
+
+    #[test]
+    fn a_real_rollback_that_changed_nothing_says_what_it_kept_and_never_that_files_match_when_they_do_not()
+     {
+        let mut idle = report();
+        idle.root = 0;
+        idle.changes = 0;
+        idle.collisions = 0;
+        idle.kept_clean = 0;
+        idle.flagged = 0;
+        idle.lines = String::new();
+        assert_eq!(
+            rollback_text(&idle),
+            "nothing was changed by the rollback to snapshot 7 (the newest taken before the first anomaly, at @1700000000): the files already match the snapshot\n"
+        );
+        // Collisions and files nobody is known to have changed are not "already matching".
+        idle.collisions = 2;
+        idle.unattributed = 3;
+        let text = rollback_text(&idle);
+        assert!(!text.contains("already match"), "{text}");
+        assert!(text.contains("2 left as they are"), "{text}");
+        assert!(
+            text.contains("3 files differ that no program is known"),
+            "{text}"
+        );
+        assert!(text.starts_with("nothing was changed"), "{text}");
+        // And the warning about the guard's record is never hidden by it.
+        idle.attribution = Coverage::Partial;
+        assert!(rollback_text(&idle).contains("warning: the guard's record"));
+    }
+
+    #[test]
+    fn a_short_record_of_the_guard_names_what_it_costs_and_what_to_do() {
+        let mut partial = report();
+        partial.attribution = Coverage::Partial;
+        let text = rollback_text(&partial);
+        assert!(text.contains("warning: the guard's record of who changed what is incomplete"));
+        assert!(
+            text.contains("files the program changed may be left as they are"),
+            "{text}"
+        );
+        assert!(text.contains("--whole puts back"), "{text}");
+        assert!(
+            text.contains("a clean edit it lost may be put back over"),
+            "{text}"
+        );
+        partial.attribution = Coverage::None;
+        partial.pinned = 9;
+        let text = rollback_text(&partial);
+        assert!(
+            text.contains("holds no record of that program's changes"),
+            "{text}"
+        );
+        assert!(text.contains("pinned snapshot 9"), "{text}");
+    }
+
     #[test]
     fn the_import_the_usage_and_init_never_go_through_the_daemon() {
         use crate::args::Command;

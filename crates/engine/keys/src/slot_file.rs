@@ -65,7 +65,7 @@ pub struct NewSlot<'a> {
     pub secret: &'a RootSecret,
 }
 
-fn clear_map(body: &[u8], skip_wrap: bool) -> Result<Vec<u8>, FormatError> {
+pub(crate) fn clear_map(body: &[u8], skip_wrap: bool) -> Result<Vec<u8>, FormatError> {
     let document = document(body)?;
     let map = document.root().map()?;
     let mut encoder = Encoder::new();
@@ -108,6 +108,31 @@ pub fn parse_slot(file: &[u8]) -> Result<(SlotInfo, [u8; 106]), FormatError> {
 /// How the Argon2id parameters of a file are turned into [`KdfParams`]: [`KdfParams::new`] always
 /// outside the tests of this crate, which may use parameters below the floor to run fast.
 pub(crate) type ParamCheck = fn(u32, u32, u8) -> Result<KdfParams, FormatError>;
+
+/// The `slot_kind` of a slot file if its first two entries read, else `None`, so that a caller
+/// can tell another kind's file from a damaged one without a full parse (a TPM slot, kind 3, has
+/// a `tpm` map this parser does not read).
+pub(crate) fn peek_slot_kind(file: &[u8]) -> Option<u64> {
+    let document = document(unframe(file, FileType::ShareSlot).ok()?).ok()?;
+    let mut map = document.root().map().ok()?;
+    map.required(-1).ok()?;
+    map.required(-2).ok()?.uint().ok()
+}
+
+/// The share set, its version and `n` of a slot file whose clear fields read, with none of the
+/// checks of a parse: enough to say which set a new slot joins, not to trust a slot.
+#[cfg(feature = "tpm")]
+pub(crate) fn peek_share_set(file: &[u8]) -> Option<(ShareSetId, ShareSetVersion, u8)> {
+    let document = document(unframe(file, FileType::ShareSlot).ok()?).ok()?;
+    let mut map = document.root().map().ok()?;
+    map.required(-1).ok()?;
+    map.required(-2).ok()?;
+    let set = ShareSetId::try_from_bytes(map.required(-3).ok()?.bytes_exact().ok()?).ok()?;
+    let version = u32::try_from(map.required(-4).ok()?.uint().ok()?).ok()?;
+    map.required(-5).ok()?;
+    let n = u8::try_from(map.required(-6).ok()?.uint().ok()?).ok()?;
+    Some((set, ShareSetVersion::try_new(version).ok()?, n))
+}
 
 pub(crate) fn parse_slot_with(
     file: &[u8],

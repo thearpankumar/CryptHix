@@ -1,0 +1,15 @@
+RFC 4231, Identifiers and Test Vectors for HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512: the HMAC-SHA-256 cases.
+
+source:     https://www.rfc-editor.org/rfc/rfc4231
+sections:   4.2 to 4.8 (test cases 1 to 7; the SHA-224, SHA-384 and SHA-512 values are not used)
+status:     transcribed 2026-12-06 from the plain-text document at the source URL; hex dumps
+            copied byte for byte, nothing recomputed (a repeated byte is written out in full).
+            Test case 5 is the RFC's tag truncated to 128 bits, kept as `tagBytes` 16. The
+            crypthix-crypto runner checks every value against `hmac_sha256`.
+files:
+  sections 4.2 to 4.8 -> hmac_sha256.json
+used by:    the signature of outbound notices (format spec FS-38, M-160); runner in crypthix-crypto
+blobs:      git blob IDs (git hash-object) of the files here; checked
+            by `cargo xtask check-vendored`
+  62a27da6a14fa276fea208ae0a5681670921f966  LICENSE
+  f9bb559732c24b5c354c2ee09b5464b95521a750  hmac_sha256.json

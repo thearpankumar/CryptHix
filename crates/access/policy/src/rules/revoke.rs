@@ -1,5 +1,6 @@
 //! Taking back a standing grant: the rules of the policy that only allow (A5, A14).
 
+use crate::identity::ExeHash;
 use crate::rules::change::{ChangeKind, classify_change};
 use crate::rules::policy::{RawRule, parse_raw};
 use crate::rules::{Policy, PolicyError};
@@ -137,10 +138,67 @@ pub fn revoke_rule(old: &str, index: u32) -> Result<String, RevokeError> {
     }
 }
 
+/// What [`withdraw_program`] did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Withdrawn {
+    /// The policy text without the program's standing approvals.
+    pub text: String,
+    /// How many rules were taken out.
+    pub removed: u32,
+    /// How many standing rules still name the program next to other programs: they are one
+    /// grant for several, so a cut would take the others' too; they stay until a person edits
+    /// them.
+    pub shared: u32,
+}
+
+/// Whether `entry` of an allow list names the program with `reference` (`hash:<64 hex>`).
+fn names(entry: &str, reference: &str) -> bool {
+    entry.eq_ignore_ascii_case(reference)
+}
+
+/// The policy `old` without every standing approval that allows `program` and nobody else, each
+/// cut by [`revoke_rule`], so the result is read again and is a tightening (A8: the revocation
+/// of an emergency). Rules that hold more than a grant are never touched. A policy that does not
+/// name the program gives `removed == 0` and the same text.
+///
+/// # Errors
+///
+/// [`RevokeError`].
+pub fn withdraw_program(old: &str, program: &ExeHash) -> Result<Withdrawn, RevokeError> {
+    let reference = format!(
+        "hash:{}",
+        program.as_bytes().iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+    );
+    let mut text = old.to_owned();
+    let mut removed = 0_u32;
+    loop {
+        let rules = standing_rules(&text).map_err(RevokeError::Policy)?;
+        let Some(own) = rules
+            .iter()
+            .find(|rule| rule.allow.iter().all(|entry| names(entry, &reference)))
+        else {
+            let shared = rules
+                .iter()
+                .filter(|rule| rule.allow.iter().any(|entry| names(entry, &reference)))
+                .count();
+            return Ok(Withdrawn {
+                text,
+                removed,
+                shared: u32::try_from(shared).unwrap_or(u32::MAX),
+            });
+        };
+        text = revoke_rule(&text, own.index)?;
+        removed += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::ExeHash;
     use crate::rules::{ProgramKind, add_always_rule};
 
     fn hash(byte: u8) -> ExeHash {
@@ -239,5 +297,44 @@ mod tests {
                 .to_string()
                 .contains("syntax")
         );
+    }
+
+    #[test]
+    fn withdrawing_a_program_cuts_every_rule_that_allows_only_it_and_nothing_else() {
+        let one = add_always_rule("", &hash(1), ProgramKind::Tool, b"src/a.rs", true).expect("one");
+        let two =
+            add_always_rule(&one, &hash(2), ProgramKind::Tool, b"src/b.rs", false).expect("two");
+        let three =
+            add_always_rule(&two, &hash(1), ProgramKind::Tool, b"src/c.rs", false).expect("three");
+        let done = withdraw_program(&three, &hash(1)).expect("withdrawn");
+        assert_eq!((done.removed, done.shared), (2, 0));
+        assert!(!done.text.contains("src/a.rs") && !done.text.contains("src/c.rs"));
+        assert!(
+            done.text.contains("src/b.rs"),
+            "another program keeps its rule"
+        );
+        assert_eq!(
+            classify_change(three.as_bytes(), done.text.as_bytes()),
+            Ok(ChangeKind::Tightening)
+        );
+        // A program the policy does not name changes nothing.
+        let none = withdraw_program(&three, &hash(9)).expect("withdrawn");
+        assert_eq!((none.removed, none.text.as_str()), (0, three.as_str()));
+    }
+
+    #[test]
+    fn a_rule_shared_with_other_programs_and_a_denial_are_left_and_counted() {
+        let shared = format!(
+            "version = 1\n[[program]]\nref = \"hash:{a}\"\nkind = \"tool\"\n[[program]]\nref = \"hash:{b}\"\nkind = \"tool\"\n[[rule]]\npath = \"p\"\nallow = [\"hash:{a}\", \"hash:{b}\"]\n[[rule]]\npath = \"q\"\ndeny = [\"hash:{a}\"]\n",
+            a = "01".repeat(32),
+            b = "02".repeat(32)
+        );
+        let done = withdraw_program(&shared, &hash(1)).expect("withdrawn");
+        assert_eq!((done.removed, done.shared), (0, 1));
+        assert_eq!(done.text, shared);
+        assert!(matches!(
+            withdraw_program("version = 9\n", &hash(1)),
+            Err(RevokeError::Policy(_))
+        ));
     }
 }

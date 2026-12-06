@@ -38,7 +38,9 @@ impl MetaKey {
         let label = match context.kind() {
             MetaKind::Index => SealKeyLabel::IndexKey,
             MetaKind::KeyTable => SealKeyLabel::KeyTableKey,
-            MetaKind::Location | MetaKind::GcCandidate => SealKeyLabel::LocationKey,
+            MetaKind::Location | MetaKind::GcCandidate | MetaKind::Snapshot => {
+                SealKeyLabel::LocationKey
+            }
             MetaKind::PackTable => SealKeyLabel::PackTableKey,
         };
         let kdf_context = KdfContext::new()
@@ -127,6 +129,7 @@ pub(crate) mod tests {
             (MetaKind::Location, SealKeyLabel::LocationKey),
             (MetaKind::PackTable, SealKeyLabel::PackTableKey),
             (MetaKind::GcCandidate, SealKeyLabel::LocationKey),
+            (MetaKind::Snapshot, SealKeyLabel::LocationKey),
         ];
         for (kind, label) in cases {
             let key = MetaKey::derive(&kek, meta_context(kind, 2)).expect("derives");

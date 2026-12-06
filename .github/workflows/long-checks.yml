@@ -3,7 +3,7 @@
 #
 # - `deep`: 20 minutes of fuzzing per target, property tests at 4096 cases in release mode,
 #   Miri, the nightly `compile_fail` doctests, fresh advisories, macOS, Windows, Linux arm64
-#   and i686, the kernel test and coverage;
+#   and i686, the kernel test, the software-TPM tests of the TPM slot and coverage;
 # - `full`: a full mutation run, a full-history secret scan and a runner capability probe;
 # - `all`: both.
 #
@@ -77,14 +77,25 @@ jobs:
           - device_state
           - job_open
           - log_segment
+          - snapshot_open
+          - snapshot_lock
           - vault_read
           - api_message
           - policy_toml
+          - guard_toml
           - policy_path
           - proc_text
           - fuse_request
           - helper_request
+          - logind_message
           - admin_details
+          - verity_text
+          - guard_text
+          - guard_answer
+          - notice_decode
+          - notifier_link
+          - webhook_text
+          - inspector_request
           - cli_args
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,6 +176,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: release
+          tpm-libs: "true"
       # Release builds turn overflow checks off, so this also catches code that only works
       # because a debug build would panic first.
       - name: Property tests at 4096 cases, release profile
@@ -285,6 +297,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: platform
+          tpm-libs: "true"
       # xtask is deliberately cross-platform: the pre-commit hook runs it on every OS.
       - run: cargo test --workspace --all-features --locked
       # secure_mem's cfg branches differ per OS, so lint the crate where they are compiled, and
@@ -329,6 +342,29 @@ jobs:
       contents: read
     uses: ./.github/workflows/kernel-test.yml
 
+  # The tests of the TPM slot against a software TPM (swtpm, over libtpms): the policy, the salted
+  # session, the PIN and its lockout, the signer check. They are ignored in the plain runs, which
+  # have no swtpm, and the test starts and stops swtpm itself on a loopback port.
+  tpm:
+    name: TPM slot against swtpm
+    if: inputs.set != 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: tpm
+          tpm-libs: "true"
+      - name: Install swtpm
+        run: sudo apt-get install -y --no-install-recommends swtpm swtpm-tools
+      - name: Test
+        run: cargo test -p crypthix-keys --features tpm-device --lib --locked -- --ignored --test-threads=1 esapi::tests
+
   coverage:
     name: Coverage
     if: inputs.set != 'full'
@@ -345,6 +381,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: coverage
+          tpm-libs: "true"
           tools: cargo-llvm-cov@0.9.1
       - name: Install llvm-tools
         run: rustup component add llvm-tools
@@ -382,6 +419,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: mutants
+          tpm-libs: "true"
           tools: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - name: Mutate
         env:

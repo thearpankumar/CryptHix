@@ -136,6 +136,9 @@ fn record(
         policy: nonzero(prepared.new_policy),
         previous_policy: nonzero(prepared.old_policy),
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     }
 }
 
@@ -153,6 +156,9 @@ fn attempt(who: &Who) -> Option<Draft> {
         policy: None,
         previous_policy: None,
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     record.encode().ok().map(|details| Draft {
         kind: KIND_GUARD_ALERT,
@@ -441,6 +447,9 @@ fn log_and_write_policy(
         policy: nonzero(prepared.new_policy),
         previous_policy: nonzero(prepared.old_policy),
         taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     };
     ledger
         .append(vec![draft(KIND_POLICY_CHANGE, &change)?])
@@ -592,6 +601,338 @@ pub fn review(
     }
 }
 
+/// The record of a protected action of the playbook that names no program or path of the
+/// prompt: the approver, the presence, the program the unfreeze is for and the hashes of a
+/// settings file.
+fn playbook_record(
+    who: &Who,
+    approver_program: [u8; 32],
+    action: ProtectedAction,
+    presence: Presence,
+    subject: Option<[u8; 32]>,
+    settings: Option<([u8; 32], [u8; 32])>,
+) -> AdminRecord {
+    AdminRecord {
+        action,
+        answer: None,
+        presence,
+        approver_uid: who.uid,
+        approver_program,
+        subject_program: subject,
+        subject_path: None,
+        operation: None,
+        policy: settings.and_then(|(new, _)| nonzero(new)),
+        previous_policy: settings.and_then(|(_, old)| nonzero(old)),
+        taint: None,
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
+    }
+}
+
+/// Lifts a freeze (A8, W29): the decider checks who asks (the installed command line on a
+/// terminal, outside every agent's tree and not frozen itself) and that something is frozen
+/// there, presence is shown, the log gets a signed approval that names the scope, and only then
+/// does the decider lift the freeze. An unfreeze that is not in the log lifts nothing, and a
+/// freeze never ends by a socket call alone. `scope` is a tree's hash, or none for the vault.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the freeze is as it was.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+pub fn unfreeze(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
+    who: &Who,
+    offer: &Offer<'_>,
+    scope: Option<[u8; 32]>,
+) -> Result<(), Failure> {
+    let ask = |commit| AdminAsk::Unfreeze {
+        uid: who.uid,
+        approver_pid: who.pid,
+        scope,
+        commit,
+    };
+    let approver = match decider.call(&ask(false)).map_err(unanswered)? {
+        AdminReply::Summaries(list) => list
+            .first()
+            .and_then(|program| <[u8; 32]>::try_from(program.as_slice()).ok())
+            .ok_or_else(protocol)?,
+        AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
+            let refusals = gate
+                .lock()
+                .expect("the presence gate is not poisoned")
+                .count_refusal(who.uid);
+            log_attempt(ledger, who, refusals);
+            return Err(fail(ErrorCode::Refused, why));
+        }
+        AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
+        _ => return Err(protocol()),
+    };
+    let action = tagged_hash("unfreeze", &scope.unwrap_or([0; 32]));
+    let presence = show_presence(ledger, gate, polkit, who, offer, &action)?;
+    let entry = playbook_record(
+        who,
+        approver,
+        ProtectedAction::Unfreeze,
+        presence,
+        scope,
+        None,
+    );
+    ledger
+        .append(vec![draft(KIND_APPROVAL, &entry)?])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the unfreeze could not be logged, so nothing was lifted: {why}"),
+            )
+        })?;
+    match decider.call(&ask(true)).map_err(|why| {
+        fail(
+            ErrorCode::Failed,
+            format!("{why}. The unfreeze is logged, but the freeze stays."),
+        )
+    })? {
+        AdminReply::Done => Ok(()),
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Failed, why)),
+        _ => Err(protocol()),
+    }
+}
+
+/// Changes the accepted `guard.toml` (A8): the decider checks who proposes it and that the
+/// guard accepts the text, presence is shown, the log gets a signed approval with the hash of
+/// the text, and only then is the file written and put in force. The levels and budgets of the
+/// playbook can be loosened by it, so it needs presence like any weakening (A14).
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the settings are as they were unless the text says the
+/// change is logged.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+pub fn change_guard_settings(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
+    who: &Who,
+    offer: &Offer<'_>,
+    text: &[u8],
+) -> Result<(), Failure> {
+    let asked = decider
+        .call(&AdminAsk::PrepareGuard {
+            uid: who.uid,
+            approver_pid: who.pid,
+            text: text.to_vec(),
+        })
+        .map_err(unanswered)?;
+    let prepared = prepared_or_refused(asked, ledger, gate, who)?;
+    let action = tagged_hash("guard-settings", &prepared.new_policy);
+    let presence = show_presence(ledger, gate, polkit, who, offer, &action)?;
+    let entry = playbook_record(
+        who,
+        prepared.approver_program,
+        ProtectedAction::GuardSettings,
+        presence,
+        None,
+        Some((prepared.new_policy, prepared.old_policy)),
+    );
+    ledger
+        .append(vec![draft(KIND_APPROVAL, &entry)?])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the change could not be logged, so nothing was changed: {why}"),
+            )
+        })?;
+    let logged = " The change is logged, but guard.toml was not changed, so the built-in \
+                  defaults apply until it is approved again.";
+    match decider
+        .call(&AdminAsk::GuardConfig {
+            uid: who.uid,
+            accepted: nonzero(prepared.new_policy),
+        })
+        .map_err(|why| fail(ErrorCode::Failed, format!("{why}.{logged}")))?
+    {
+        AdminReply::Done => Ok(()),
+        AdminReply::Refused(why) => Err(fail(ErrorCode::Failed, format!("{why}.{logged}"))),
+        _ => Err(protocol()),
+    }
+}
+
+/// Changes a protected setting that is kept apart from the policy, the vault's TPM slot (O3,
+/// M-16, M-19, A14) or the list of notice destinations (M4, M-163): a protected action, so the decider checks
+/// who asks (the installed command line on a terminal, outside every agent's tree), `prepare`
+/// runs the checks that need no presence and change nothing (the recovery text typed back, a TPM
+/// that answers) and gives the digest of what will change (the PCRs, the PIN flag, the consent,
+/// the boot states, the slot), presence is shown, the log gets a signed approval that names the
+/// action, and only then does `apply` change the slot. The digest goes into the action hash that
+/// polkit shows, so a verdict holds for that one change and not for another of its kind (R-77,
+/// M-74); the log entry names the kind and the slot file holds the rest. A change that is not in
+/// the log is not made, and a text that does not match costs no passphrase.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; the slot is as it was unless the text says the change is
+/// logged and then failed.
+///
+/// # Panics
+///
+/// If a thread panicked while it held the presence gate, which is a bug.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one protected action, each of a different kind"
+)]
+pub fn protected_change<T>(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    gate: &Mutex<PresenceGate>,
+    polkit: &dyn PolkitCheck,
+    who: &Who,
+    offer: &Offer<'_>,
+    action: ProtectedAction,
+    prepare: impl FnOnce() -> Result<(T, [u8; 32]), Failure>,
+    apply: impl FnOnce(T) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    // The decider's check of the asker is the review's, which only reads when `commit` is off.
+    match decider
+        .call(&AdminAsk::Review {
+            uid: who.uid,
+            approver_pid: who.pid,
+            commit: false,
+            writes: 0,
+        })
+        .map_err(unanswered)?
+    {
+        AdminReply::Summaries(_) => {}
+        AdminReply::Refused(why) if why == NOT_AN_APPROVER => {
+            let refusals = gate
+                .lock()
+                .expect("the presence gate is not poisoned")
+                .count_refusal(who.uid);
+            log_attempt(ledger, who, refusals);
+            return Err(fail(ErrorCode::Refused, why));
+        }
+        AdminReply::Refused(why) => return Err(fail(ErrorCode::Usage, why)),
+        _ => return Err(protocol()),
+    }
+    let (prepared, change) = prepare()?;
+    let hash = tagged_hash(action.name(), &change);
+    let presence = show_presence(ledger, gate, polkit, who, offer, &hash)?;
+    // Key -9 holds the digest of the change: what the PCRs, flags and boot states were (R-77).
+    let entry = playbook_record(who, [0; 32], action, presence, None, Some((hash, [0; 32])));
+    ledger
+        .append(vec![draft(KIND_APPROVAL, &entry)?])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the change could not be logged, so nothing was changed: {why}"),
+            )
+        })?;
+    let unchanged = match action {
+        ProtectedAction::NotifyConfig => "the notice destinations were not changed",
+        ProtectedAction::NotifyKey => "the key was not shown: ask for it again",
+        _ => "the TPM slot was not changed",
+    };
+    apply(prepared).map_err(|failure| Failure {
+        code: failure.code,
+        message: format!("{} The change is logged, but {unchanged}.", failure.message),
+    })
+}
+
+/// Withdraws a program's standing approvals on an emergency (A8): the decider works out the
+/// policy without them, refusing the user's own command line and the key holder; the log gets,
+/// in one commit, a signed policy change (a tightening, with the `presence` it was asked with: none
+/// for the playbook's own, which is a response and no act of the owner, and the owner's for an
+/// incident's revocation) and the summary that the
+/// revocation was applied; the decider is told the hash and writes the file. Nothing is logged
+/// for a program with nothing to withdraw, so no entry says what did not happen. Returns whether
+/// approvals were withdrawn.
+///
+/// # Errors
+///
+/// A [`Failure`]; the policy is as it was unless the text says the change is logged.
+pub fn withdraw_on_emergency(
+    decider: &dyn Decider,
+    ledger: &mut dyn Ledger,
+    uid: u32,
+    summary: &crypthix_log::DenySummary,
+    presence: Presence,
+) -> Result<bool, Failure> {
+    let prepared = match decider
+        .call(&AdminAsk::PrepareWithdraw {
+            uid,
+            program: summary.program,
+        })
+        .map_err(unanswered)?
+    {
+        AdminReply::Prepared(prepared) => prepared,
+        // Nothing to withdraw, or the program is the user's own: not an error, and not logged.
+        AdminReply::Refused(_) => return Ok(false),
+        _ => return Err(protocol()),
+    };
+    let who = Who {
+        uid,
+        pid: 0,
+        id: 0,
+        answer: Answer::Once,
+        now_ms: 0,
+    };
+    let tighten = playbook_record(
+        &who,
+        [0; 32],
+        ProtectedAction::PolicyTighten,
+        presence,
+        Some(summary.program),
+        Some((prepared.new_policy, prepared.old_policy)),
+    );
+    let applied = summary
+        .encode()
+        .map_err(|_| fail(ErrorCode::Failed, "the revocation could not be written"))?;
+    ledger
+        .append(vec![
+            draft(KIND_POLICY_CHANGE, &tighten)?,
+            Draft {
+                kind: KIND_GUARD_ALERT,
+                details: applied,
+            },
+        ])
+        .map_err(|why| {
+            fail(
+                ErrorCode::Failed,
+                format!("the revocation could not be logged, so nothing was withdrawn: {why}"),
+            )
+        })?;
+    let logged = " The revocation is logged, but the policy file was not changed, so the \
+                  built-in defaults apply until it is approved again.";
+    for ask in [
+        AdminAsk::Expect {
+            uid,
+            policy: nonzero(prepared.new_policy),
+        },
+        AdminAsk::CommitPolicy { uid },
+    ] {
+        match decider
+            .call(&ask)
+            .map_err(|why| fail(ErrorCode::Failed, format!("{why}.{logged}")))?
+        {
+            AdminReply::Done => {}
+            AdminReply::Refused(why) => {
+                return Err(fail(ErrorCode::Failed, format!("{why}.{logged}")));
+            }
+            _ => return Err(protocol()),
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -628,6 +969,17 @@ mod tests {
                     },
                 ),
                 AdminAsk::Review { commit: true, .. } => ("clear", self.commit.clone()),
+                AdminAsk::Unfreeze { commit: false, .. } => (
+                    "unfreeze-check",
+                    match &self.commit {
+                        AdminReply::Done => AdminReply::Summaries(vec![vec![7; 32]]),
+                        other => other.clone(),
+                    },
+                ),
+                AdminAsk::Unfreeze { commit: true, .. } => ("unfreeze", self.commit.clone()),
+                AdminAsk::PrepareGuard { .. } => ("prepare-guard", self.prepare.clone()),
+                AdminAsk::GuardConfig { .. } => ("guard-config", self.commit.clone()),
+                AdminAsk::PrepareWithdraw { .. } => ("prepare-withdraw", self.prepare.clone()),
                 AdminAsk::PreparePolicy { .. } => ("prepare-policy", self.prepare.clone()),
                 AdminAsk::PrepareRevoke { .. } => ("prepare-revoke", self.prepare.clone()),
                 AdminAsk::CommitPolicy { .. } => ("commit-policy", self.commit.clone()),
@@ -1293,5 +1645,422 @@ mod tests {
         assert_eq!(second.result, Ok(()));
         release_tx.send(()).expect("released");
         assert!(first.join().expect("joined").is_err());
+    }
+
+    fn playbook_run(
+        what: &str,
+        offer: &Offer<'_>,
+        prepare: AdminReply,
+        commit: AdminReply,
+        ledger_fails: bool,
+    ) -> (Result<(), Failure>, Vec<String>, Vec<u64>) {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare,
+            commit,
+        };
+        let mut ledger = FakeLedger {
+            log: &log,
+            kinds: Vec::new(),
+            fails: ledger_fails,
+        };
+        let polkit = Mock(PolkitAnswer::Refused);
+        let result = match what {
+            "unfreeze" => unfreeze(
+                &decider,
+                &mut ledger,
+                &gate(),
+                &polkit,
+                &who(Answer::Always),
+                offer,
+                Some([6; 32]),
+            ),
+            _ => change_guard_settings(
+                &decider,
+                &mut ledger,
+                &gate(),
+                &polkit,
+                &who(Answer::Always),
+                offer,
+                b"[playbook]\n",
+            ),
+        };
+        let kinds = ledger.kinds;
+        (result, log.into_inner(), kinds)
+    }
+
+    #[test]
+    fn an_unfreeze_checks_the_asker_shows_presence_logs_and_only_then_lifts() {
+        let (result, calls, kinds) = playbook_run(
+            "unfreeze",
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, ["unfreeze-check", "append", "unfreeze"]);
+        assert_eq!(
+            kinds,
+            [KIND_APPROVAL],
+            "a protected entry in the same commit"
+        );
+    }
+
+    #[test]
+    fn an_unfreeze_without_presence_from_a_non_approver_or_that_the_log_refuses_lifts_nothing() {
+        let (result, calls, kinds) =
+            playbook_run("unfreeze", &Offer::Nothing, good(), AdminReply::Done, false);
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Usage);
+        assert_eq!(
+            (calls.as_slice(), kinds.len()),
+            (&["unfreeze-check".to_owned()][..], 0)
+        );
+        let (result, calls, _) = playbook_run(
+            "unfreeze",
+            &Offer::Passphrase(&|| false),
+            good(),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"unfreeze".to_owned()), "{calls:?}");
+        let (result, calls, kinds) = playbook_run(
+            "unfreeze",
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"unfreeze".to_owned()), "{calls:?}");
+        assert_eq!(
+            kinds,
+            [crypthix_log::KIND_GUARD_ALERT],
+            "the attempt is logged"
+        );
+        let (result, calls, _) = playbook_run(
+            "unfreeze",
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            true,
+        );
+        assert_eq!(result.expect_err("failed").code, ErrorCode::Failed);
+        assert!(!calls.contains(&"unfreeze".to_owned()), "{calls:?}");
+    }
+
+    #[test]
+    fn a_guard_settings_change_takes_presence_and_is_logged_before_it_is_put_in_force() {
+        let (result, calls, kinds) = playbook_run(
+            "guard",
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, ["prepare-guard", "append", "guard-config"]);
+        assert_eq!(kinds, [KIND_APPROVAL], "never a policy change");
+        let (result, calls, _) =
+            playbook_run("guard", &Offer::Nothing, good(), AdminReply::Done, false);
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Usage);
+        assert_eq!(calls, ["prepare-guard"]);
+        let (result, calls, _) = playbook_run(
+            "guard",
+            &Offer::Passphrase(&|| true),
+            good(),
+            AdminReply::Done,
+            true,
+        );
+        assert_eq!(result.expect_err("failed").code, ErrorCode::Failed);
+        assert_eq!(calls, ["prepare-guard"], "no log, no change");
+        let (result, calls, _) = playbook_run(
+            "guard",
+            &Offer::Passphrase(&|| true),
+            AdminReply::Refused("guard.toml is refused".to_owned()),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result.expect_err("usage").code, ErrorCode::Usage);
+        assert_eq!(calls, ["prepare-guard"]);
+    }
+
+    fn withdraw_run(
+        prepare: AdminReply,
+        commit: AdminReply,
+        ledger_fails: bool,
+    ) -> (Result<bool, Failure>, Vec<String>, Vec<u64>) {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare,
+            commit,
+        };
+        let mut ledger = FakeLedger {
+            log: &log,
+            kinds: Vec::new(),
+            fails: ledger_fails,
+        };
+        let summary = crypthix_log::DenySummary {
+            program: [4; 32],
+            path: [0; 32],
+            operation: crypthix_log::OP_RESPONSE_REVOKE,
+            count: 1,
+            since: 5,
+            until: 5,
+            tree: Vec::new(),
+        };
+        let result = withdraw_on_emergency(&decider, &mut ledger, 1000, &summary, Presence::None);
+        let kinds = ledger.kinds;
+        (result, log.into_inner(), kinds)
+    }
+
+    #[test]
+    fn a_withdrawal_logs_the_tightening_and_the_revocation_in_one_commit_before_the_file_changes() {
+        let (result, calls, kinds) = withdraw_run(good(), AdminReply::Done, false);
+        assert_eq!(result, Ok(true));
+        assert_eq!(
+            calls,
+            ["prepare-withdraw", "append", "expect", "commit-policy"]
+        );
+        assert_eq!(kinds, [KIND_POLICY_CHANGE, KIND_GUARD_ALERT], "one commit");
+    }
+
+    #[test]
+    fn nothing_to_withdraw_or_a_program_of_the_user_logs_nothing_and_a_failing_log_changes_nothing()
+    {
+        let (result, calls, kinds) = withdraw_run(
+            AdminReply::Refused("nothing to withdraw".to_owned()),
+            AdminReply::Done,
+            false,
+        );
+        assert_eq!(result, Ok(false));
+        assert_eq!(
+            (calls.as_slice(), kinds.len()),
+            (&["prepare-withdraw".to_owned()][..], 0)
+        );
+        let (result, calls, _) = withdraw_run(good(), AdminReply::Done, true);
+        assert_eq!(result.expect_err("failed").code, ErrorCode::Failed);
+        assert_eq!(
+            calls,
+            ["prepare-withdraw"],
+            "no file change without the log"
+        );
+        let (result, calls, _) =
+            withdraw_run(good(), AdminReply::Refused("disk".to_owned()), false);
+        assert!(
+            result
+                .expect_err("failed")
+                .message
+                .contains("defaults apply")
+        );
+        assert_eq!(calls.len(), 4);
+    }
+
+    /// A ledger that keeps what it was given, to read the entry back.
+    struct Recording<'a> {
+        log: &'a RefCell<Vec<String>>,
+        drafts: Vec<Draft>,
+    }
+
+    impl Ledger for Recording<'_> {
+        fn append(&mut self, drafts: Vec<Draft>) -> Result<(), String> {
+            self.log.borrow_mut().push("append".to_owned());
+            self.drafts.extend(drafts);
+            Ok(())
+        }
+    }
+
+    type TpmRun = (Result<(), Failure>, Vec<String>, Vec<Draft>);
+
+    fn tpm_run(
+        offer: &Offer<'_>,
+        check: AdminReply,
+        prepare_fails: bool,
+        apply_fails: bool,
+    ) -> TpmRun {
+        let log = RefCell::new(Vec::new());
+        let decider = FakeDecider {
+            log: &log,
+            prepare: good(),
+            commit: check,
+        };
+        let mut ledger = Recording {
+            log: &log,
+            drafts: Vec::new(),
+        };
+        let result = protected_change(
+            &decider,
+            &mut ledger,
+            &gate(),
+            &Mock(PolkitAnswer::Refused),
+            &who(Answer::Always),
+            offer,
+            ProtectedAction::TpmEnrol,
+            || {
+                log.borrow_mut().push("prepare".to_owned());
+                if prepare_fails {
+                    Err(fail(
+                        ErrorCode::Usage,
+                        "the recovery text is not this vault's",
+                    ))
+                } else {
+                    Ok((7_u8, [9; 32]))
+                }
+            },
+            |seven| {
+                assert_eq!(seven, 7, "what prepare made goes to apply");
+                log.borrow_mut().push("apply".to_owned());
+                if apply_fails {
+                    Err(fail(ErrorCode::Failed, "the TPM is locked out"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let calls = log.borrow().clone();
+        (result, calls, ledger.drafts)
+    }
+
+    /// A polkit that remembers the action hash it was asked about.
+    struct Seeing<'a>(&'a RefCell<Vec<[u8; 32]>>);
+
+    impl PolkitCheck for Seeing<'_> {
+        fn check(&self, _: &PolkitSubject, action: &[u8; 32]) -> PolkitAnswer {
+            self.0.borrow_mut().push(*action);
+            PolkitAnswer::Authorized
+        }
+    }
+
+    /// R-77: the verdict of polkit names the change. Two enrolments that differ in what they
+    /// change (here the digest `prepare` gives) are two actions, and so are two kinds.
+    #[test]
+    fn the_polkit_action_of_a_tpm_change_names_what_it_changes() {
+        let seen = RefCell::new(Vec::new());
+        let run = |action: ProtectedAction, digest: [u8; 32]| {
+            let log = RefCell::new(Vec::new());
+            let decider = FakeDecider {
+                log: &log,
+                prepare: good(),
+                commit: AdminReply::Done,
+            };
+            let mut ledger = Recording {
+                log: &log,
+                drafts: Vec::new(),
+            };
+            protected_change(
+                &decider,
+                &mut ledger,
+                &gate(),
+                &Seeing(&seen),
+                &who(Answer::Always),
+                &Offer::Polkit(PolkitSubject {
+                    pid: 5,
+                    start_ticks: 6,
+                    uid: 1000,
+                }),
+                action,
+                || Ok(((), digest)),
+                |()| Ok(()),
+            )
+            .expect("changes");
+        };
+        run(ProtectedAction::TpmEnrol, [1; 32]);
+        run(ProtectedAction::TpmEnrol, [1; 32]);
+        run(ProtectedAction::TpmEnrol, [2; 32]);
+        run(ProtectedAction::TpmReseal, [1; 32]);
+        let seen = seen.into_inner();
+        assert_eq!(seen[0], seen[1], "the same change is the same action");
+        assert_ne!(seen[0], seen[2], "another change is another action");
+        assert_ne!(seen[0], seen[3], "another kind is another action");
+    }
+
+    #[test]
+    fn a_tpm_change_checks_the_asker_prepares_shows_presence_logs_and_only_then_applies() {
+        let (result, calls, drafts) =
+            tpm_run(&Offer::Passphrase(&|| true), AdminReply::Done, false, false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, ["check", "prepare", "append", "apply"]);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].kind, KIND_APPROVAL, "a protected entry");
+        let record = AdminRecord::decode(&drafts[0].details).expect("reads");
+        assert_eq!(record.action, ProtectedAction::TpmEnrol);
+        assert_eq!(record.presence, Presence::Passphrase);
+        assert_eq!(record.approver_uid, 1000);
+        assert_eq!(
+            record.policy,
+            Some(tagged_hash(ProtectedAction::TpmEnrol.name(), &[9; 32])),
+            "the entry names the change it approved (R-77)"
+        );
+    }
+
+    #[test]
+    fn a_tpm_change_without_presence_or_with_a_wrong_passphrase_applies_nothing() {
+        let (result, calls, drafts) = tpm_run(&Offer::Nothing, AdminReply::Done, false, false);
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Usage);
+        assert_eq!(calls, ["check", "prepare"]);
+        assert_eq!(drafts.len(), 0);
+        let (result, calls, drafts) = tpm_run(
+            &Offer::Passphrase(&|| false),
+            AdminReply::Done,
+            false,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        assert!(!calls.contains(&"apply".to_owned()), "{calls:?}");
+        assert!(
+            drafts.iter().all(|d| d.kind != KIND_APPROVAL),
+            "no approval for a presence that failed"
+        );
+    }
+
+    #[test]
+    fn a_tpm_change_from_what_is_not_an_approver_runs_nothing() {
+        let (result, calls, drafts) = tpm_run(
+            &Offer::Passphrase(&|| true),
+            AdminReply::Refused(NOT_AN_APPROVER.to_owned()),
+            false,
+            false,
+        );
+        assert_eq!(result.expect_err("refused").code, ErrorCode::Refused);
+        // The refused attempt is logged in the ordinary quota, as for a prompt; nothing else runs.
+        assert_eq!(
+            calls,
+            ["check", "append"],
+            "not even the vault's checks run"
+        );
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].kind, KIND_GUARD_ALERT);
+    }
+
+    #[test]
+    fn a_tpm_change_that_fails_its_checks_asks_for_no_presence() {
+        let asked = std::cell::Cell::new(false);
+        let (result, calls, drafts) = tpm_run(
+            &Offer::Passphrase(&|| {
+                asked.set(true);
+                true
+            }),
+            AdminReply::Done,
+            true,
+            false,
+        );
+        assert!(result.is_err());
+        assert!(!asked.get(), "the passphrase is not checked for a bad text");
+        assert_eq!(calls, ["check", "prepare"]);
+        assert_eq!(drafts.len(), 0);
+    }
+
+    #[test]
+    fn a_tpm_change_that_fails_after_the_log_says_the_entry_is_there() {
+        let (result, calls, drafts) =
+            tpm_run(&Offer::Passphrase(&|| true), AdminReply::Done, false, true);
+        let failure = result.expect_err("failed");
+        assert_eq!(failure.code, ErrorCode::Failed);
+        assert!(failure.message.contains("is logged"), "{}", failure.message);
+        assert_eq!(calls, ["check", "prepare", "append", "apply"]);
+        assert_eq!(drafts.len(), 1);
     }
 }

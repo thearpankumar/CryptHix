@@ -14,6 +14,9 @@ pub(crate) struct Staged {
     pub(crate) staging: Staging,
     /// Whether the file is not in the vault at all yet.
     pub(crate) new: bool,
+    /// The policy's code for the file's first bytes as the vault has them, taken before the
+    /// first change since the last commit (a truncation counts) and `None` until then (A7).
+    pub(crate) format: Option<u8>,
 }
 
 /// One entry the kernel knows.
@@ -54,6 +57,16 @@ pub(crate) struct FileHandle {
     /// Who opened it: a request that no process made (write-back, read-ahead) is served as
     /// this caller, after the policy is asked about it (M-1, T-02, T-03).
     pub(crate) opener: Caller,
+    /// Small writes that were not told to the policy yet: one run of bytes that follow each
+    /// other, by place only (the bytes are in the staging).
+    pub(crate) run: Option<Run>,
+}
+
+/// A run of small writes that follow one another.
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    pub(crate) start: u64,
+    pub(crate) len: usize,
 }
 
 /// An open directory: its listing, made when it was opened.

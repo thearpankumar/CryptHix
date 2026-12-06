@@ -554,6 +554,8 @@ fn root_of(world: &Vault) -> (Vec<u8>, ConfigFacts, DeviceSetFacts) {
             }],
             superseded_share_sets: Vec::new(),
             log_head: None,
+            snapshot_set: None,
+            snapshot_lock: crypthix_types::snapshot_lock::SnapshotLock::default(),
         },
     };
     let sealed = seal_root(&inputs, &signer, Predecessor::First, &draft).expect("seals");

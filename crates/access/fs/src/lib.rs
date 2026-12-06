@@ -19,8 +19,12 @@ pub mod attr;
 pub mod backend;
 pub mod decision;
 pub mod errno;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "server"))]
 pub mod fuse;
+#[cfg(target_os = "linux")]
+pub mod guard_client;
+#[cfg(target_os = "linux")]
+pub mod guard_proto;
 pub mod handlers;
 #[cfg(target_os = "linux")]
 pub mod helper_client;
@@ -28,6 +32,8 @@ pub mod helper_client;
 pub mod helper_proto;
 #[cfg(target_os = "linux")]
 pub mod helper_server;
+#[cfg(target_os = "linux")]
+pub mod leak;
 #[cfg(target_os = "linux")]
 pub mod mountpoint;
 #[cfg(target_os = "linux")]

@@ -3,8 +3,9 @@
 //! summaries of denials.
 
 use std::fmt::Write;
+use std::io::Write as _;
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, MAX_ADMIN, PromptRecord};
@@ -14,13 +15,16 @@ use crypthix_api::internal::HolderReply;
 use crypthix_api::presence::{POLKIT_WAIT, PolkitAnswer, PolkitCheck, PolkitSubject};
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
+use crypthix_hardening::bpf::watch::{Look, Watch};
 use crypthix_log::{
-    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, Presence, ProtectedAction,
+    AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, OP_GUARD_LOST,
+    OP_RESPONSE_REVOKE, OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, Presence, ProtectedAction,
     TaintSet,
 };
 use crypthix_vault::held::HeldVault;
 
 use crate::approve::{Decider, Ledger};
+use crate::mode::GuardView;
 
 /// How long the key holder waits for one answer of the decider.
 const DECIDER_WAIT: Duration = Duration::from_secs(10);
@@ -44,6 +48,8 @@ impl Default for AdminLink {
     }
 }
 
+/// The longest message `notify` sends: small enough for the socket to take whole or refuse.
+const MAX_NOTIFY: usize = 128;
 /// The most late answers waited for: past this the channel is closed for good.
 const MAX_OWED: u32 = 8;
 
@@ -65,6 +71,57 @@ impl AdminLink {
         }
         *held = (Some(stream), 0);
         true
+    }
+}
+
+impl AdminLink {
+    /// Whether the front has handed over the channel to the decider.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the link, which is a bug.
+    pub fn attached(&self) -> bool {
+        self.link
+            .lock()
+            .expect("the admin link is not poisoned")
+            .0
+            .is_some()
+    }
+
+    /// Tells the decider something that needs no answer, without waiting for anything: dropped
+    /// (`false`) when the channel is busy with a call, has none, or has no room for the message.
+    /// The channel is made non-blocking for the one send under the same lock every call takes,
+    /// and a message of this kind is a few dozen bytes sent in one piece, so it is written whole
+    /// or not at all and never leaves half a frame for the next call to trip over.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the link, which is a bug.
+    pub fn notify(&self, ask: &AdminAsk) -> bool {
+        let mut held = match self.link.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(_)) => panic!("the admin link is not poisoned"),
+        };
+        let Some(stream) = held.0.as_ref() else {
+            return false;
+        };
+        let Ok(bytes) = ask.encode() else {
+            return false;
+        };
+        if bytes.len() > MAX_NOTIFY || stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let sent = send_frame(stream, &bytes, &[]);
+        let back = stream.set_nonblocking(false);
+        match (sent, back) {
+            (Ok(()), Ok(())) => true,
+            (Err(e), Ok(())) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            _ => {
+                held.0 = None;
+                false
+            }
+        }
     }
 }
 
@@ -148,6 +205,28 @@ pub fn push_expected(link: &AdminLink, uid: u32, vault: &SharedVault) {
         .and_then(Result::ok)
         .flatten();
     let _ = link.call(&AdminAsk::Expect { uid, policy });
+    push_guard_settings(link, uid, vault);
+}
+
+/// Asks the decider to look at the machine's swap and to start the leak notices of this unlock
+/// afresh (A9, M-27). Nothing comes back but "done": what it found is shown as a notice, and a
+/// decider that cannot be reached is the case every other call here already handles.
+pub fn push_leak_check(link: &AdminLink, uid: u32) {
+    let _ = link.call(&AdminAsk::LeakCheck { uid });
+}
+
+/// Tells the decider which `guard.toml` hash the log names for `uid` (A8): the decider uses the
+/// file only if its hash is this one. A log that cannot be read, or that never named one, says
+/// none, so the safe defaults hold and nothing fails open.
+pub fn push_guard_settings(link: &AdminLink, uid: u32, vault: &SharedVault) {
+    let accepted = vault
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(HeldVault::latest_guard_settings))
+        .and_then(Result::ok)
+        .flatten()
+        .flatten();
+    let _ = link.call(&AdminAsk::GuardConfig { uid, accepted });
 }
 
 /// The key holder's polkit check: it starts no process (M-56) and asks the decider, which runs
@@ -214,6 +293,53 @@ impl PolkitCheck for DeciderPolkit<'_> {
 pub const MAX_BACKLOG: usize = 1024;
 const APPEND_AT_ONCE: usize = 64;
 
+/// The two clocks of a look at the guard: the watch spaces its alerts on the monotonic one (the
+/// wall clock can be set back, M-28), and the entry names the wall time.
+#[derive(Clone, Copy, Debug)]
+pub struct Clocks {
+    /// Seconds on a clock that never goes back.
+    pub monotonic: u64,
+    /// Unix seconds.
+    pub wall: u64,
+}
+
+/// One look at the root helper's guard (O4, M-28): `view` is what the helper said at `clocks`. The
+/// change from whole to not whole, and only that, adds one `GuardAlert` summary of
+/// [`OP_GUARD_LOST`] to `backlog`, which is the path every other alert takes to the log and has
+/// its bound; the watch holds a second loss inside [`MIN_GAP_SECS`](crypthix_hardening::bpf::watch::MIN_GAP_SECS)
+/// back, so a guard that flaps does not fill the log. It never decides anything about service:
+/// the mode reads Degraded because the evidence says so. Returns whether a loss was told.
+pub fn guard_heartbeat(
+    watch: &mut Watch,
+    view: &GuardView,
+    clocks: Clocks,
+    backlog: &mut Vec<Vec<u8>>,
+) -> bool {
+    let GuardView::Down(_) = view else {
+        watch.observe(Look::Whole, clocks.monotonic);
+        return false;
+    };
+    if watch.observe(Look::NotWhole, clocks.monotonic).is_none() {
+        return false;
+    }
+    let summary = DenySummary {
+        program: [0; 32],
+        path: [0; 32],
+        operation: OP_GUARD_LOST,
+        count: 1,
+        since: clocks.wall,
+        until: clocks.wall,
+        tree: Vec::new(),
+    };
+    match summary.encode() {
+        Ok(bytes) => {
+            backlog.push(bytes);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// The denial summaries the decider has for `uid`, written to the log as entries of the ordinary
 /// quota. A summary the log refuses stays in `backlog` for the next flush, up to
 /// [`MAX_BACKLOG`]; the ones past that are the oldest kept, so the newest are never the lost.
@@ -224,15 +350,31 @@ pub fn flush_denials(
     vault: &SharedVault,
     now: u64,
     backlog: &mut Vec<Vec<u8>>,
+    told: &mut dyn FnMut(&DenySummary),
 ) -> bool {
     if let Ok(AdminReply::Summaries(list)) = link.call(&AdminAsk::Summaries { uid }) {
         // The decider is a process that may be confused or taken over (M-56): only bytes that
         // are a deny summary are written, and as the key holder encodes them, so nothing it
         // sends can take the form of an approval or any other record (M-31, F-116).
-        backlog.extend(
-            list.iter()
-                .filter_map(|bytes| DenySummary::decode(bytes).ok()?.encode().ok()),
-        );
+        let summaries: Vec<DenySummary> = list
+            .iter()
+            .filter_map(|bytes| DenySummary::decode(bytes).ok())
+            .collect();
+        // shortcut: a response is told when the decider counts it, before the key holder has
+        // applied it (a rotation can still fail); upgrade when notices must follow the log only.
+        summaries.iter().for_each(&mut *told);
+        let (responses, plain): (Vec<_>, Vec<_>) = summaries
+            .into_iter()
+            .partition(|s| (OP_RESPONSE_THROTTLE..=OP_RESPONSE_REVOKE).contains(&s.operation));
+        backlog.extend(plain.iter().filter_map(|s| s.encode().ok()));
+        let (revokes, responses): (Vec<_>, Vec<_>) = responses
+            .into_iter()
+            .partition(|s| s.operation == OP_RESPONSE_REVOKE);
+        apply_responses(vault, now, &responses, backlog);
+        // After the rotation, the approvals of the program that caused it are withdrawn.
+        for revoke in &revokes {
+            withdraw(link, vault, now, uid, revoke);
+        }
     }
     if backlog.len() > MAX_BACKLOG {
         backlog.drain(..backlog.len() - MAX_BACKLOG);
@@ -261,6 +403,87 @@ pub fn flush_denials(
     changed
 }
 
+/// Opens the incidents the log's guard entries call for (A15): a freeze, or enough anomalies of
+/// one program, that no open incident covers. Only the signed log decides, so nothing the
+/// decider or a caller says can open one, and opening one takes nothing from the response
+/// budget. A vault that keeps no snapshots, or a failure, opens nothing and says nothing: the
+/// next flush looks again. Returns the numbers of the incidents opened.
+pub fn open_incidents_numbered(vault: &SharedVault, now: u64) -> Vec<u64> {
+    vault
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|v| v.incident_open_due(now)))
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// [`open_incidents_numbered`], told as whether one was opened.
+pub fn open_incidents(vault: &SharedVault, now: u64) -> bool {
+    !open_incidents_numbered(vault, now).is_empty()
+}
+
+/// Withdraws the approvals of the program an emergency named, through the policy path: the log
+/// gets the tightening and the revocation in one commit and only then does the decider change
+/// the file. A failure is told on standard error without any program or path, and never kept as
+/// an entry: no entry may say a revocation that did not happen.
+fn withdraw(link: &AdminLink, vault: &SharedVault, now: u64, uid: u32, summary: &DenySummary) {
+    let mut ledger = VaultLedger { vault, now };
+    if let Err(failure) = crate::approve::withdraw_on_emergency(
+        link,
+        &mut ledger,
+        uid,
+        summary,
+        crypthix_log::Presence::None,
+    ) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: a revocation could not be applied for user {uid}: {}",
+            failure.message
+        );
+    }
+}
+
+/// The playbook's responses the decider counted (A8): the key holder applies the part that is
+/// its own, a pin with the log entry of a freeze in one commit and the rotation of an emergency,
+/// and writes what it applied. A freeze it could not apply stays in the backlog as a plain
+/// entry (the decider did freeze); a rotation that failed is not written, since no entry may say
+/// a rotation that did not happen.
+fn apply_responses(
+    vault: &SharedVault,
+    now: u64,
+    responses: &[DenySummary],
+    backlog: &mut Vec<Vec<u8>>,
+) {
+    if responses.is_empty() {
+        return;
+    }
+    let list: Vec<crypthix_vault::snapshot::Response> = responses
+        .iter()
+        .map(|s| crypthix_vault::snapshot::Response {
+            operation: s.operation,
+            program: s.program,
+            path: s.path,
+            tree: s.tree.clone(),
+        })
+        .collect();
+    let applied = vault
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|v| v.apply_responses(now, &list)));
+    if !matches!(applied, Some(Ok(_))) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: a response of the playbook could not be applied"
+        );
+        backlog.extend(
+            responses
+                .iter()
+                .filter(|s| s.operation != OP_RESPONSE_ROTATE)
+                .filter_map(|s| s.encode().ok()),
+        );
+    }
+}
+
 /// The record of a set of tainted projects, as the key holder writes it: the action, the user it
 /// serves and nothing else of what a decider might have put in (M-31, M-56).
 fn taint_record(
@@ -281,6 +504,9 @@ fn taint_record(
         policy: None,
         previous_policy: None,
         taint: Some(set),
+        snapshot_seq: None,
+        pending_id: None,
+        windows: None,
     }
 }
 
@@ -364,6 +590,90 @@ pub fn push_taint(link: &AdminLink, uid: u32, set: Option<&TaintSet>) {
     ) {
         let _ = link.call(&AdminAsk::Restore { uid, set });
     }
+}
+
+/// Puts the canaries in the vault if it has none yet and its real files are enough to imitate,
+/// then tells the decider's guard which paths they are, as hashes (A6). Returns whether the vault
+/// holds a set now, so the caller asks again later when it does not (a vault with too few files,
+/// or one whose placement failed, which is told on standard error without a path).
+pub fn push_canaries(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) -> bool {
+    use std::io::Write as _;
+
+    let Ok(mut held) = vault.lock() else {
+        return false;
+    };
+    let Some(held) = held.as_mut() else {
+        return false;
+    };
+    let placed = match held.place_canaries(now) {
+        Ok(placed) => placed,
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "crypthixd: the canaries were not placed for user {uid}: {error}"
+            );
+            return false;
+        }
+    };
+    if placed.hashes.is_empty() {
+        return false;
+    }
+    if link
+        .call(&AdminAsk::GuardSet {
+            uid,
+            hashes: placed.hashes,
+        })
+        .is_err()
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: the decider was not told the canaries of user {uid}"
+        );
+        return false;
+    }
+    true
+}
+
+/// Starts learning mode in the vault if it has no start yet, then tells the decider's guard the
+/// start and the exceptions the log names (A16, W7). A vault that cannot be read tells the guard
+/// nothing: it stays in learning mode, which only holds alerts back from escalating and changes
+/// no verdict. A failed call is told on standard error without any program or path.
+pub fn push_guard_state(link: &AdminLink, uid: u32, vault: &SharedVault, now: u64) -> bool {
+    use std::io::Write as _;
+
+    let state = {
+        let Ok(mut held) = vault.lock() else {
+            return false;
+        };
+        let Some(held) = held.as_mut() else {
+            return false;
+        };
+        match held.begin_learning(now) {
+            Ok(state) => state,
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "crypthixd: learning mode was not started for user {uid}: {error}"
+                );
+                return false;
+            }
+        }
+    };
+    if link
+        .call(&AdminAsk::GuardState {
+            uid,
+            started: state.learning_started,
+            exceptions: state.exceptions,
+        })
+        .is_err()
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: the decider was not told the learning state of user {uid}"
+        );
+        return false;
+    }
+    true
 }
 
 /// The start time of process `pid` in clock ticks (field 22 of `/proc/PID/stat`), which with the
@@ -538,6 +848,117 @@ pub fn rules_reply(reply: &AdminReply) -> HolderReply {
     }
 }
 
+/// The reply to a `guard_learning` request: four numbers, from the decider's one 32-byte answer.
+#[must_use]
+pub fn learning_reply(reply: &AdminReply) -> HolderReply {
+    let AdminReply::Summaries(list) = reply else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
+    };
+    let [line] = list.as_slice() else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not one line");
+    };
+    if line.len() != 32 {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is malformed");
+    }
+    let mut numbers = [0_u64; 4];
+    for (slot, chunk) in numbers.iter_mut().zip(line.as_chunks::<8>().0) {
+        *slot = u64::from_be_bytes(*chunk);
+    }
+    let [started, learning, ends, exceptions] = numbers;
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields: vec![
+            ("started".to_owned(), Field::Int(started)),
+            ("learning".to_owned(), Field::Int(learning)),
+            ("ends".to_owned(), Field::Int(ends)),
+            ("exceptions".to_owned(), Field::Int(exceptions)),
+        ],
+    }
+}
+
+/// The reply to a `guard_status` request: four numbers, from the decider's one 32-byte answer.
+/// Anything else is an internal error, so a confused decider cannot make the reply say more.
+#[must_use]
+pub fn guard_reply(reply: &AdminReply) -> HolderReply {
+    let AdminReply::Summaries(list) = reply else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not a list");
+    };
+    let [line] = list.as_slice() else {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is not one line");
+    };
+    if line.len() != 32 {
+        return HolderReply::failure(ErrorCode::Internal, "the decider's answer is malformed");
+    }
+    let mut numbers = [0_u64; 4];
+    for (slot, chunk) in numbers.iter_mut().zip(line.as_chunks::<8>().0) {
+        *slot = u64::from_be_bytes(*chunk);
+    }
+    let [canaries, alerts, suppressed, programs] = numbers;
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields: vec![
+            ("canaries".to_owned(), Field::Int(canaries)),
+            ("alerts".to_owned(), Field::Int(alerts)),
+            ("suppressed".to_owned(), Field::Int(suppressed)),
+            ("programs".to_owned(), Field::Int(programs)),
+        ],
+    }
+}
+
+/// The scopes the playbook holds, as one text of lines: `vault <level> <seconds>` or
+/// `tree <hash> <level> <seconds>`, and never a path, with a last line that says how many more
+/// there were when the list was cut. A decider that sends anything else gets nothing in the text
+/// (A8).
+#[must_use]
+pub fn scopes_text(reply: &AdminReply) -> String {
+    use crypthix_api::admin_channel::ScopeLine;
+    use std::fmt::Write as _;
+    let AdminReply::Summaries(list) = reply else {
+        return String::new();
+    };
+    let mut text = String::new();
+    let lines: Vec<ScopeLine> = list
+        .iter()
+        .filter_map(|bytes| ScopeLine::decode(bytes))
+        .collect();
+    for line in lines.iter().take(MAX_SCOPE_LINES) {
+        let _ = match line.tree {
+            None => writeln!(text, "vault {} {}", line.level_name(), line.seconds),
+            Some(key) => writeln!(
+                text,
+                "tree {} {} {}",
+                crypthix_api::request::hash_hex(&key),
+                line.level_name(),
+                line.seconds
+            ),
+        };
+    }
+    if lines.len() > MAX_SCOPE_LINES {
+        let _ = writeln!(text, "and {} more not shown", lines.len() - MAX_SCOPE_LINES);
+    }
+    text
+}
+
+/// The most scopes a status shows.
+const MAX_SCOPE_LINES: usize = 40;
+
+/// [`guard_reply`] with the playbook's scopes in a `scopes` field (A8).
+#[must_use]
+pub fn guard_reply_with_scopes(reply: &AdminReply, scopes: Option<&AdminReply>) -> HolderReply {
+    let mut out = guard_reply(reply);
+    if out.ok {
+        out.fields.push((
+            "scopes".to_owned(),
+            Field::Str(scopes.map_or_else(String::new, scopes_text)),
+        ));
+    }
+    out
+}
+
 /// The reply to an `agent_feed` request: the names of the agents (`names`) or one line for each
 /// access of one agent, as many as a field holds, newest last, with no byte a terminal would act
 /// on.
@@ -660,6 +1081,36 @@ mod tests {
             line.contains(&"x".repeat(4000)),
             "the full path stays in the line"
         );
+    }
+
+    #[test]
+    fn a_guard_reply_is_four_numbers_from_exactly_one_line_of_32_bytes() {
+        let mut line = Vec::new();
+        for n in [3_u64, 5, 7, 11] {
+            line.extend_from_slice(&n.to_be_bytes());
+        }
+        let good = guard_reply(&AdminReply::Summaries(vec![line.clone()]));
+        assert!(good.ok);
+        assert_eq!(
+            good.fields,
+            vec![
+                ("canaries".to_owned(), Field::Int(3)),
+                ("alerts".to_owned(), Field::Int(5)),
+                ("suppressed".to_owned(), Field::Int(7)),
+                ("programs".to_owned(), Field::Int(11)),
+            ]
+        );
+        let mut long = line.clone();
+        long.push(0);
+        for bad in [
+            AdminReply::Done,
+            AdminReply::Summaries(Vec::new()),
+            AdminReply::Summaries(vec![line[..31].to_vec()]),
+            AdminReply::Summaries(vec![long]),
+            AdminReply::Summaries(vec![line.clone(), line]),
+        ] {
+            assert!(!guard_reply(&bad).ok, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1003,6 +1454,67 @@ mod tests {
         decider.join().expect("decider");
     }
 
+    fn touch_ask() -> AdminAsk {
+        AdminAsk::GuardApi {
+            uid: 1,
+            pid: 2,
+            start_ticks: 3,
+            path: [4; 32],
+            touch: crypthix_api::admin_channel::ApiTouch::Get,
+        }
+    }
+
+    #[test]
+    fn a_touch_is_sent_without_waiting_and_a_decider_that_never_reads_costs_nothing() {
+        let link = quick_link(10_000);
+        assert!(!link.notify(&touch_ask()), "no channel: dropped");
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let started = Instant::now();
+        let mut sent = 0_usize;
+        for _ in 0..200_000 {
+            if link.notify(&touch_ask()) {
+                sent += 1;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a decider that reads nothing never makes the sender wait"
+        );
+        assert!(
+            sent > 0 && sent < 200_000,
+            "the socket fills and the rest are dropped: {sent}"
+        );
+        // The channel is whole: the decider reads every frame that was sent, each one intact,
+        // and the next call is answered as any call is.
+        for _ in 0..sent {
+            let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("a frame");
+            assert_eq!(AdminAsk::decode(&body), Ok(touch_ask()));
+        }
+        let answerer = std::thread::spawn(move || {
+            let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("the call");
+            send_frame(&theirs, &AdminReply::Done.encode().expect("done"), &[]).expect("sent");
+        });
+        assert_eq!(link.call(&AdminAsk::List { uid: 1 }), Ok(AdminReply::Done));
+        answerer.join().expect("answerer");
+    }
+
+    #[test]
+    fn a_touch_while_a_call_waits_is_dropped_at_once_and_ends_nothing() {
+        let link = std::sync::Arc::new(quick_link(2_000));
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let calling = std::sync::Arc::clone(&link);
+        let call = std::thread::spawn(move || calling.call(&AdminAsk::List { uid: 1 }));
+        let (_, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("the call arrived");
+        let started = Instant::now();
+        assert!(!link.notify(&touch_ask()), "the link is busy");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        send_frame(&theirs, &AdminReply::Done.encode().expect("done"), &[]).expect("sent");
+        assert_eq!(call.join().expect("call"), Ok(AdminReply::Done));
+        assert!(link.notify(&touch_ask()), "free again");
+    }
+
     #[test]
     fn a_reply_that_is_not_the_protocol_closes_the_channel_for_good() {
         let link = quick_link(500);
@@ -1051,6 +1563,9 @@ mod tests {
             policy: None,
             previous_policy: None,
             taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         }
         .encode()
         .expect("encodes");
@@ -1065,7 +1580,14 @@ mod tests {
         });
         let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
         let mut backlog = Vec::new();
-        assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            5,
+            &mut backlog,
+            &mut |_| {}
+        ));
         decider.join().expect("decider");
         assert_eq!(backlog, vec![summary(1)], "only the summary, as encoded");
     }
@@ -1086,6 +1608,9 @@ mod tests {
                 all: false,
                 projects: vec![vec![[tag; 32]]],
             }),
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
         }
         .encode()
         .expect("encodes")
@@ -1184,16 +1709,44 @@ mod tests {
         // A vault that was given up takes no entry.
         let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
         let mut backlog = Vec::new();
-        assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            5,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), 100, "kept, not lost");
-        assert!(!flush_denials(&link, 1, &vault, 6, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            6,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), 200);
-        assert!(!flush_denials(&link, 1, &vault, 7, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            7,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), 200, "nothing new and nothing lost");
         decider.join().expect("decider");
         backlog.resize(MAX_BACKLOG + 50, summary(9));
         link.attach(UnixStream::pair().expect("pair").0);
-        assert!(!flush_denials(&link, 1, &vault, 8, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            8,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), MAX_BACKLOG, "bounded to the newest");
     }
 
@@ -1242,5 +1795,268 @@ mod tests {
             "the oldest is the one dropped"
         );
         assert!(text.contains(&format!("{long}127")));
+    }
+
+    #[test]
+    fn a_vault_that_cannot_be_read_tells_the_decider_no_guard_settings_hash() {
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+                asked.push(AdminAsk::decode(&body).expect("an ask"));
+                send_frame(&theirs, &AdminReply::Done.encode().expect("reply"), &[]).expect("sent");
+            }
+            asked
+        });
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        push_expected(&link, 7, &vault);
+        assert_eq!(
+            decider.join().expect("decider"),
+            vec![
+                AdminAsk::Expect {
+                    uid: 7,
+                    policy: None
+                },
+                AdminAsk::GuardConfig {
+                    uid: 7,
+                    accepted: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn the_scopes_of_the_playbook_read_as_lines_of_level_and_seconds_and_nothing_else_gets_in() {
+        let line = |code: u8, key: u8, level: u8, secs: u64| {
+            let mut bytes = vec![code];
+            bytes.extend_from_slice(&[key; 32]);
+            bytes.push(level);
+            bytes.extend_from_slice(&secs.to_be_bytes());
+            bytes
+        };
+        let reply = AdminReply::Summaries(vec![
+            line(0, 0, 3, 0),
+            line(1, 0xab, 2, 90),
+            line(1, 1, 9, 0),
+            line(7, 1, 3, 0),
+            vec![1, 2, 3],
+            Vec::new(),
+        ]);
+        let text = scopes_text(&reply);
+        assert_eq!(
+            text,
+            format!("vault freeze 0\ntree {} throttle 90\n", "ab".repeat(32))
+        );
+        assert_eq!(scopes_text(&AdminReply::Done), "");
+        let many = AdminReply::Summaries(vec![line(1, 5, 3, 0); 63]);
+        let cut = scopes_text(&many);
+        assert_eq!(cut.lines().count(), MAX_SCOPE_LINES + 1);
+        assert!(cut.ends_with("and 23 more not shown\n"), "{cut}");
+        let exact = AdminReply::Summaries(vec![line(1, 5, 3, 0); MAX_SCOPE_LINES]);
+        assert_eq!(
+            scopes_text(&exact).lines().count(),
+            MAX_SCOPE_LINES,
+            "not cut"
+        );
+    }
+
+    #[test]
+    fn a_status_carries_the_scopes_only_when_the_counts_were_good() {
+        let counts = AdminReply::Summaries(vec![vec![0; 32]]);
+        let with = guard_reply_with_scopes(&counts, Some(&AdminReply::Summaries(Vec::new())));
+        assert!(with.ok);
+        assert!(with.fields.iter().any(|(k, _)| k == "scopes"));
+        let bad = guard_reply_with_scopes(&AdminReply::Done, None);
+        assert!(!bad.ok);
+    }
+
+    fn revoke_summary() -> Vec<u8> {
+        DenySummary {
+            program: [4; 32],
+            path: [6; 32],
+            operation: OP_RESPONSE_REVOKE,
+            count: 1,
+            since: 1,
+            until: 2,
+            tree: Vec::new(),
+        }
+        .encode()
+        .expect("encodes")
+    }
+
+    /// A decider that answers the flush's questions in turn and says what it was asked.
+    fn flush_with(
+        revoke_answer: AdminReply,
+        vault: &SharedVault,
+    ) -> (Vec<AdminAsk>, Vec<Vec<u8>>, bool) {
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for round in 0..4 {
+                let Ok((body, _)) = recv_frame(&theirs, MAX_ADMIN, 0) else {
+                    break;
+                };
+                asked.push(AdminAsk::decode(&body).expect("an ask"));
+                let reply = match round {
+                    0 => AdminReply::Summaries(vec![revoke_summary()]),
+                    1 => revoke_answer.clone(),
+                    _ => AdminReply::Done,
+                };
+                send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+            }
+            asked
+        });
+        let mut backlog = Vec::new();
+        let changed = flush_denials(&link, 1, vault, 5, &mut backlog, &mut |_| {});
+        drop(link);
+        (decider.join().expect("decider"), backlog, changed)
+    }
+
+    #[test]
+    fn a_revocation_the_decider_has_nothing_to_withdraw_for_is_asked_once_and_never_logged() {
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let (asked, backlog, _) = flush_with(
+            AdminReply::Refused("nothing to withdraw".to_owned()),
+            &vault,
+        );
+        assert_eq!(
+            asked,
+            vec![
+                AdminAsk::Summaries { uid: 1 },
+                AdminAsk::PrepareWithdraw {
+                    uid: 1,
+                    program: [4; 32]
+                }
+            ]
+        );
+        assert_eq!(backlog.len(), 0, "no entry says what did not happen");
+    }
+
+    #[test]
+    fn a_revocation_the_log_cannot_take_changes_no_file_and_is_not_kept_as_a_plain_entry() {
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let prepared = AdminReply::Prepared(crypthix_api::admin_channel::Prepared {
+            approver_program: [0; 32],
+            subject_program: [0; 32],
+            subject_path: [0; 32],
+            operation: 0,
+            old_policy: [1; 32],
+            new_policy: [2; 32],
+        });
+        let (asked, backlog, _) = flush_with(prepared, &vault);
+        assert_eq!(asked.len(), 2, "no expect and no commit without the log");
+        assert_eq!(backlog.len(), 0);
+    }
+
+    fn at(monotonic: u64, wall: u64) -> Clocks {
+        Clocks { monotonic, wall }
+    }
+
+    #[test]
+    fn the_loss_of_a_whole_guard_is_one_alert_entry_and_a_guard_never_whole_is_none() {
+        let mut watch = Watch::new();
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("a pin is gone".to_owned());
+        // Never whole: no loss to tell.
+        assert!(!guard_heartbeat(
+            &mut watch,
+            &down,
+            at(10, 1000),
+            &mut backlog
+        ));
+        assert!(!guard_heartbeat(
+            &mut watch,
+            &GuardView::Whole,
+            at(11, 1001),
+            &mut backlog
+        ));
+        assert_eq!(backlog.len(), 0);
+        assert!(guard_heartbeat(
+            &mut watch,
+            &down,
+            at(12, 1002),
+            &mut backlog
+        ));
+        assert_eq!(backlog.len(), 1);
+        let summary = DenySummary::decode(&backlog[0]).expect("a summary");
+        assert_eq!(summary.operation, OP_GUARD_LOST);
+        assert_eq!(
+            (summary.count, summary.since, summary.until),
+            (1, 1002, 1002),
+            "the entry names the wall time"
+        );
+        assert_eq!((summary.program, summary.path), ([0; 32], [0; 32]));
+        // Told once, not at each look.
+        for t in 3..40 {
+            assert!(!guard_heartbeat(
+                &mut watch,
+                &down,
+                at(10 + t, 1000 + t),
+                &mut backlog
+            ));
+        }
+        assert_eq!(backlog.len(), 1);
+    }
+
+    /// A guard that goes whole and down every second for five minutes is told at its first loss
+    /// and then once in each gap of 60 seconds: exactly five entries (1, 61, 121, 181, 241).
+    #[test]
+    fn a_guard_that_flaps_writes_one_entry_a_minute_at_most() {
+        let mut watch = Watch::new();
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("gone".to_owned());
+        let mut told = Vec::new();
+        for t in 0..300_u64 {
+            let view = if t % 2 == 0 { &GuardView::Whole } else { &down };
+            if guard_heartbeat(&mut watch, view, at(t, 5000 + t), &mut backlog) {
+                told.push(t);
+            }
+        }
+        assert_eq!(told, [1, 61, 121, 181, 241]);
+        assert_eq!(backlog.len(), 5);
+    }
+
+    /// Setting the wall clock back changes nothing: the gap is on the monotonic clock.
+    #[test]
+    fn a_wall_clock_set_back_does_not_silence_the_next_loss() {
+        let mut watch = Watch::new();
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("gone".to_owned());
+        guard_heartbeat(
+            &mut watch,
+            &GuardView::Whole,
+            at(0, 9_000_000),
+            &mut backlog,
+        );
+        assert!(guard_heartbeat(
+            &mut watch,
+            &down,
+            at(1, 9_000_001),
+            &mut backlog
+        ));
+        guard_heartbeat(&mut watch, &GuardView::Whole, at(2, 5), &mut backlog);
+        // 70 monotonic seconds later, with the wall clock still far behind the first entry.
+        assert!(guard_heartbeat(&mut watch, &down, at(71, 74), &mut backlog));
+        assert_eq!(backlog.len(), 2);
+    }
+
+    #[test]
+    fn a_vault_opened_while_the_guard_is_down_after_it_was_whole_tells_it_once() {
+        let mut watch = Watch::resumed(true);
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("gone".to_owned());
+        assert!(guard_heartbeat(&mut watch, &down, at(5, 100), &mut backlog));
+        assert!(!guard_heartbeat(
+            &mut watch,
+            &down,
+            at(15, 110),
+            &mut backlog
+        ));
+        assert_eq!(backlog.len(), 1);
     }
 }

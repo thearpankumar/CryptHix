@@ -448,6 +448,10 @@ pub(crate) struct Policy {
     pub(crate) gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Set while a held-open question is parked.
     pub(crate) parked: AtomicUsize,
+    /// What the mount told the policy about writes: path, offset, data, the first bytes the
+    /// file had.
+    #[allow(clippy::type_complexity, reason = "a test record")]
+    pub(crate) observed: Mutex<Vec<(Vec<u8>, u64, Vec<u8>, u8)>>,
 }
 
 impl Policy {
@@ -518,6 +522,18 @@ impl Decision for Steered {
             .find(|(p, _)| p == path)
             .map(|(_, v)| *v);
         answer.unwrap_or_else(|| self.decide(caller, path, operation))
+    }
+
+    /// The code of a start is its first byte, so a test can tell what a file started as.
+    fn format_of(&self, head: &[u8]) -> u8 {
+        head.first().copied().unwrap_or(0)
+    }
+
+    fn observe_write(&self, _: &Caller, path: &[u8], offset: u64, data: &[u8], old_format: u8) {
+        self.observed
+            .lock()
+            .unwrap()
+            .push((path.to_vec(), offset, data.to_vec(), old_format));
     }
 
     fn class_of(&self, path: &[u8]) -> PathClass {
@@ -612,5 +628,32 @@ impl Rig {
 
     pub(crate) fn attr(&self, path: &str) -> Attr {
         self.fs.getattr(&owner(), self.ino(path)).expect("getattr")
+    }
+}
+
+/// The test policy's verdicts and the real policy's classes, mapped as the daemon maps them: for
+/// the tests that look at what a copy of a secret is made as (A9).
+pub(crate) struct Real {
+    verdicts: Steered,
+    policy: crypthix_policy::rules::Policy,
+}
+
+impl Real {
+    pub(crate) fn new(verdicts: Steered, policy: crypthix_policy::rules::Policy) -> Self {
+        Self { verdicts, policy }
+    }
+}
+
+impl Decision for Real {
+    fn decide(&self, caller: &Caller, path: &[u8], operation: Operation) -> Verdict {
+        self.verdicts.decide(caller, path, operation)
+    }
+
+    fn class_of(&self, path: &[u8]) -> PathClass {
+        use crypthix_policy::rules::{NormalPath, PathClass as Class};
+        match NormalPath::parse(path).map(|p| self.policy.class_of(&p)) {
+            Ok(Class::Ordinary | Class::Uncompressed) => PathClass::Ordinary,
+            _ => PathClass::Secret,
+        }
     }
 }

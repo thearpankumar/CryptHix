@@ -12,6 +12,11 @@ inputs:
   tools:
     description: Comma-separated `tool@version` list for taiki-e/install-action.
     default: ""
+  tpm-libs:
+    description: >-
+      "true" installs what the `tpm-device` feature of crypthix-keys links on Linux (libtss2 and
+      libclang, which `--all-features` turns on); other systems build without it.
+    default: "false"
 
 runs:
   using: composite
@@ -26,6 +31,13 @@ runs:
         rustup toolchain install
         rustc --version
         cargo --version
+
+    - name: Install the TPM libraries
+      if: inputs.tpm-libs == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libtss2-dev libclang-dev pkg-config
 
     # PR runs restore master's cache but never save, so a PR cannot poison it.
     - name: Restore the build cache

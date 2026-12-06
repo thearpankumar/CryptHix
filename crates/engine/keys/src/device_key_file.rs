@@ -117,9 +117,14 @@ pub fn open_device_key_file(
     for protector in map.required(-3)?.array()? {
         let mut protector = protector?.map()?;
         let kind = protector.required(-1)?.uint()?;
+        if kind != u64::from(PROTECTOR_ROOT) {
+            // Kinds 2 and 3 (a TPM, `crate::tpm`) have a map of their own: not this opener's.
+            continue;
+        }
         let bytes: [u8; 104] = protector.required(-2)?.bytes_exact()?;
-        protector.finish()?;
-        if kind == u64::from(PROTECTOR_ROOT) && wrap.replace(bytes).is_some() {
+        // No AAD covers a key beside -1 and -2, so one is refused (the rule of the key files).
+        only_known(&protector.finish()?, &[])?;
+        if wrap.replace(bytes).is_some() {
             return Err(FormatError::Schema.into());
         }
     }
@@ -210,6 +215,12 @@ mod tests {
         assert_eq!(
             open_device_key_file(&extra, &root, &vault()).map(|_| ()),
             Err(KeysError::Format(FormatError::Schema))
+        );
+        let in_protector = crate::frame::with_protector_entry(&file, 7);
+        assert_eq!(
+            open_device_key_file(&in_protector, &root, &vault()).map(|_| ()),
+            Err(KeysError::Format(FormatError::Schema)),
+            "a key in a protector's map that no AAD covers"
         );
         let kem = crate::frame::with_extra_entry(&file, FileType::DeviceKey, 1);
         assert!(

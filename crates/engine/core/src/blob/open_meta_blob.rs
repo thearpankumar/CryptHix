@@ -114,6 +114,33 @@ mod tests {
     }
 
     #[test]
+    fn the_three_kinds_that_share_the_location_key_never_open_as_one_another() {
+        // Kinds 0x05, 0x07 and 0x08 are sealed under the same key (K_loc_e); only the kind byte
+        // of the AAD separates them (format spec 10.4, v0.53).
+        let kinds = [
+            MetaKind::Location,
+            MetaKind::Snapshot,
+            MetaKind::GcCandidate,
+        ];
+        for sealed_as in kinds {
+            let under = key(meta_context(sealed_as, 2));
+            let sealed = blob::seal_meta_blob(&under, b"node").expect("seals");
+            for opened_as in kinds {
+                let result = open(
+                    &key(meta_context(opened_as, 2)),
+                    sealed.blob_id(),
+                    sealed.sealed(),
+                );
+                if opened_as == sealed_as {
+                    assert_eq!(result, Ok(()), "{sealed_as:?} opens as itself");
+                } else {
+                    assert_eq!(result, DECRYPT, "{sealed_as:?} opened as {opened_as:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_all_zero_nonce_is_a_zero_value() {
         let key = key(meta_context(MetaKind::KeyTable, 2));
         let sealed = blob::seal_meta_blob(&key, b"node").expect("seals");

@@ -160,6 +160,75 @@ fn a_write_is_staged_and_committed_whole_when_the_file_is_flushed() {
 }
 
 #[test]
+fn a_write_is_told_to_the_policy_with_the_first_bytes_the_file_had_when_it_starts_the_file() {
+    let rig = rig();
+    rig.backend.put_file("f", b"%PDF-1.7 old content", false);
+    let fh = rig.open("f", true);
+    let who = owner();
+    let fresh: Vec<u8> = (0..600_u32).map(|i| (i * 7 % 256) as u8).collect();
+    assert_eq!(rig.fs.write(&who, fh, 0, &fresh), Ok(600));
+    assert_eq!(rig.fs.write(&who, fh, 600, &fresh), Ok(600));
+    // A write under one entropy block waits for the ones that follow it.
+    assert_eq!(rig.fs.write(&who, fh, 1200, b"tail"), Ok(4));
+    let seen = rig.policy.observed.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, b"f");
+    assert_eq!(seen[0].1, 0);
+    assert_eq!(seen[0].2, fresh);
+    assert_eq!(seen[0].3, b'%', "the code of the start before the write");
+    assert_eq!(seen[1].1, 600);
+    assert_eq!(
+        seen[1].3, b'%',
+        "the start as it was before the first change"
+    );
+    // A refused write is not told.
+    rig.policy.rule("f", &[Operation::Write], Verdict::Deny);
+    let before = rig.policy.observed.lock().unwrap().len();
+    assert_eq!(rig.fs.write(&who, fh, 0, &fresh), Err(Errno::EACCES));
+    assert_eq!(rig.policy.observed.lock().unwrap().len(), before);
+}
+
+#[test]
+fn small_writes_that_follow_one_another_are_told_as_one_run_and_a_truncation_keeps_the_old_format()
+{
+    let rig = rig();
+    rig.backend.put_file("f", b"%PDF-1.7 old content", false);
+    let who = owner();
+    let ino = rig.ino("f");
+    let opened = rig
+        .fs
+        .open(
+            &who,
+            ino,
+            OpenFlags {
+                write: true,
+                truncate: true,
+            },
+        )
+        .expect("open with truncate");
+    let fh = opened.fh;
+    // 511 bytes in pieces: nothing is told until the run reaches a block.
+    for at in 0..7_u64 {
+        assert_eq!(rig.fs.write(&who, fh, at * 73, &[7_u8; 73]), Ok(73));
+    }
+    assert!(rig.policy.observed.lock().unwrap().is_empty());
+    assert_eq!(rig.fs.write(&who, fh, 511, &[7_u8; 1]), Ok(1));
+    let seen = rig.policy.observed.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "the run reached 512 bytes");
+    assert_eq!((seen[0].1, seen[0].2.len()), (0, 512));
+    assert_eq!(
+        seen[0].3, b'%',
+        "the format the file had before it was truncated"
+    );
+    // A run that never gets there is told when the file is closed.
+    assert_eq!(rig.fs.write(&who, fh, 600, b"gap"), Ok(3));
+    rig.fs.release(fh).expect("release");
+    let seen = rig.policy.observed.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!((seen[1].1, seen[1].2.clone()), (600, b"gap".to_vec()));
+}
+
+#[test]
 fn release_commits_what_a_flush_did_not() {
     let rig = rig();
     rig.backend.put_file("f", b"abc", false);

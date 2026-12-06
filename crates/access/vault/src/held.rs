@@ -13,6 +13,7 @@ use std::time::Duration;
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
+use crypthix_crypto::key::KdfKey;
 use crypthix_keys::Credential;
 use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock};
 use crypthix_types::id::{VaultId, crockford};
@@ -74,13 +75,30 @@ pub struct HeldVault {
     pub(crate) opened: Opened,
     pub(crate) backend: LocalBackend<RealFs>,
     pub(crate) fs: RealFs,
-    dir: VaultDir,
+    pub(crate) dir: VaultDir,
     pub(crate) lock: WriterLock,
     // Set when a write landed in the store but this vault could not follow it: what it holds is
     // behind the store, so it answers nothing more (FS-81, FS-87: fail closed).
     behind: bool,
     /// What the mount's reads keep between requests.
     pub(crate) fs_cache: crate::fs::FsCache,
+    /// The incidents the log shows and the anomalies none covers (A15).
+    pub(crate) incident_index: crate::incident::Index,
+}
+
+/// The backend of the vault folder at `path`, for reading key files before the vault is open
+/// (the TPM slot says whether it has a PIN, and gives the root secret to a TPM that agrees).
+/// It takes no lock and opens nothing else.
+///
+/// # Errors
+///
+/// [`VaultError::Failed`] if the folder cannot be opened.
+pub fn key_file_backend(
+    path: &Path,
+) -> Result<impl crypthix_types::backend::Backend + use<>, VaultError> {
+    VaultDir::open(path)
+        .map(|dir| dir.backend())
+        .map_err(|e| VaultError::failed("the vault folder", &e.kind()))
 }
 
 impl HeldVault {
@@ -114,6 +132,7 @@ impl HeldVault {
             lock,
             behind: false,
             fs_cache: crate::fs::FsCache::new(),
+            incident_index: crate::incident::Index::default(),
         })
     }
 
@@ -188,9 +207,7 @@ impl HeldVault {
         )
         .inspect_err(|error| self.note(error))?;
         let seq = landed.root.root_seq().get();
-        self.opened.root = landed.root;
-        self.opened.state = Some(landed.state);
-        self.opened.log_tail = landed.log_tail;
+        flow::advance(&mut self.opened, landed);
         Ok(seq)
     }
 
@@ -224,9 +241,7 @@ impl HeldVault {
         )
         .inspect_err(|error| self.note(error))?;
         let seq = landed.root.root_seq().get();
-        self.opened.root = landed.root;
-        self.opened.state = Some(landed.state);
-        self.opened.log_tail = landed.log_tail;
+        flow::advance(&mut self.opened, landed);
         Ok(seq)
     }
 
@@ -316,6 +331,30 @@ impl HeldVault {
         crate::log::latest_policy(&self.backend, &self.opened)
     }
 
+    /// The hash of the accepted `guard.toml` the log names (A8), after a check of the whole
+    /// chain: `None` when it was never changed, `Some(None)` when the newest change went back to
+    /// the defaults.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn latest_guard_settings(&self) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_guard_settings(&self.backend, &self.opened)
+    }
+
+    /// The hash of the list of notice destinations the newest approval of action 20 names (M-163):
+    /// `Some(Some(hash))` for a list, `Some(None)` when the newest says there is none, `None`
+    /// when the log never named one.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn latest_notify_settings(&self) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_notify_settings(&self.backend, &self.opened)
+    }
+
     /// The tainted projects the log names (M-24), after a check of the whole chain.
     ///
     /// # Errors
@@ -342,6 +381,37 @@ impl HeldVault {
             &Trust::Strict,
         )
         .map(|_| ())
+    }
+
+    /// Runs `f` with the vault's backend and what the unlock opened: the key files of the TPM slot
+    /// (O3) are read and written there, and they are not part of any root, so they need no commit.
+    pub fn with_key_files<R>(
+        &self,
+        f: impl FnOnce(&dyn crypthix_types::backend::Backend, &crypthix_keys::Unlocked) -> R,
+    ) -> R {
+        f(&self.backend, &self.opened.ctx.unlocked)
+    }
+
+    /// Lends the root key and the vault's ID to `derive` and returns what it makes. The key
+    /// holder derives each destination's keys for the notifier this way (M-164): the root key
+    /// is a key type that is never copied out as bytes, and only a derived key leaves.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] when the vault is behind the store or the root key cannot be made.
+    pub fn with_root_key<R>(
+        &self,
+        derive: impl FnOnce(&KdfKey, &VaultId) -> R,
+    ) -> Result<R, VaultError> {
+        self.check_current()?;
+        let root = self
+            .opened
+            .ctx
+            .unlocked
+            .root
+            .root_key(&self.opened.ctx.vault_id)
+            .map_err(|error| VaultError::failed("root key", &error))?;
+        Ok(derive(&root, &self.opened.ctx.vault_id))
     }
 
     /// The folder of the vault.

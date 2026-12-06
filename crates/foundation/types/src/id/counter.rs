@@ -154,6 +154,12 @@ counter!(
     NonZeroU64
 );
 counter!(
+    /// The number of a snapshot: from 1, never reused (format spec 14.1, v0.53).
+    SnapshotSeq,
+    u64,
+    NonZeroU64
+);
+counter!(
     /// The sequence number of a queue job, per sender (format spec section 16).
     JobSeq,
     u64,
