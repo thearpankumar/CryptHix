@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| Status | Format 0, draft v0.65 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, the storage tables, references and their trees of section 10.5 in `crypthix-core`, and generated vectors for TV-10, TV-11, TV-12 (k = 1), TV-13 and TV-21 (the path rules, the leaf entries, the index nodes and trees and the entry against its manifest), with the path index tree, its entries, lookups, listings and walks in `crypthix-core`, and the signed vault root (verified, opened and written in the order of FS-79) in `crypthix-core` with its fuzz target, and the whole write and read path over a backend with the read-after-write check of FS-88 and the writer's rules of FS-96, and the keyed split rule of FS-95 that keeps a change local, with the nodes of a commit sharing packs (the short located ref of FS-58). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
+| Status | Format 0, draft v0.66 after two rounds of persona review; preamble and CBOR implemented in `crypthix-types`, the primitives, label registry and CX-AEAD in `crypthix-crypto`, chunking, compression, padding and data and meta blobs in `crypthix-core`, with generated vectors and fuzz targets; packs, k = 1 shards, manifests with their Merkle root and the path rules in `crypthix-core`, with fuzz targets, the storage tables, references and their trees of section 10.5 in `crypthix-core`, and generated vectors for TV-10, TV-11, TV-12 (k = 1), TV-13 and TV-21 (the path rules, the leaf entries, the index nodes and trees and the entry against its manifest), with the path index tree, its entries, lookups, listings and walks in `crypthix-core`, and the signed vault root (verified, opened and written in the order of FS-79) in `crypthix-core` with its fuzz target, and the whole write and read path over a backend with the read-after-write check of FS-88 and the writer's rules of FS-96, and the keyed split rule of FS-95 that keeps a change local, with the nodes of a commit sharing packs (the short located ref of FS-58). No compatibility promise (see [FS-24](#6-versioning-and-no-downgrade)) |
 | Owner | Arpan ([@thearpankumar](https://github.com/thearpankumar)) |
 | Date | 2026-10-29 |
 | Format / suite | Format version `0x0000`, suite `0x0001` |
@@ -500,7 +500,7 @@ flowchart TB
 | `K_keyring_g` | `RK` | — | `kdf/keyring-wrap` | `vault_id ‖ u32be(g)` |
 | `K_vsign` | `RK` | — | `kdf/vault-sign-wrap` | `vault_id` |
 | `K_devwrap` | `RK` | — | `kdf/device-key-wrap` | `vault_id ‖ device_id` |
-| `K_tpmsign` | `RK` | — | `kdf/tpm-signer` | `vault_id ‖ slot_id` (P3) |
+| `K_tpmsign` | `RK` | — | `kdf/tpm-signer` | `vault_id ‖ slot_id` (a TPM slot) or `vault_id ‖ device_id` (a TPM protector); its P-256 scalar is the 32 bytes, refused if not in `1..n-1` (v0.66) |
 | `K_state` | `RK` | — | `kdf/device-state` | `vault_id ‖ device_id` |
 | `K_queue` | `RK` | — | `kdf/queue-mac` | `vault_id ‖ device_id` |
 | `K_cfg` | `RK` | — | `kdf/config-seal` | `vault_id` |
@@ -553,13 +553,13 @@ Key files are small CBOR files. Their clear fields are covered by the AAD of the
 | -6 | `share_count` | uint | 1 | C | P1 | n; 2 in P1 |
 | -7 | `kdf` | map | ~45 | C | P1 | Passphrase slots only |
 | -8 | `wrap` | bstr | 106 | E | P1 | `Seal` of the 34-byte share plaintext ([9.2](#92-share-plaintext-and-recovery-text)) |
-| -9 | `tpm` | map | var | C | *Reserved P3* | TPM2 public area, policy digest, NV index |
+| -9 | `tpm` | map | var | C | P3 (v0.66) | Slots of kind 3 only: the sealed object, the policy signer and its signed PCR policies ([below](#tpm-slots-v066)) |
 
 | `slot_kind` | Meaning | Phase |
 | --- | --- | --- |
 | 1 | Passphrase (Argon2id) | P1 |
 | 2 | Recovery share. Never stored; the code exists so recovery text can name its kind | P1 |
-| 3 | TPM 2.0 sealed share, salted session, PIN (M-19) | *Reserved P3* |
+| 3 | TPM 2.0 sealed share, salted session, PIN (M-19) | P3 (v0.66) |
 | 4 | Device share, wrapped to another device's X-Wing key | *Reserved P4* |
 | 5 | KMS share (E15) | *Reserved P5* |
 
@@ -573,7 +573,7 @@ share-slot = {
   -6 => 1..16,                  ; share_count n
   ? -7 => kdf-params,           ; passphrase slots
   -8 => bstr .size 106,         ; CX-AEAD wrap
-  ? -9 => { * int => any },     ; TPM, reserved P3
+  ? -9 => tpm-map,              ; slots of kind 3 (v0.66)
   * uint => any,                ; unknown non-critical keys (FS-20)
 }
 
@@ -595,7 +595,7 @@ aad = u8 len ‖ "crypthix/v0/aad/share-slot" ‖ fmt ‖ suite ‖ vault_id[16]
       ‖ u8 t ‖ u8 n ‖ H(hash/aad-part, canonical CBOR of the slot map without key -8)
 ```
 
-**FS-40.** The wrap AAD MUST cover every clear field of the slot, including the whole KDF block and any unknown keys. Changing any KDF parameter, the salt, the threshold or the set ID makes the wrap fail to open (`Commitment`; M-10, T-26).
+**FS-40.** The wrap AAD MUST cover every clear field of the slot, including the whole KDF block, the whole `tpm` map and any unknown keys. Changing any KDF parameter, the salt, the threshold or the set ID makes the wrap fail to open (`Commitment`; M-10, T-26).
 
 **FS-41.** Argon2id parameters are checked **before** the KDF runs:
 
@@ -607,6 +607,32 @@ aad = u8 len ‖ "crypthix/v0/aad/share-slot" ‖ fmt ‖ suite ‖ vault_id[16]
 | `m_cost × t_cost` | — | 16,777,216 KiB·passes (16 GiB·passes) |
 
 **Passphrase normalization (v0.31).** The passphrase is normalized to Unicode NFKC before it is given to Argon2id, by both the writer and the reader of a slot: nothing else is done to it (no trimming, no case folding, no length rule), so the same typed passphrase opens the slot on any keyboard and system, whichever way accents or width forms compose (`e` and a combining acute, the ligature `ﬁ`, full-width letters). NFKC is the form NIST SP 800-63B names for memorized secrets, and it folds compatibility variants that NFC leaves apart, which is the safer reading of a typed secret. The Argon2id test vectors (TV-08) give raw bytes and do not normalize. A passphrase that holds an unassigned code point is normalized with the table of the Unicode version of the implementation; a later table that changes a form is a format change, because the passphrase would no longer open its slot. The floor stops a tampered file from weakening the KDF; the ceilings stop it from hanging the daemon (age caps scrypt for the same reason). Writers take KDF parameters from local calibration, rounded to one of four presets, never from an existing slot. A device records the parameters of each slot it has opened and refuses higher ones without user confirmation, so a backend cannot make every unlock slow. `init` calibrates to at least 1 second on the device and refuses a passphrase below a minimum strength estimate unless the user takes a generated one. **Reading (v0.32).** The four presets are 256 MiB with 3 passes and 1 lane, 512 MiB with 3 and 2, 1 GiB with 3 and 4, and 1 GiB with 5 and 4 (inside the floors and ceilings); `init` takes the cheapest whose derivation takes at least one second here (the dearest if none does), measured with a fixed passphrase and a fresh salt. A reader refuses to try more than 16 slot files, 256 keyring files and 1,024 epoch files (`Limit`, before any KDF runs), checks a slot's name and parameters before running it, and refuses a slot whose parameters are above those the device recorded for that slot (`opened_before`, from `slot_params` of the device state, 14.2) unless the user confirms; a slot with no record runs at any parameters inside the ceilings, which is the most a hostile backend can make one unlock cost, once for each of at most 16 slots, until the local storage item keeps the record. TV-08 pins the floors, ceilings and the binding of every clear field.
+
+#### TPM slots (v0.66)
+
+A slot of kind 3 has no `kdf` block and has the `tpm` map at key -9. The TPM holds a random 32-byte key `K` in a sealed object; `wrap` is the `Seal` of the 34-byte share plaintext under `K`, with the AAD above and `slot_kind` 3, so the hash at its end covers the clear map without key -8, the `tpm` map included (FS-40). The share, the root secret and the root key never enter the TPM: only `K` does, and `K` is made and kept in protected memory and goes to the TPM and back only inside the encrypted parameter of a salted session (FS-97).
+
+```cddl
+tpm-map = {
+  -1 => bstr .size (1..256),    ; TPMT_PUBLIC of the sealed object
+  -2 => bstr .size (1..256),    ; its private part, wrapped by the TPM's storage key
+  -3 => bstr .size 64,          ; signer public point x ‖ y (P-256), not zero
+  -4 => bstr .size 16,          ; policyRef: the slot_id (a device protector: the device_id), not zero
+  -5 => [1*8 uint .lt 24],      ; PCRs of the SHA-256 bank, strictly ascending
+  -6 => bool,                   ; the object's authValue is a PIN (M-19)
+  -7 => [0*8 signed-policy],    ; the boot states the signer approved
+  * uint => any,                ; unknown non-critical keys (FS-20)
+}
+
+signed-policy = {
+  -1 => bstr .size 32,          ; the PolicyPCR digest of the boot state
+  -2 => bstr .size 64,          ; ECDSA P-256 r ‖ s over H(digest ‖ policyRef)
+}
+```
+
+The rule for this part is FS-97, which follows FS-96 (v0.66).
+
+The rule for this part is FS-98, which follows FS-96 (v0.66).
 
 ### 9.2 Share plaintext and recovery text
 
@@ -660,16 +686,18 @@ AAD of `wrap`: `aad/epoch ‖ fmt ‖ suite ‖ vault_id ‖ u32be(epoch) ‖ u3
 | --- | --- | --- | --- | --- |
 | -1 | `device_id` | 16 | C | P1 |
 | -2 | `sig_pk` | 32 | C | P1 |
-| -3 | `protectors`: array of `{-1: kind, -2: wrap}` | var | E | P1 |
+| -3 | `protectors`: array of `{-1: kind, -2: wrap}`, and for kinds 2 and 3 `{-1: kind, -2: wrap, -3: tpm}` | var | E | P1 |
 | 1 | `kem_pk` | 1216 | C | *Reserved P4* |
 
-Each wrap holds the Ed25519 seed (and from P4 the X-Wing seed), with AAD `aad/device-key ‖ fmt ‖ suite ‖ vault_id ‖ device_id ‖ u8 kind`.
+Each wrap holds the Ed25519 seed (and from P4 the X-Wing seed), with AAD `aad/device-key ‖ fmt ‖ suite ‖ vault_id ‖ device_id ‖ u8 kind`; for kinds 2 and 3 the AAD ends with `H(hash/aad-part, canonical CBOR of the protector's tpm map)`, so the map is covered as a slot's is (v0.66).
 
 | Protector kind | Wrapping key | Phase |
 | --- | --- | --- |
 | 1 | `K_devwrap` from the root | P1 |
-| 2 | TPM 2.0 sealed, salted session | *Reserved P3* |
-| 3 | TPM 2.0 sealed with a PIN and dictionary-attack lockout (M-19) | *Reserved P3* |
+| 2 | TPM 2.0 sealed, salted session: `K` under the signed PCR policy of FS-98 | P3 (v0.66) |
+| 3 | TPM 2.0 sealed with a PIN and dictionary-attack lockout (M-19): as 2, with `PolicyAuthValue` and the PIN as the object's `authValue` | P3 (v0.66) |
+
+The rule for this part is FS-99, which follows FS-96 (v0.66).
 
 **FS-49.** *Reserved P4.* A device whose certificate has `receive-kek` MUST hold its key under protector 3, so a stolen disk or one extracted share does not open current data without the PIN (M-14, T-32). With protector 1, a device key is no stronger than the root, which keeps the threshold intact.
 
@@ -1493,6 +1521,12 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 9. *What an edit needs (part 7d2).* A node start carries no state of its own, but a natural cut looks back up to 15 items: the count since the last candidate is 0 at the start of a node whose predecessor ended in a natural cut (that item is a candidate) and at the start of the level, and otherwise it must be recomputed from the keys of the 15 items before the start. To rebuild a changed region, start at such a node start before the first changed item; and the new boundaries agree with the old ones again from the first node start that both trees have and that lies at least 16 items after the last changed item: from there on every node is the same node. The test `locality_tests` in `crypthix-core` computes that point from two built trees and checks it. *The edit as implemented (part 7d2, `crypthix_core::tree::edit`, no format change).* An edit works one level at a time from the leaves up; the changes of a level (old nodes removed, new nodes added, by first key) are the changes of the level above. For the changes of a level it (a) finds the node that holds the first change, and goes back while the node before it does not end in a natural cut that the node alone proves (its last item is a candidate and at least 16 items have passed since the candidate before it, or the node has no other candidate and at least 16 items): at the start of such a run the count since the last candidate is 0, as at the start of a level, and a node that ended by a forced cut depends on the next item and so is never a start; (b) cuts again from there with the one rule of this item, applying the changes in key order; (c) ends before the first old node start where all of these hold: something changed, at least 16 items have passed since the last change (so the count since the last candidate is the same in both trees: it counts to the minimum and stops), no change is pending before the node, the new tree has a cut there (its open node is empty, closed by a natural cut, or the node's first item would not fit it) and the next change's own run starts after the node; every node from there to the next run is the same node and is kept by its reference. A new node that equals an old node of the run (the same items) is kept too and never stored again. Two cases need the whole level: a level that the edit covers from its first node to its last has all its nodes in the edit's hands (its count of nodes is known, and one node is the root), and a level that would be one node with one child is not a level of the tree: the child, an old node, is the root (a root has at least two children, item 5; if that node also has one child the next one down is the root, read from the old tree). A whole level that is one old node that came out the same is the old root only at the old root's level (reference, level and count the same: nothing changed); below it the levels above it are gone and that node is the new root, with the same rule for a node that has one child, so a tree that shrinks to a kept leaf or inner node, by one level or by several at once, is that node. The outcome of an edit is *unchanged* only if the new tree is the old tree: the same root reference, level and count. A level above the old root has no old nodes, so it is made of the whole new level below, kept nodes included. A tree with no entries is one empty leaf. A change that changes nothing (a removal of a key the tree does not hold, an entry equal byte for byte to the one there) is found before any region starts, from the verified leaf that would hold the key, and dropped, so it costs the nodes of its own path and never makes a region read to the end of its level; an edit of changes of that kind alone returns the old root and writes nothing. An edit that meets a node below its root that names another epoch than the active one (a re-seal part way, FS-90) rebuilds the whole tree through the rule instead of failing, and so does one whose root names another epoch; the nodes it stored before it met the node belong to no tree: the writer records them exactly (those stored since the edit began, which are the attempt's and no others) and leaves them out of the nodes its final check expects and out of the location entries of the commit, so they are blobs in packs that no root names, until garbage collection. An edit keeps a node only if its reference names the active epoch (the `-3` of a `ref`) and the reader checked its level, first key and count against its verified parent; a tree whose root names another epoch is rebuilt whole (item 6), and so is a tree with a node of another epoch below a root of the active one (above). A node whose pack holds a shard that the root's garbage-collection candidates list (read in the commit, FS-91) is not kept either, and a tree in which an edit would keep one is built whole again.
 
 **FS-96.** Writer rules for parents, files and directories. They bind a writer; no reader checks them, no vector pins them and no byte of any structure changes.
+
+**FS-97.** *TPM slot (v0.66, M-19, T-27, T-51).* The object is a keyed-hash data object, `fixedTPM` and `fixedParent`, with no `userWithAuth` and not `noDA`, under the storage primary the TPM derives from its owner seed, and its `authPolicy` is `PolicyAuthorize` for the signer's `Name` and `policyRef`, then `PolicyAuthValue` when `-6` is true. `Create` runs in a salted HMAC session with the `decrypt` attribute, so `K` and the PIN travel encrypted; `Unseal` runs in a salted policy session with the `encrypt` attribute, so the answer travels encrypted. A writer MUST NOT pass a session nonce of its own, and MUST open the slot once, on the boot it was written in, before it reports it written: a slot that does not open is not a slot (T-51). Enrolment is refused until the recovery text has been typed back and matches the root secret (M-16). A reader MUST refuse a `-5` that is not 1 to 8 PCRs strictly ascending below 24, a zero signer or reference, a list of more than 8 signed policies and parts over 256 bytes, in the order of FS-93, before it calls the TPM.
+
+**FS-98.** *Signed PCR policy (v0.66, M-19, T-29).* The chip checks the boot state, not the file: a reader reads the PCRs, works out `d = H(0^32 ‖ 0x0000017F ‖ TPML_PCR_SELECTION ‖ H(PCR values in order))` (`PolicyPCR`; one `TPMS_PCR_SELECTION` of the SHA-256 bank with a 3-byte map), finds the signed policy whose digest is `d` (none: `NoSignedPolicy`, and the TPM is not asked), has the TPM verify the signature over `H(d ‖ policyRef)` with the signer's public key loaded as an external key (`VerifySignature`), and runs `PolicyPCR`, `PolicyAuthorize` and, with a PIN, `PolicyAuthValue` in that order. The signer's `Name` is `0x000B ‖ H(TPMT_PUBLIC)` of an ECC P-256 key with ECDSA and SHA-256 and the `sign` attribute only (attributes `0x00040000`); the policy digest of the object is `H(H(0^32 ‖ 0x0000016A ‖ Name) ‖ policyRef)`, then `H(that ‖ 0x0000016B)` for a PIN. The signer's private key is `K_tpmsign` (FS-38), derived from the root key and never stored, so a signed list is made only while the vault is unlocked: a kernel or firmware update re-signs (`reseal`) the digests of the boot states it will give next, and the slot is written again with them and the current one, dropping every older state (T-29). A signer other than the sealed one, another `policyRef`, or a signature for another digest fails in the TPM (`PolicyFailed`), whatever the file says. TV-26 pins the digests.
+
+**FS-99.** *TPM protectors (v0.66, M-14, M-19).* A protector of kind 2 or 3 is made as a TPM slot is (FS-97, FS-98) with `policyRef` the `device_id` and `K_tpmsign` derived for it (FS-38); its wrap is the `Seal` of the seed under `K` with the AAD above. A file has at most one TPM protector and the kind agrees with the map's PIN flag (`Binding`). The PIN is the object's `authValue`, `H("crypthix/v0/tpm-pin" ‖ vault_id ‖ NFKC(PIN))`, of at least 6 characters, checked by the TPM, which counts wrong values and locks out (`LockedOut`) whatever the host does; the root opener of a device key file (kind 1) skips protectors 2 and 3, and a file with only those is `MissingKey` to it.
 1. *Parents.* If the path index holds an entry at `a/b/c`, it MUST hold an entry of kind directory at every proper ancestor of that path, `a/b` and `a`. The vault root has no entry. A directory entry is made with the first entry below it; a writer that is given a path whose parents are missing writes them (`mkdir -p`).
 2. *Files and links.* An entry of kind file or symlink MUST NOT have an entry below it. With rule 1 this is the one rule: every ancestor is a directory.
 3. *Removal.* A directory entry is removed only in a change that removes every entry below it, so removing a directory with contents is the removal of all its entries at once, and a directory with entries below it and no entry of its own is never written.
@@ -1532,6 +1566,7 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | TV-23 | Snapshots (v0.53): the signed record (every check of its opening, in the order of FS-93), a node of the snapshot tree (kind 0x07) and the count a root names for it | FS-13, FS-21, FS-58, FS-92, FS-93 | P3 |
 | TV-24 | Snapshot lock (v0.56): the map under key 6 of a root's sealed part, with its pending changes, holds and tick counter, each rule broken once and the order of the rules when two are broken (v0.57) | FS-03, FS-04, FS-08, FS-09, FS-11, FS-20, FS-93 | P3 |
 | TV-25 | Canary set (v0.59), guard state (v0.60) and restore record (v0.63) and incident record (v0.63): the details of a kind 8 entry of subtype 2, `{-1 2, -2 [path hashes]}`, and of subtype 3, `{-1 3, -2 start, -3 [exception hashes]}`, at 0, 1, 2 and 32 hashes and one more, out of order, repeated, of the wrong size or type, of another subtype, with a key missing, an unknown critical or ordinary key, keys out of order, a longer head than needed, an indefinite list and a byte after the map; and of a kind 11 entry, an incident opened or closed (a trigger or record kind not named, a number of 0 (including no alert counted, no first anomaly and a pinned snapshot of 0), an offender of the wrong size, presence none or 3, an action set of 16, 16 and 17 entries, entries out of order, repeated or not after the incident, an unknown critical or ordinary key, keys out of order, a longer head than needed, an indefinite list and a byte after the map); and of a kind 12 entry, the same bounds for its flagged hashes (32, 33, out of order, repeated, more listed than the count), a snapshot, scope or presence out of range, a pinned snapshot of 0, an offender or a hash of the wrong size, a key missing, an unknown critical or ordinary key, keys out of order, a longer head than needed, an indefinite list and a byte after the map | FS-08, FS-10, FS-11, FS-20, FS-84, FS-93 | P3 |
+| TV-26 | TPM sealing (v0.66): a TPM share slot (kind 3, the `tpm` map at key -9) and a device key file with a TPM protector (kind 2 or 3, the map at key -3 of the protector), each read and each rule broken once (31 and 11 cases): 1 to 8 PCRs, strictly ascending and below 24; a signer or reference of zeros; at most 8 signed policies and parts of 256 bytes, one more of each refused; a missing key; a kdf block on a TPM slot; kind 1 with a map; a threshold of 2; an unknown critical key; a byte after the body; a body one byte short; two TPM protectors; none; a kind that disagrees with the PIN flag; a device key of small order. Two further groups pin the `PolicyPCR` digest of 6 selections and 4 refused (10 cases) and the signer's `Name`, the `PolicyAuthorize` policy digest, with and without `PolicyAuthValue`, and the signed hash (5 cases), written by the generator from the TPM specification and checked against swtpm's own digests in the TPM test | FS-38, FS-40, FS-97–FS-99 |
 
 ### 20.4 Negative matrix
 
@@ -1634,6 +1669,8 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | A canary set with keys out of order, a subtype in two bytes or a list of indefinite length; an unknown critical key; a byte after it; an unknown ordinary key is `Ok` | TV-25 | `NonCanonical`, `UnknownCritical`, `TrailingBytes`, `Ok` | FS-08, FS-20, M-110 |
 | A guard state of 33 hashes (refused at the 33rd), of 32 (`Ok`), out of order, repeated, of 31 bytes, with a start of 0 or text, of subtype 2, with the start or the list missing | TV-25 | `Limit`, `Ok`, `Schema` | FS-10, FS-11, FS-93, M-117, M-118 |
 | A guard state with keys out of order, a subtype in two bytes, an unknown critical key, a byte after it; an unknown ordinary key is `Ok` | TV-25 | `NonCanonical`, `UnknownCritical`, `TrailingBytes`, `Ok` | FS-08, FS-20, M-117 |
+| A TPM slot with 0, 9 or unordered PCRs, a PCR of 24, a signer or reference of zeros, nine signed policies, a 257-byte part, a missing key, a kdf block, kind 1, a threshold of 2 or above the count, or an unknown critical key; a byte after the body or one byte short | TV-26 | `Schema`, `ZeroValue`, `Limit`, `Feature`, `UnknownCritical`, `TrailingBytes`, `Truncated` | FS-40, FS-97 |
+| A device key file with no TPM protector, with two, with a kind that disagrees with the map's PIN flag, or a device key of small order | TV-26 | `MissingKey`, `Schema`, `Binding`, `WeakKey` | FS-14, FS-99 |
 | An incident open record (kind 11) with both snapshots, with neither, and by alerts; one with a trigger or a record kind that is not named, a first anomaly, an alert count, a clean or a pinned snapshot of 0, a key missing (the first anomaly or the alert count), an offender of 31 bytes or text | TV-25 (`IncidentRecord`) | `Ok`, `Schema` | FS-84, FS-93, A15, M-49 |
 | An incident close record with no action, one action and the most (16 entries); one with 17 entries, entries out of order, repeated or not after the incident, an incident of 0, presence none or 3, an action set of 16 | TV-25 (`IncidentRecord`) | `Ok`, `Limit`, `Schema` | FS-11, FS-84, A15 |
 | An incident record with keys out of order, a record kind in two bytes, a list of indefinite length, an unknown critical key, a byte after it; an unknown ordinary key is `Ok` | TV-25 (`IncidentRecord`) | `NonCanonical`, `UnknownCritical`, `TrailingBytes`, `Ok` | FS-08, FS-20 |
@@ -1693,6 +1730,7 @@ Files are modelled on [Wycheproof](https://github.com/C2SP/wycheproof) (`testGro
 | M-10 Argon2id floor and authenticated parameters | FS-40, FS-41 | TV-08 |
 | M-12 Event envelope | FS-86 | TV-18 |
 | M-14 Per-device keys | FS-37, FS-49, FS-75–FS-77 | TV-14 |
+| M-19 TPM sealing with a signed PCR policy | FS-38, FS-40, FS-97–FS-99 | TV-26 |
 | M-18 Verifiable, versioned shares | FS-42–FS-45 | TV-16 |
 | M-33 No downgrade | FS-05, FS-12, FS-13, FS-16–FS-19 | TV-01, TV-02, TV-15, TV-17 |
 | M-34 Retirable epoch keys | FS-33, FS-39, FS-47 | TV-09 |
@@ -1796,6 +1834,7 @@ All three are tracked in [threat-model section 14](threat-model.md#14-open-quest
 
 | Version | Date | Change |
 | --- | --- | --- |
+| v0.66 | 2026-12-06 | From TPM sealing (O3, part 1): the slot kind 3 and the device protector kinds 2 and 3, reserved until now, are defined, and **no byte of any other file changed**. A TPM slot has the `tpm` map at key -9 and no `kdf` block: the TPM holds a random 32-byte `K` in a sealed object under a `PolicyAuthorize` policy for a P-256 signer (`K_tpmsign`, FS-38, derived from the root key and never stored; its context is `vault_id ‖ slot_id`, or `vault_id ‖ device_id` for a protector), and `wrap` is the usual 106-byte `Seal` of the share under `K` with the AAD of FS-40, which now covers the `tpm` map; a boot state is approved by an ECDSA signature over `H(PolicyPCR digest ‖ policyRef)` that the TPM verifies itself (FS-98); the PIN is the object's `authValue` and the chip's dictionary-attack counter does the counting; enrolment needs the recovery text typed back; the writer opens what it wrote before it says it wrote it (FS-97, FS-99). The device key file's protector map gains key -3 (`tpm`), whose hash ends the wrap's AAD for kinds 2 and 3. New: TV-26 (31 slot cases, 11 protector cases, 10 PCR digests, 5 policy digests) with fuzz seeds for `slot_parse` and `key_file_open`; the label `tpm-signer` and TV-04's derived key (v0.65 of the labels, same row). FS-97, FS-98, FS-99 added; FS-49 and T-32 unchanged |
 | v0.64 | 2026-12-06 | From the review of the incident workflow (A15): **no byte of any envelope, segment, root or key file changed** and no stored object was added; the reader of kind 11 now refuses an open record whose alert count is 0 (`Schema`), since an incident is opened by a freeze or by at least one counted anomaly and a record that names none is not one the key holder writes; TV-25's fourth group grows from 27 to 31 cases (no alert counted, a pinned snapshot of 0, no first anomaly and no alert count), and the admin-details fuzz target checks the count; the rule of the writer is the same as the reader's, and the one-time reading of a v0.63 record with 0 alerts is moot because nothing wrote one |
 | v0.63 | 2026-12-06 | From the ransomware rollback item (U3): **no byte of any envelope, segment, root or key file changed** and no stored object was added; the log's kind 12 (Restore), already named in the entry table, gains its details (the snapshot, the scope, presence, the counts, at most 32 hashes of paths flagged for review, the offender and the pinned snapshot), written in the same commit as the restore, in the ordinary quota, with the reader's refusals stated; the admin-details fuzz target reads them and the generator writes eleven seeds of them, and TV-25 gains a third group of 24 cases for them (the vectors are written from this text alone, with the generator's own CBOR writer); the review of the build changed no byte; and from the incident workflow (A15), the log's kind 11 (Incident), already named in the entry table, gains its details (an open record with the trigger, the offender, the first anomaly, the alert count and the clean and pinned snapshots, and a close record with the incident, presence, the set of actions and at most 16 entries that show them), with the reader's refusals stated, the admin-details fuzz target reads them with eight generator seeds, and TV-25 gains a fourth group of 27 cases for them |
 | v0.59 | 2026-12-06 | From the guard signal pipeline item (A6): **no byte of any envelope, segment, root or key file changed**; kind 8 (GuardAlert) gains a second shape, the set of canaries `{-1 2, -2 [path hashes]}` (at most 32 strictly increasing hashes, a reader that meets another count or order rejects it), and the deny summary's operation gains 10, 11 and 12 (a read of a canary, a change of one, the use of a honey key); the canary seed `K_canary` (label `kdf/canary-seed`, FS-38) is used for the first time, through one HKDF-Expand stream. **Vectors:** TV-25 (22 cases, written by the generator with its own CBOR writer) covers the set's details; the admin details target reads the new set and the generator's seeds hold sets of 0, 2, 32, 33 and unsorted hashes, and the log crate checks the set and the operations in its own tests; the text of the decoy stream's contexts was corrected (it describes what the planner does, not a per-decoy index) |

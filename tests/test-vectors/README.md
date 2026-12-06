@@ -4,7 +4,7 @@ Layout and file schema are defined in [format spec section 20](../../docs/format
 
 | Path | Contents |
 | --- | --- |
-| `crypthix/v0/tv-<NN>-<name>.json` | CryptHix format vectors, one file per set (TV-01 to TV-25) |
+| `crypthix/v0/tv-<NN>-<name>.json` | CryptHix format vectors, one file per set (TV-01 to TV-26) |
 | `schema/vector-file.schema.json` | JSON Schema (draft 2020-12) every vector file must match |
 | `gen/` | `crypthix-vector-gen`, which writes every file under `crypthix/` byte for byte |
 | `external/<source>/` | Vendored vectors from other projects, unchanged, each with `SOURCE` and `LICENSE` |
@@ -37,6 +37,7 @@ Each file follows the Wycheproof shape: `testGroups` of `tests`, each with a `tc
 | TV-23 snapshots: the signed record (every check of its opening in the order of FS-93), a node of the snapshot tree and the count a root names for it | `crates/engine/snapshot/tests/tv23.rs` (`SnapshotRecord`), `crates/engine/core/tests/tv23.rs` (`SnapshotNode`, `SnapshotSet`) | Generated, deterministic; the record files built by `gen/src/tv23.rs` with the generator's own CBOR writer, preamble and FS-13 signature input (Ed25519 from `ed25519-dalek`); a node of 4,096 or 4,097 entries is the pattern `snapshot-sequence` that the runner builds |
 | TV-24 snapshot lock: the map under key 6 of a root's sealed part, with its pending changes, holds and tick counter, each rule of the bounds, the order, the zero values, the shape and the canonical form broken once, and the order of the rules when two are broken | `crates/foundation/types/tests/vectors.rs` (`tv24_snapshot_lock`) | Generated, deterministic; the maps built by `gen/src/tv24.rs` with the generator's own CBOR writer |
 | TV-25 canary set and guard state: the details of a kind 8 entry of subtype 2, `{-1 2, -2 [path hashes]}`, and of subtype 3, `{-1 3, -2 learning start, -3 [exception hashes]}`, with the cap, order, shape and canonical form of each broken once (22 and 20 cases) | `crates/engine/log/tests/tv25.rs` (`tv25_canary_set`) | Generated, deterministic; the CBOR built by `gen/src/tv25.rs` with the generator's own writer |
+| TV-26 TPM sealing: a TPM share slot (kind 3, `tpm` map at key -9) and a device key file with a TPM protector (kind 2 or 3, the map at key -3), each rule broken once (31 and 11 cases), the `PolicyPCR` digest of a PCR selection (10 cases) and the signer's Name, the `PolicyAuthorize` policy digest and the signed hash (5 cases) | `crates/engine/keys/tests/tv26.rs` (needs the `tpm` feature) | Generated, deterministic; the CBOR and the digests built by `gen/src/tv26.rs` with the generator's own writer and SHA-256; the digests are also compared with a software TPM's in the `#[ignore]`d TPM tests |
 
 ## Changing a vector
 
