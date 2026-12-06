@@ -3,7 +3,7 @@
 #
 # - `deep`: 20 minutes of fuzzing per target, property tests at 4096 cases in release mode,
 #   Miri, the nightly `compile_fail` doctests, fresh advisories, macOS, Windows, Linux arm64
-#   and i686, the kernel test and coverage;
+#   and i686, the kernel test, the software-TPM tests of the TPM slot and coverage;
 # - `full`: a full mutation run, a full-history secret scan and a runner capability probe;
 # - `all`: both.
 #
@@ -337,6 +337,29 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/kernel-test.yml
+
+  # The tests of the TPM slot against a software TPM (swtpm, over libtpms): the policy, the salted
+  # session, the PIN and its lockout, the signer check. They are ignored in the plain runs, which
+  # have no swtpm, and the test starts and stops swtpm itself on a loopback port.
+  tpm:
+    name: TPM slot against swtpm
+    if: inputs.set != 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: tpm
+          tpm-libs: "true"
+      - name: Install swtpm
+        run: sudo apt-get install -y --no-install-recommends swtpm swtpm-tools
+      - name: Test
+        run: cargo test -p crypthix-keys --features tpm-device --lib --locked -- --ignored --test-threads=1 esapi::tests
 
   coverage:
     name: Coverage
