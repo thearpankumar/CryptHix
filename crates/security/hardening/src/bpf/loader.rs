@@ -401,7 +401,9 @@ impl Guard {
 
     /// The record the programs made of the newest `exec` of a protected program by the process
     /// `tgid` that started at `start_ticks` (field 22 of `/proc/<pid>/stat`, in clock ticks of
-    /// 1/100 s: all a reader of `/proc` has) (M-20).
+    /// 1/100 s: all a reader of `/proc` has) (M-20). The daemon's own processes have their
+    /// records in a map of their own, which no other user can fill; the newest record of the
+    /// process in either map is the answer.
     ///
     /// # Errors
     ///
@@ -411,22 +413,24 @@ impl Guard {
         tgid: u32,
         start_ticks: u64,
     ) -> Result<Option<ExecRecord>, String> {
-        let map = self.map("exec_records")?;
-        let hash: BpfHash<_, [u8; 16], [u8; EXEC_RECORD_SIZE]> =
-            BpfHash::try_from(map).map_err(text("map"))?;
         let mut newest: Option<ExecRecord> = None;
-        for entry in &hash {
-            let (key, bytes) = entry.map_err(text("exec records"))?;
-            let key_tgid = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
-            let mut start = [0_u8; 8];
-            start.copy_from_slice(&key[8..]);
-            let key_ticks = u64::from_ne_bytes(start) / NS_PER_TICK;
-            if key_tgid != tgid || key_ticks != start_ticks {
-                continue;
-            }
-            let record = ExecRecord::from_bytes(&bytes);
-            if newest.is_none_or(|older| older.at_ns < record.at_ns) {
-                newest = Some(record);
+        for name in ["daemon_records", "exec_records"] {
+            let map = self.map(name)?;
+            let hash: BpfHash<_, [u8; 16], [u8; EXEC_RECORD_SIZE]> =
+                BpfHash::try_from(map).map_err(text("map"))?;
+            for entry in &hash {
+                let (key, bytes) = entry.map_err(text("exec records"))?;
+                let key_tgid = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+                let mut start = [0_u8; 8];
+                start.copy_from_slice(&key[8..]);
+                let key_ticks = u64::from_ne_bytes(start) / NS_PER_TICK;
+                if key_tgid != tgid || key_ticks != start_ticks {
+                    continue;
+                }
+                let record = ExecRecord::from_bytes(&bytes);
+                if newest.is_none_or(|older| older.at_ns < record.at_ns) {
+                    newest = Some(record);
+                }
             }
         }
         Ok(newest)

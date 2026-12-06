@@ -21,6 +21,8 @@ typedef int __s32;
 #define S_IFMT 0170000
 #define S_IFREG 0100000
 #define MAX_PARENTS 16
+/* Slots of the map that holds the daemon's own exec records (bpf/layout.rs). */
+#define DAEMON_RECORD_SLOTS 256
 
 /* Slots of the heartbeat map: the monotonic time at which each probed hook last ran for the
  * root helper's own call. */

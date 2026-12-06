@@ -57,6 +57,17 @@ struct {
 	__type(value, struct exec_rec);
 } exec_records SEC(".maps");
 
+/* The records of the daemon's own processes, in a map of their own: any user can run a protected
+ * program in a loop and so fill exec_records with entries of its own, and the least recently
+ * used entry goes first, so the daemon's records must not live there (M-20). Only an exec by
+ * the daemon's user, or in the daemon's control group, is written here. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, DAEMON_RECORD_SLOTS);
+	__type(key, struct exec_key);
+	__type(value, struct exec_rec);
+} daemon_records SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -327,6 +338,7 @@ int guard_bprm_committed_creds(unsigned long long *ctx)
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct file *file = 0;
 	struct file_key key;
+	struct config *cfg;
 	__u8 *kind;
 	__u8 *mark;
 	__u8 now = 0;
@@ -352,7 +364,12 @@ int guard_bprm_committed_creds(unsigned long long *ctx)
 		rec.uid = (__u32)bpf_get_current_uid_gid();
 		/* The boot clock, as the start time of /proc is: a suspend moves it with the process's. */
 		rec.at_ns = bpf_ktime_get_boot_ns();
-		bpf_map_update_elem(&exec_records, &ek, &rec, 0);
+		cfg = get_config();
+		if (now == KIND_DAEMON && cfg &&
+		    (rec.uid == cfg->daemon_uid || in_daemon_cgroup(task)))
+			bpf_map_update_elem(&daemon_records, &ek, &rec, 0);
+		else
+			bpf_map_update_elem(&exec_records, &ek, &rec, 0);
 	}
 	return 0;
 }

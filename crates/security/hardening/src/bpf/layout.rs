@@ -102,11 +102,15 @@ pub const HB_HELPER: u32 = 4;
 /// an ancestor further up is a stranger to it (R-130).
 pub const MAX_PARENTS: u32 = 16;
 
+/// How many records of the daemon's own processes the map `daemon_records` keeps. The daemon has
+/// four processes and the helper; a restart adds as many, and the oldest go first.
+pub const DAEMON_RECORD_SLOTS: u32 = 256;
+
 /// Bit `n` set: signal `n` makes the kernel write a core dump.
 pub const CORE_SIGNALS: u32 = 0x8300_09f8;
 
 /// The names of the maps, as the C file names them.
-pub const MAP_NAMES: [&str; 9] = [
+pub const MAP_NAMES: [&str; 10] = [
     "protected_exes",
     "daemon_cgroups",
     "shard_dirs",
@@ -114,6 +118,7 @@ pub const MAP_NAMES: [&str; 9] = [
     "config",
     "heartbeat",
     "exec_records",
+    "daemon_records",
     "learned",
     "marks",
 ];
@@ -244,6 +249,7 @@ mod tests {
             ("HB_TASK_KILL", HB_TASK_KILL),
             ("HB_HELPER", HB_HELPER),
             ("MAX_PARENTS", MAX_PARENTS),
+            ("DAEMON_RECORD_SLOTS", DAEMON_RECORD_SLOTS),
         ] {
             let line = header
                 .lines()
@@ -257,6 +263,34 @@ mod tests {
             .expect("a number");
             assert_eq!(parsed, value, "{name}");
         }
+    }
+
+    /// The daemon's own records go to a map of their own that other users cannot fill (M-20,
+    /// B-1): only an exec of the daemon's executable by the daemon's user or in its control
+    /// group is written there, and every other exec to the map any user can fill. The kernel's
+    /// behaviour is shown in the virtual machine; this keeps the lines from going unseen.
+    #[test]
+    fn the_daemons_records_are_in_a_map_that_other_users_cannot_fill() {
+        let source = include_str!("../../bpf/guard.bpf.c");
+        let start = source
+            .find("int guard_bprm_committed_creds(")
+            .expect("the program is in the C file");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the program ends")];
+        let daemon = body
+            .find("bpf_map_update_elem(&daemon_records")
+            .expect("writes the daemon's map");
+        let other = body
+            .find("bpf_map_update_elem(&exec_records")
+            .expect("writes the other map");
+        let rule = body.find("now == KIND_DAEMON").expect("the rule");
+        assert!(rule < daemon && daemon < other, "the rule comes first");
+        let condition = &body[rule..daemon];
+        assert!(
+            condition.contains("cfg->daemon_uid") && condition.contains("in_daemon_cgroup"),
+            "the daemon's user or its control group: {condition}"
+        );
+        assert!(source.contains("daemon_records SEC(\".maps\")"));
     }
 
     #[test]

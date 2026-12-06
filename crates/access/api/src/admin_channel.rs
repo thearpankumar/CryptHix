@@ -77,6 +77,82 @@ impl ApiTouch {
     }
 }
 
+/// What the decider found of one process of the daemon when it compared it with the helper's
+/// exec-time record (M-20, R-133): only `Verified` is a process the kernel saw start as the
+/// daemon's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProcessCheck {
+    /// The record names the file the process runs, was made for this process and is the
+    /// daemon's own (its kind and its user).
+    Verified,
+    /// No record: the process started before the guard was loaded, or the guard forgot it.
+    Missing,
+    /// The record is older than the process: left over from another process.
+    Stale,
+    /// The record is for another file than the one the process runs.
+    Mismatch,
+    /// The helper could not be asked or did not answer.
+    Unavailable,
+    /// A record that is not a daemon's: another kind of program or another user.
+    Foreign,
+    /// The process could not be read (it ended, or is another user's).
+    Unreadable,
+}
+
+impl ProcessCheck {
+    /// The code on the wire.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Verified => 0,
+            Self::Missing => 1,
+            Self::Stale => 2,
+            Self::Mismatch => 3,
+            Self::Unavailable => 4,
+            Self::Foreign => 5,
+            Self::Unreadable => 6,
+        }
+    }
+
+    /// The check a code names, `None` for any other.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Verified),
+            1 => Some(Self::Missing),
+            2 => Some(Self::Stale),
+            3 => Some(Self::Mismatch),
+            4 => Some(Self::Unavailable),
+            5 => Some(Self::Foreign),
+            6 => Some(Self::Unreadable),
+            _ => None,
+        }
+    }
+
+    /// What it means, in words for `status`.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Verified => "has its exec-time record",
+            Self::Missing => "has no exec-time record",
+            Self::Stale => "has only a record older than the process",
+            Self::Mismatch => "has a record of another file",
+            Self::Unavailable => "could not be checked: the root helper did not answer",
+            Self::Foreign => "has a record that is not the daemon's",
+            Self::Unreadable => "could not be read",
+        }
+    }
+}
+
+/// The processes of the daemon that [`AdminAsk::DaemonRecords`] names, in this order.
+pub const DAEMON_PROCESSES: [&str; 4] = [
+    "the front",
+    "the decider",
+    "the mount process",
+    "the key holder",
+];
+
 /// What the key holder asks the decider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminAsk {
@@ -332,6 +408,14 @@ pub enum AdminAsk {
         /// The hash of the change the check is for; the verdict names it again.
         action: [u8; 32],
     },
+    /// Compare the processes of the daemon with the root helper's exec-time record of each
+    /// (M-20, R-133): the answer is [`AdminReply::Summaries`] with one entry of one byte for each
+    /// process, a [`ProcessCheck`] code, in the order of [`DAEMON_PROCESSES`]. The key holder
+    /// names the processes (the front told it at start); the decider reads each one itself.
+    DaemonRecords {
+        /// The process IDs of the front, the decider, the mount process and the key holder.
+        pids: [u32; 4],
+    },
     /// Ask whether the check [`AdminAsk::PolkitStart`] began for the same subject and action has
     /// ended, and take its verdict.
     PolkitPoll {
@@ -586,8 +670,8 @@ fn put_guard_api(
     out.push(touch.code());
 }
 
-/// The asks of the response playbook (A8), the leak check (A9) and the touched paths (U3),
-/// codes 21 to 27.
+/// The asks of the response playbook (A8), the leak check (A9), the touched paths (U3) and the
+/// check of the daemon's own processes (O4), codes 21 to 28.
 fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
     Ok(match code {
         21 => AdminAsk::Unfreeze {
@@ -616,6 +700,9 @@ fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError
             offender: array(r)?,
             since: r.u64()?,
             page: r.u32()?,
+        },
+        28 => AdminAsk::DaemonRecords {
+            pids: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
         },
         _ => return Err(InternalError),
     })
@@ -731,6 +818,12 @@ impl AdminAsk {
                 out.extend_from_slice(offender);
                 out.extend_from_slice(&since.to_be_bytes());
                 out.extend_from_slice(&page.to_be_bytes());
+            }
+            AdminAsk::DaemonRecords { pids } => {
+                out.push(28);
+                for pid in pids {
+                    out.extend_from_slice(&pid.to_be_bytes());
+                }
             }
             AdminAsk::GuardApi {
                 uid,
@@ -905,7 +998,7 @@ impl AdminAsk {
             }
             19 => AdminAsk::GuardLearning { uid: r.u32()? },
             20 => read_guard_api(&mut r)?,
-            code @ 21..=27 => read_playbook(code, &mut r)?,
+            code @ 21..=28 => read_playbook(code, &mut r)?,
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -1190,6 +1283,9 @@ mod tests {
                 offender: [4; 32],
                 since: 1_700_000_000,
                 page: TOUCHED_PAGES,
+            },
+            AdminAsk::DaemonRecords {
+                pids: [1, 2, u32::MAX, 4],
             },
         ]
     }
@@ -1536,5 +1632,40 @@ mod tests {
             AdminReply::Summaries(vec![Vec::new(); MAX_SUMMARIES + 1]).encode(),
             Err(InternalError)
         );
+    }
+
+    #[test]
+    fn a_process_check_has_one_code_and_a_sentence_and_an_unknown_code_is_none() {
+        use std::collections::HashSet;
+        let all = [
+            ProcessCheck::Verified,
+            ProcessCheck::Missing,
+            ProcessCheck::Stale,
+            ProcessCheck::Mismatch,
+            ProcessCheck::Unavailable,
+            ProcessCheck::Foreign,
+            ProcessCheck::Unreadable,
+        ];
+        let mut codes = HashSet::new();
+        let mut words = HashSet::new();
+        for check in all {
+            assert_eq!(ProcessCheck::from_code(check.code()), Some(check));
+            assert!(codes.insert(check.code()) && words.insert(check.describe()));
+        }
+        assert_eq!(ProcessCheck::from_code(7), None);
+        assert_eq!(ProcessCheck::from_code(255), None);
+        assert_eq!(DAEMON_PROCESSES.len(), 4);
+    }
+
+    #[test]
+    fn a_check_of_the_daemons_processes_is_exactly_four_numbers() {
+        let ask = AdminAsk::DaemonRecords { pids: [9, 8, 7, 6] };
+        let bytes = ask.encode().expect("encodes");
+        assert_eq!(bytes.len(), 1 + 16);
+        assert_eq!(AdminAsk::decode(&bytes), Ok(ask));
+        assert!(AdminAsk::decode(&bytes[..16]).is_err(), "short");
+        let mut long = bytes;
+        long.push(0);
+        assert!(AdminAsk::decode(&long).is_err(), "trailing");
     }
 }
