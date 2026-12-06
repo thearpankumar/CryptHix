@@ -130,7 +130,8 @@ pub enum Command {
     /// Propose an exception for the program with this hash: its behaviour signals weigh less,
     /// a canary touch is never excused. It asks for presence (A16, M-30).
     GuardExcept {
-        /// The hash of the program's executable, 64 hex digits, as `crypthix log` shows it.
+        /// The hash of the program's executable, 64 hex digits, as `crypthix log` shows it, or
+        /// the path of the executable, which is hashed the way the daemon hashes a program.
         program: [u8; 32],
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
@@ -243,8 +244,8 @@ commands:\n\
                                      asked about until then (presence: passphrase or --polkit)\n\
   guard learning                     the guard's learning mode: alert-only for 7 days from the first\n\
                                      unlock, never allowing or changing anything (daemon)\n\
-  guard except [--polkit] <hash>     propose an exception for a program, by the hash of its\n\
-                                     executable: its behaviour signals weigh less, a canary touch\n\
+  guard except [--polkit] <hash|path>  propose an exception for a program, by the hash of its\n\
+                                     executable or the path of it: its behaviour signals weigh less, a canary touch\n\
                                      is never excused; asks for presence (passphrase or --polkit)\n\
   secrets import [--root=DIR] <file>...  move secret files into the vault, then overwrite and\n\
                                      remove them (this process only, never the daemon)\n\
@@ -520,6 +521,25 @@ fn restore_command(
     }
 }
 
+/// The program an exception names: 64 hex digits, or a path (it has a `/`) to the executable,
+/// hashed as the daemon hashes a program, so what the user points at is what the guard scores.
+fn program_hash(text: &str) -> Result<[u8; 32], CliError> {
+    if let Some(hash) = crypthix_api::request::hash_from_hex(text) {
+        return Ok(hash);
+    }
+    if !text.contains('/') {
+        return Err(usage(
+            "the program is its hash (64 hex digits) or the path of its executable",
+        ));
+    }
+    let file = std::fs::File::open(text)
+        .map_err(|error| usage(&format!("the program cannot be read: {error}")))?;
+    let hash = crypthix_policy::identity::hash_executable(file).map_err(|_| {
+        usage("the program cannot be hashed: it changed while it was read or is too big")
+    })?;
+    Ok(*hash.as_bytes())
+}
+
 fn usage(text: &str) -> CliError {
     CliError::Usage(format!("{text}\n{USAGE}"))
 }
@@ -650,8 +670,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             Command::GuardLearning
         }
         ("guard", [sub, hash]) if sub.as_str() == "except" => Command::GuardExcept {
-            program: crypthix_api::request::hash_from_hex(hash)
-                .ok_or_else(|| usage("the program is its hash: 64 hex digits"))?,
+            program: program_hash(hash)?,
             polkit: has("--polkit"),
         },
         ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
@@ -903,12 +922,25 @@ mod tests {
                 polkit: true
             }
         );
+        let dir = std::env::temp_dir().join(format!("crypthix-except-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let exe = dir.join("tool");
+        std::fs::write(&exe, b"#!/bin/sh\n").expect("file");
+        let by_path = parsed(&["guard", "except", exe.to_str().expect("utf8")]).expect("a path");
+        let by_hash = match by_path.1 {
+            Command::GuardExcept { program, .. } => program,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(by_hash, [0; 32]);
+        let again = parsed(&["guard", "except", exe.to_str().expect("utf8")]).expect("again");
+        assert_eq!(again.1, by_path.1, "the same file is the same program");
+        std::fs::remove_dir_all(&dir).expect("clean");
         for bad in [
             vec!["guard", "learning", "x"],
             vec!["guard", "learning", "--polkit"],
             vec!["guard", "except"],
             vec!["guard", "except", "abcd"],
-            vec!["guard", "except", "/usr/bin/cat"],
+            vec!["guard", "except", "/no/such/program"],
             vec!["guard", "except", &hash, &hash],
         ] {
             assert!(parsed(&bad).is_err(), "{bad:?}");

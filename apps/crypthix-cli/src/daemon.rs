@@ -211,7 +211,7 @@ pub fn run(
             say(
                 out,
                 &format!(
-                    "exception made: it lowers the weight of the program's behaviour signals and never excuses a canary touch ({} held)\n",
+                    "exception made: it lowers the weight of the program's behaviour signals and never excuses a canary touch ({} held); it covers every script an interpreter or shell runs, so name a tool and not one of those\n",
                     number(&a, "exceptions")
                 ),
             )
