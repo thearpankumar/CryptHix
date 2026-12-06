@@ -1,4 +1,4 @@
-//! The daemon's side of the helper's questions about its BPF guard (see [`guard_proto`]): one
+//! The daemon's side of the helper's questions about its BPF guard (see [`crate::guard_proto`]): one
 //! question, one answer, on a socket the helper checks the peer of before it reads a byte.
 //! The daemon never calls `bpf()`: what the guard shows reaches it only through here.
 
