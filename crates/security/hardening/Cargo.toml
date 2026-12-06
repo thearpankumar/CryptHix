@@ -30,6 +30,12 @@ workspace = true
 name = "sandbox_setup"
 harness = false
 
+# Measured at phase end, in the virtual machine only: it loads BPF programs.
+[[bench]]
+name = "telemetry_overhead"
+harness = false
+required-features = ["bpf-lsm"]
+
 [[test]]
 name = "bpf_vm"
 required-features = ["bpf-lsm"]
