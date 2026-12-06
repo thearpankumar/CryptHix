@@ -42,12 +42,16 @@ SystemCallFilter=@system-service @memlock memfd_secret pidfd_open
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 
-# CAP_SYS_PTRACE and no other capability (OQ-7): in Degraded mode the daemon reads the caller's
-# identity from /proc (M-20). The decider, which decides each request of the mount and parses
-# nothing of the kernel's protocol, keeps it; the front drops it once it has started the decider,
-# so the mount process, which parses the kernel's protocol, and the key holder start with none.
-CapabilityBoundingSet=CAP_SYS_PTRACE
-AmbientCapabilities=CAP_SYS_PTRACE
+# CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH and no other capability (OQ-7, R-81): the daemon reads
+# the caller's identity from /proc (M-20): the ptrace check guards the program file, the
+# environment, the namespaces and the input, and the environment is mode 0400 and the user's
+# own, which the second capability reads. The inspector, a process that only opens those files
+# and passes the descriptors to the decider, keeps both; the front drops them once it has
+# started the inspector, so the decider, which Landlock confines and which could not use them
+# (Landlock refuses the ptrace check to any process outside its domain), the mount process,
+# which parses the kernel's protocol, and the key holder start with none.
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 
 ProtectSystem=strict

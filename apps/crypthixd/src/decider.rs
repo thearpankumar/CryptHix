@@ -1,9 +1,13 @@
 //! The decider (A2, M-20, M-29, M-56, TB-13): the one process of the daemon that reads a
-//! caller's identity from `/proc`, which needs `CAP_SYS_PTRACE` in Degraded mode.
+//! caller's identity from `/proc`, and it holds no capability.
 //!
-//! The front starts it first, with `exec` (`crypthixd decider --store-root DIR`), before any key
-//! exists, and it keeps the capability the unit grants; the front then drops it, so the mount
-//! process and the key holder are started without it. The decider never sees the kernel's
+//! The front starts it with `exec` (`crypthixd decider --store-root DIR`) after the inspector
+//! ([`crate::inspector`]) and before any key exists, with no capability: the front dropped the
+//! two the unit grants once the inspector was started. What the identity needs of another
+//! process's `/proc` entries under the ptrace check, the program file, the environment, the
+//! namespaces and the input, the decider's Landlock would refuse it, so its resolvers have the
+//! inspector open them and pass the descriptors (the first message of the front carries the
+//! channel). The decider never sees the kernel's
 //! file-system protocol, a key or a byte of a file. Its one input is its channel to the mount
 //! process: for each mount the mount process sends [`Question::Load`] with one end of a socket
 //! pair, the decider loads that user's policy ([`PolicyDecision::load_approved`]) and answers that
@@ -207,30 +211,6 @@ fn send_ready(stream: &UnixStream, reply: &HolderReply) -> Result<(), String> {
     send_frame(stream, &body, &[]).map_err(|e| format!("channel: {}", e.kind()))
 }
 
-/// Clears the ambient and the inheritable capability sets and keeps the effective and permitted
-/// ones, so that the one process the decider starts, `pkcheck` (A14, F-117), is given none: after
-/// `exec` a child's capabilities come from its inheritable and ambient sets and its file's, and
-/// the filter the decider sets next turns on `no_new_privs`, which ignores the file's.
-///
-/// # Errors
-///
-/// The system's error text.
-pub fn drop_inherited_capabilities() -> Result<(), String> {
-    rustix::thread::clear_ambient_capability_set()
-        .map_err(|e| format!("cannot clear the ambient capabilities: {e}"))?;
-    let held =
-        rustix::thread::capabilities(None).map_err(|e| format!("cannot read capabilities: {e}"))?;
-    rustix::thread::set_capabilities(
-        None,
-        rustix::thread::CapabilitySets {
-            effective: held.effective,
-            permitted: held.permitted,
-            inheritable: rustix::thread::CapabilitySet::empty(),
-        },
-    )
-    .map_err(|e| format!("cannot clear the inheritable capabilities: {e}"))
-}
-
 /// The decider's main. Its channel to the mount process is its standard input; it returns when
 /// that closes.
 ///
@@ -245,9 +225,14 @@ pub fn run(store_root: PathBuf, require: crate::sandbox::Require) -> Result<(), 
             .try_clone_to_owned()
             .map_err(|e| format!("no channel: {}", e.kind()))?,
     );
-    // The capability stays effective for reading /proc; nothing this process starts gets it.
+    // Its own namespaces, before its sandbox: Landlock refuses to open them afterwards.
+    let own = crypthix_policy::identity::own_namespaces()
+        .map_err(|e| format!("the caller's identity cannot be read: {e}"))?;
+    // The front started it with no capability, and it drops every set again (a service manager
+    // or a shell may have left an inheritable one that `pkcheck` would be given): the inspector
+    // holds the two that reading a caller's `/proc` takes (R-160).
     let started = crypthix_hardening::process::harden()
-        .and_then(|()| drop_inherited_capabilities())
+        .and_then(|()| crypthix_hardening::process::drop_all_capabilities())
         .and_then(|()| crate::sandbox::settle(crate::sandbox::Role::Decider, &store_root, require));
     let ready = match &started {
         Ok(fields) => HolderReply {
@@ -260,6 +245,13 @@ pub fn run(store_root: PathBuf, require: crate::sandbox::Require) -> Result<(), 
     };
     send_ready(&control, &ready)?;
     started?;
+    // The front's first message: the inspector's channel, which every resolver below uses.
+    let (marker, mut fds) = recv_frame(&control, MAX_QUESTION, 1)
+        .map_err(|_| "no channel to the inspector arrived".to_owned())?;
+    let (true, Some(channel)) = (marker == crate::inspector::INSPECTOR_MARKER, fds.pop()) else {
+        return Err("the front's first message is not the inspector's channel".to_owned());
+    };
+    crate::inspector::use_inspector(channel, own)?;
     let root = Arc::new(StoreRoot::new(
         store_root,
         rustix::process::geteuid().as_raw(),

@@ -40,8 +40,8 @@ fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
     let started = children(front);
     assert_eq!(
         started.len(),
-        4,
-        "the front has four children, the key holder, the mount process, the decider and the notifier: {started:?}"
+        5,
+        "the front has five children, the key holder, the mount process, the decider, the inspector and the notifier: {started:?}"
     );
     // SAFETY-free kill: the shell's kill, since the crates forbid `unsafe` here.
     assert!(
@@ -109,6 +109,16 @@ fn a_killed_decider_stops_the_daemon_and_removes_its_socket() {
         return;
     }
     killed_child_stops_the_daemon("deciderkill", "decider");
+}
+
+/// Nor without the inspector, which opens what the decider's identity check reads of a caller:
+/// the decider would deny every request.
+#[test]
+fn a_killed_inspector_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_inspector_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
+    killed_child_stops_the_daemon("inspectorkill", "inspector");
 }
 
 /// Nor without the notifier: a notifier that was gone would silence every notice without a word
@@ -181,8 +191,8 @@ fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
 /// seccomp filter that takes away `ptrace` and `process_vm_readv`, and the mount process holds
 /// no capability.
 #[test]
-fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_four() {
-    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_four")
+fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_five() {
+    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_five")
     {
         return;
     }
@@ -197,28 +207,27 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_four() {
     let started = children(daemon.child.id());
     assert_eq!(
         started.len(),
-        4,
-        "the front started four processes: {started:?}"
+        5,
+        "the front started five processes: {started:?}"
     );
     assert!(
         children(child_as(daemon.child.id(), "key-holder")).is_empty(),
         "the key holder has a child process"
     );
-    for role in ["mount-server", "decider", "notifier"] {
+    for role in ["mount-server", "decider", "inspector", "notifier"] {
         let pid = child_as(daemon.child.id(), role);
         assert!(children(pid).is_empty(), "the {role} has a child process");
         assert_eq!(status_field(pid, "Seccomp"), "2", "the {role}'s filter");
         assert_eq!(status_field(pid, "NoNewPrivs"), "1", "the {role}");
     }
-    // The decider starts `pkcheck` on demand (A14, F-117): it keeps no inheritable or ambient
-    // capability, so that child is given none (its effective and permitted sets are the unit's
-    // `CAP_SYS_PTRACE`, which `exec` of a program that has no file capability does not pass on).
+    // The decider starts `pkcheck` on demand (A14, F-117) and holds no capability in any set, so
+    // that child is given none; the inspector holds the unit's two (R-160).
     let decider = child_as(daemon.child.id(), "decider");
-    for set in ["CapInh", "CapAmb"] {
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
         assert_eq!(
             status_field(decider, set),
             "0000000000000000",
-            "the decider passes on a capability ({set})"
+            "the decider holds a capability ({set})"
         );
     }
     // O2: every process, the front and the key holder too, has no_new_privs and a filter, and
@@ -288,8 +297,12 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
     before(run, "crate::sandbox::settle", "recv_frame");
     let decider = include_str!("../src/decider.rs");
     let run = decider.split("pub fn run(").nth(1).expect("run");
-    before(run, "drop_inherited_capabilities", "crate::sandbox::settle");
+    before(run, "drop_all_capabilities", "crate::sandbox::settle");
+    before(run, "own_namespaces", "crate::sandbox::settle");
     before(run, "crate::sandbox::settle", "recv_frame");
+    let inspector = include_str!("../src/inspector.rs");
+    let run = inspector.split("pub fn run(").nth(1).expect("run");
+    before(run, "crate::sandbox::settle", "serve(");
     let notifier = include_str!("../src/notifier.rs");
     let run = notifier.split("pub fn run(").nth(1).expect("run");
     before(run, "drop_all_capabilities", "startup::begin");
@@ -599,6 +612,35 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
     ));
 }
 
+/// The inspector, started as the front starts it, and its channel after its start reply.
+fn start_inspector(
+    base: &std::path::Path,
+) -> (std::os::unix::net::UnixStream, std::process::Child) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    use crypthix_api::fds::recv_frame;
+    use crypthix_api::internal::{HolderReply, MAX_FRAME};
+
+    let (to_inspector, inspector_end) = UnixStream::pair().expect("pair");
+    let inspector = Command::new(BIN)
+        .args(["inspector", "--store-root"])
+        .arg(base.join("missing-store"))
+        .env_clear()
+        .stdin(Stdio::from(OwnedFd::from(inspector_end)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("starts");
+    to_inspector
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    let (ready, _) = recv_frame(&to_inspector, MAX_FRAME, 0).expect("ready");
+    assert!(HolderReply::decode(&ready).expect("decodes").ok);
+    (to_inspector, inspector)
+}
+
 /// The mount process holds no key and no capability, is non-dumpable, and refuses a mount it
 /// cannot decide: run with the decider, as the front starts them, with its channel in a test's
 /// hand.
@@ -613,7 +655,9 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     use crypthix_api::request::{ErrorCode, Field};
 
     let base = common::folder("mountproc");
-    // The decider first, with its channel to the mount process, as the front starts it.
+    // The inspector first and the decider after it, with its channel to the mount process, as
+    // the front starts them; the inspector's channel is the decider's first message.
+    let (to_inspector, mut inspector) = start_inspector(&base);
     let (to_decider, decider_end) = UnixStream::pair().expect("pair");
     let mut decider = Command::new(BIN)
         .args(["decider", "--store-root"])
@@ -629,6 +673,8 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
         .expect("timeout");
     let (ready, _) = recv_frame(&to_decider, MAX_FRAME, 0).expect("ready");
     assert!(HolderReply::decode(&ready).expect("decodes").ok);
+    send_frame(&to_decider, b"i", &[to_inspector.as_fd()]).expect("the inspector's channel");
+    drop(to_inspector);
     let (ours, theirs) = UnixStream::pair().expect("pair");
     let mut child = Command::new(BIN)
         .args(["mount-server", "--store-root"])
@@ -701,6 +747,9 @@ fn the_mount_process_holds_no_key_and_refuses_a_mount_whose_policy_it_cannot_loa
     let status = child.wait().expect("exits");
     assert!(status.success(), "{status:?}");
     let status = decider.wait().expect("exits");
+    assert!(status.success(), "{status:?}");
+    // The decider's channel to the inspector closed with it, and the inspector leaves too.
+    let status = inspector.wait().expect("exits");
     assert!(status.success(), "{status:?}");
 }
 

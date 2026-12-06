@@ -31,9 +31,16 @@ fn the_unit_runs_one_service_as_the_shared_user_with_one_capability() {
         values(&unit, "RestrictAddressFamilies"),
         ["AF_UNIX AF_INET AF_INET6"]
     );
-    // OQ-7: in Degraded mode the daemon holds CAP_SYS_PTRACE and no other capability.
-    assert_eq!(values(&unit, "CapabilityBoundingSet"), ["CAP_SYS_PTRACE"]);
-    assert_eq!(values(&unit, "AmbientCapabilities"), ["CAP_SYS_PTRACE"]);
+    // OQ-7, R-81, R-160: the daemon holds CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH and no other
+    // capability, and only the inspector keeps them.
+    assert_eq!(
+        values(&unit, "CapabilityBoundingSet"),
+        ["CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"]
+    );
+    assert_eq!(
+        values(&unit, "AmbientCapabilities"),
+        ["CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"]
+    );
     assert_eq!(values(&unit, "NoNewPrivileges"), ["yes"]);
     assert!(
         !unit.contains("DynamicUser=yes"),

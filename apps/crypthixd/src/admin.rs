@@ -121,14 +121,13 @@ impl ProcApprovers {
     pub fn new() -> Result<Self, String> {
         // The helper's exec-time record of an approver or a daemon process corroborates what is
         // read from `/proc` (M-20); a helper that is not there leaves the identity degraded.
-        Resolver::new()
+        crate::inspector::resolver()
             .map(|r| {
                 r.with_exec_records(Arc::new(crypthix_fs::guard_client::HelperRecords::new(
                     crate::holder::HELPER_SOCKET,
                 )))
             })
             .map(|r| Self(Mutex::new(r)))
-            .map_err(|e| format!("the caller's identity cannot be read: {e}"))
     }
 }
 

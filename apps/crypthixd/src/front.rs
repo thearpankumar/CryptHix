@@ -49,7 +49,8 @@ const ACCEPT_REST: Duration = Duration::from_millis(100);
 const IDLE: Duration = Duration::from_secs(60);
 /// How long the key holder has to report that it started.
 const START_WAIT: Duration = Duration::from_secs(30);
-/// The exit code of a daemon that lost its key holder, its mount process or its decider.
+/// The exit code of a daemon that lost its key holder, its mount process, its decider or its
+/// inspector.
 pub const EXIT_HOLDER_LOST: i32 = 70;
 
 /// What the front is started with.
@@ -204,7 +205,7 @@ impl Front {
         let _ = std::fs::remove_file(&self.socket);
         std::process::exit({
             eprintln_note(&format!(
-                "crypthixd: the key holder, the mount process or the decider is gone ({why}); stopping"
+                "crypthixd: the key holder, the mount process, the decider or the inspector is gone ({why}); stopping"
             ));
             EXIT_HOLDER_LOST
         })
@@ -267,6 +268,7 @@ fn start_child(
     let name = match role {
         "key-holder" => "the key holder",
         "decider" => "the decider",
+        "inspector" => "the inspector",
         "notifier" => "the notifier",
         _ => "the mount process",
     };
@@ -475,12 +477,24 @@ fn front_status_fields(front: &Front, process_gap: String) -> Vec<(String, Field
             ),
         ),
     ];
-    // What each process is bound by (O2).
-    for entry in &front.sandboxes {
-        fields.push((
-            format!("sandbox_{}", entry.name),
-            Field::Str(entry.what.clone()),
-        ));
+    // What each process is bound by (O2). An answer holds at most 32 fields, so the inspector,
+    // which serves the decider alone, is told in the decider's.
+    let inspector = front
+        .sandboxes
+        .iter()
+        .find(|entry| entry.name == "inspector");
+    for entry in front
+        .sandboxes
+        .iter()
+        .filter(|entry| entry.name != "inspector")
+    {
+        let what = match (entry.name, inspector) {
+            ("decider", Some(inspector)) => {
+                format!("{}; inspector: {}", entry.what, inspector.what)
+            }
+            _ => entry.what.clone(),
+        };
+        fields.push((format!("sandbox_{}", entry.name), Field::Str(what)));
     }
     // What each executable is (O5), in one field, since an answer holds at most 32.
     let binaries: Vec<String> = front
@@ -795,27 +809,61 @@ fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
 /// and how it is bound.
 type Watched = (&'static str, &'static str, Child, Posture);
 
-/// Starts the decider, the mount process, the notifier and the key holder, in that order, and
-/// passes each the channels it has to the others. Returns the key holder, with the front's
-/// channel to it, and the other processes; on an error the ones started are stopped.
-fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
+/// Starts the inspector, drops the front's capabilities, starts the decider and hands it the
+/// inspector's channel as its first message; the front keeps no end of that channel.
+fn start_inspector_and_decider(config: &Config) -> Result<((Child, Posture), Started), String> {
     let (root, require) = (&config.store_root, config.require);
-    let mut decider = start_child("decider", root, require, &[], None, None)?;
+    let mut inspector = start_child("inspector", root, require, &[], None, None)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
-        stop_all(&mut [&mut decider.child]);
+        stop_all(&mut [&mut inspector.child]);
         return Err(reason);
     }
+    let mut decider = match start_child("decider", root, require, &[], None, None) {
+        Ok(started) => started,
+        Err(reason) => {
+            stop_all(&mut [&mut inspector.child]);
+            return Err(reason);
+        }
+    };
+    // The inspector's one channel goes to the decider as its first message; the front keeps no
+    // end of it, so nothing reaches the inspector but the decider.
+    if let Err(e) = send_frame(
+        &decider.channel,
+        crate::inspector::INSPECTOR_MARKER,
+        &[inspector.channel.as_fd()],
+    ) {
+        stop_all(&mut [&mut inspector.child, &mut decider.child]);
+        return Err(format!("passing on the inspector: {}", e.kind()));
+    }
+    let Started {
+        child,
+        posture,
+        channel,
+    } = inspector;
+    drop(channel);
+    Ok(((child, posture), decider))
+}
+
+/// Starts the inspector, the decider, the mount process, the notifier and the key holder, in that
+/// order, and passes each the channels it has to the others. Returns the key holder, with the
+/// front's channel to it, and the other processes; on an error the ones started are stopped.
+///
+/// The inspector is started first and the front drops its capabilities (the ambient ones the unit
+/// grants) before it starts any other, so the inspector alone holds them.
+fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
+    let (root, require) = (&config.store_root, config.require);
+    let ((mut inspector, inspector_posture), mut decider) = start_inspector_and_decider(config)?;
     let admin_holder = match start_admin(&decider.channel) {
         Ok(end) => end,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child]);
+            stop_all(&mut [&mut inspector, &mut decider.child]);
             return Err(reason);
         }
     };
     let mut mounter = match start_child("mount-server", root, require, &[], None, None) {
         Ok(started) => started,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child]);
+            stop_all(&mut [&mut inspector, &mut decider.child]);
             return Err(reason);
         }
     };
@@ -825,7 +873,7 @@ fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
         crate::mountproc::DECIDER_MARKER,
         &[decider.channel.as_fd()],
     ) {
-        stop_all(&mut [&mut decider.child, &mut mounter.child]);
+        stop_all(&mut [&mut inspector, &mut decider.child, &mut mounter.child]);
         return Err(format!("passing on the decider: {}", e.kind()));
     }
     drop(decider.channel);
@@ -833,7 +881,7 @@ fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
     let mut notifier = match start_notifier(config) {
         Ok(started) => started,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child, &mut mounter.child]);
+            stop_all(&mut [&mut inspector, &mut decider.child, &mut mounter.child]);
             return Err(reason);
         }
     };
@@ -844,7 +892,7 @@ fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
     let mut holder = match start_child("key-holder", root, require, &peers, tpm, None) {
         Ok(started) => started,
         Err(reason) => {
-            stop_all(&mut [&mut decider.child, &mut mounter.child]);
+            stop_all(&mut [&mut inspector, &mut decider.child, &mut mounter.child]);
             #[cfg(feature = "webhooks")]
             stop_all(&mut [&mut notifier.child]);
             return Err(reason);
@@ -872,7 +920,12 @@ fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
         .map_err(|e| format!("passing on the notifier: {}", e.kind()))
     });
     if let Err(reason) = passed {
-        stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
+        stop_all(&mut [
+            &mut inspector,
+            &mut decider.child,
+            &mut mounter.child,
+            &mut holder.child,
+        ]);
         #[cfg(feature = "webhooks")]
         stop_all(&mut [&mut notifier.child]);
         return Err(reason);
@@ -881,6 +934,7 @@ fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
     drop(admin_holder);
     #[cfg_attr(not(feature = "webhooks"), expect(unused_mut))]
     let mut others = vec![
+        ("inspector", "inspector-watch", inspector, inspector_posture),
         ("decider", "decider-watch", decider.child, decider.posture),
         (
             "mount_process",
@@ -923,7 +977,7 @@ fn start_notifier(config: &Config) -> Result<Started, String> {
     )
 }
 
-/// Runs the daemon until the key holder, the mount process or the decider is lost.
+/// Runs the daemon until the key holder, the mount process, the decider or the inspector is lost.
 ///
 /// # Errors
 ///
@@ -935,11 +989,11 @@ pub fn run(config: &Config) -> Result<(), String> {
     root.check_root().map_err(|e| {
         format!("the store folder is not usable ({e:?}): it must be a real folder owned by the daemon's user with mode 0700")
     })?;
-    // The unit grants `CAP_SYS_PTRACE` for reading a caller's identity from /proc (OQ-7), which
-    // the decider alone does. It is started first, with `exec` and before any key exists, and
-    // keeps the grant; the front then drops it before it starts a thread or another process
-    // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
-    // and the key holder are started without it.
+    // The unit grants `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` for reading a caller's identity
+    // from /proc (OQ-7, R-81), which the inspector alone holds. It is started first, with
+    // `exec` and before any key exists, and keeps the grant; the front then drops it before it
+    // starts a thread or another process (capabilities are per thread), so the decider, the
+    // mount process, which parses the kernel's protocol, and the key holder are started without it.
     let require = config.require;
     let (mut holder, mut others) = start_children(config)?;
     let stop = |holder: &mut Started, others: &mut Vec<Watched>| {

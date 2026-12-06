@@ -97,8 +97,7 @@ impl PolicyDecision {
     ///
     /// As [`new`](Self::new).
     pub fn with_prompts(policy: Policy, prompts: Arc<PromptState>) -> Result<Self, String> {
-        let resolver =
-            Resolver::new().map_err(|e| format!("the caller's identity cannot be read: {e}"))?;
+        let resolver = crate::inspector::resolver()?;
         Ok(Self {
             policy: RwLock::new(policy),
             resolver: Mutex::new(resolver),

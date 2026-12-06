@@ -1,6 +1,7 @@
 //! `crypthixd`: the daemon. `crypthixd [--store-root DIR] [--socket PATH] [--helper-exe PATH]
 //! [--tpm-device TCTI]`
-//! runs the front process, which starts the decider (`crypthixd decider --store-root DIR`), the mount process
+//! runs the front process, which starts the inspector (`crypthixd inspector --store-root DIR`), the
+//! decider (`crypthixd decider --store-root DIR`), the mount process
 //! (`crypthixd mount-server --store-root DIR`) and the key holder
 //! (`crypthixd key-holder --store-root DIR --peers FRONT,DECIDER,MOUNT`) itself.
 
@@ -77,7 +78,7 @@ fn parse(args: &[String], takes_socket: bool) -> Result<Options, String> {
 fn main() -> ExitCode {
     #[cfg(feature = "webhooks")]
     use crypthixd::notifier;
-    use crypthixd::{decider, front, holder, mountproc};
+    use crypthixd::{decider, front, holder, inspector, mountproc};
     let args: Vec<String> = std::env::args().skip(1).collect();
     let child: Option<ChildMain> = match args.first().map(String::as_str) {
         Some("key-holder") => {
@@ -85,6 +86,7 @@ fn main() -> ExitCode {
         }
         Some("mount-server") => Some(|root, require, _, _, _| mountproc::run(root, require)),
         Some("decider") => Some(|root, require, _, _, _| decider::run(root, require)),
+        Some("inspector") => Some(|root, require, _, _, _| inspector::run(&root, require)),
         #[cfg(feature = "webhooks")]
         Some("notifier") => {
             Some(|root, require, _, _, test_ca| notifier::run(&root, require, test_ca.as_deref()))

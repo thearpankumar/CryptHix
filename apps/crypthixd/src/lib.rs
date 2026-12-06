@@ -34,6 +34,9 @@ pub mod holder_sleep;
 /// The vault's TPM slot in the key holder (O3).
 pub mod holder_tpm;
 #[cfg(target_os = "linux")]
+/// The process that opens a caller's guarded `/proc` files for the decider (R-160).
+pub mod inspector;
+#[cfg(target_os = "linux")]
 pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod leak_notice;

@@ -5,8 +5,8 @@
 //! The decider runs `pkcheck` on a thread of its own, with a time limit, so a dialog that
 //! nobody answers holds up neither its answers to the mount process nor the key holder's other
 //! questions; the key holder polls for the verdict and takes it only for the subject and the
-//! action hash it asked about. The child gets no capability: the decider clears its inheritable
-//! and ambient sets at start ([`crate::decider::drop_inherited_capabilities`]) and its filter
+//! action hash it asked about. The child gets no capability: the decider holds none and clears
+//! every set at start ([`crypthix_hardening::process::drop_all_capabilities`]) and its filter
 //! sets `no_new_privs`, so a file capability or a set-user-ID bit gives it nothing.
 
 use std::collections::HashMap;
@@ -268,7 +268,7 @@ mod tests {
         // decider clears its inheritable set at start (a shell or a service manager may have
         // left one: this very test process holds one), and so does this thread, as every thread
         // the decider makes after that starts with the same.
-        crate::decider::drop_inherited_capabilities().expect("clears");
+        crypthix_hardening::process::drop_all_capabilities().expect("clears");
         let out = script("out", "").with_extension("txt");
         let spy = script(
             "spy",

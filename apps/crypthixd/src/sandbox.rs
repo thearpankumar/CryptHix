@@ -38,8 +38,12 @@ pub enum Role {
     KeyHolder,
     /// Parses the kernel's file-system protocol; holds no key.
     MountProcess,
-    /// Reads callers' identities from `/proc` for the mount's policy.
+    /// Reads callers' identities from `/proc` for the mount's policy, with no capability.
     Decider,
+    /// Opens the `/proc` files of a caller that the ptrace check guards, for the decider, and
+    /// holds the two capabilities that takes: no Landlock (it refuses that check), an allowlist
+    /// of its own and one channel (R-160).
+    Inspector,
     /// Sends the notices of webhooks and the SIEM bridge (M4): the one process with the
     /// network, and with no key but the destinations' own, no store and no vault (M-164).
     Notifier,
@@ -133,6 +137,7 @@ impl Role {
             Role::KeyHolder => "the key holder",
             Role::MountProcess => "the mount process",
             Role::Decider => "the decider",
+            Role::Inspector => "the inspector",
             Role::Notifier => "the notifier",
         }
     }
@@ -150,7 +155,13 @@ pub fn settle(
     require: Require,
 ) -> Result<Vec<(String, Field)>, String> {
     let finding = crate::binary::own(role.name(), require.binary)?;
-    let applied = sandbox::apply(&profile(role, store_root, None, require))?;
+    // The inspector's filter is not a profile's: Landlock refuses the ptrace check it exists
+    // to pass, and its allowlist is far narrower than the base one.
+    let applied = if role == Role::Inspector {
+        sandbox::apply_inspector()?
+    } else {
+        sandbox::apply(&profile(role, store_root, None, require))?
+    };
     let mut fields = ready_fields(role.name(), &applied);
     fields.extend(crate::binary::ready_fields(&finding));
     Ok(fields)
@@ -210,6 +221,9 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
             disk.read_write.extend(vault_configs(store_root));
             ("the decider", DECIDER_CALLS, true)
         }
+        // No disk rules: Landlock is not used for it (see `settle`), so this profile is the
+        // record of that and is never applied.
+        Role::Inspector => ("the inspector", &[], false),
         Role::Notifier => {
             // Its own folder of queues and what a name lookup reads: the resolver's files and
             // the libraries it loads. Not the store, not a vault, not `/proc`, and no program.
@@ -221,7 +235,7 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
     };
     Profile {
         name,
-        disk: Some(disk),
+        disk: (role != Role::Inspector).then_some(disk),
         extra,
         unix_sockets,
         internet_sockets: role == Role::Notifier,
@@ -605,6 +619,81 @@ mod tests {
             ));
             assert!(fs::read_dir("/proc").is_err());
         });
+    }
+
+    /// Landlock refuses the ptrace check from a process in a domain to any process outside it,
+    /// whatever its capabilities: the decider's own resolver cannot read a caller, and the same
+    /// resolver reads it with the descriptors an inspector outside the domain opens (R-160).
+    #[test]
+    fn a_landlocked_decider_resolves_a_caller_through_the_inspector_where_opening_its_files_fails()
+    {
+        use crypthix_hardening::proc_inspect;
+        use crypthix_policy::identity::{DirectOpener, Resolver, own_namespaces};
+        use std::os::unix::net::UnixStream;
+
+        if !landlock_here("a_landlocked_decider_resolves_a_caller_through_the_inspector") {
+            return;
+        }
+        let s = scratch("inspected");
+        let mut caller = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("a caller");
+        let pid = caller.id();
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        // The inspector: this thread's sibling, in no Landlock domain.
+        let inspector = std::thread::spawn(move || proc_inspect::serve(&theirs));
+        let own = own_namespaces().expect("the namespaces");
+        sandboxed(Role::Decider, &s, move || {
+            let direct = Resolver::with_opener(std::sync::Arc::new(DirectOpener), own).resolve(pid);
+            assert!(
+                direct.is_err(),
+                "a confined process read a caller's files itself: {direct:?}"
+            );
+            let opener = crate::inspector::InspectorOpener::new(ours).expect("the channel");
+            let mut resolver = Resolver::with_opener(std::sync::Arc::new(opener), own);
+            let identity = resolver
+                .resolve(pid)
+                .expect("resolved through the inspector");
+            assert_eq!(identity.pid, pid);
+            assert!(
+                identity.exe_path.ends_with(b"sleep"),
+                "{:?}",
+                String::from_utf8_lossy(&identity.exe_path)
+            );
+            // The channel closes with the thread: the inspector leaves.
+        });
+        let _ = caller.kill();
+        let _ = caller.wait();
+        assert!(inspector.join().expect("the inspector").is_ok());
+    }
+
+    #[test]
+    fn the_inspector_has_no_landlock_and_no_other_process_has_its_filter() {
+        let given = profile(
+            Role::Inspector,
+            Path::new("/var/lib/crypthix"),
+            None,
+            Require::default(),
+        );
+        assert!(given.disk.is_none(), "Landlock refuses the check it makes");
+        assert!(!given.unix_sockets && !given.internet_sockets && given.extra.is_empty());
+        for other in [
+            Role::Front,
+            Role::KeyHolder,
+            Role::MountProcess,
+            Role::Decider,
+            Role::Notifier,
+        ] {
+            let other = profile(
+                other,
+                Path::new("/var/lib/crypthix"),
+                None,
+                Require::default(),
+            );
+            assert!(other.disk.is_some(), "{} has no Landlock rules", other.name);
+        }
     }
 
     #[test]
