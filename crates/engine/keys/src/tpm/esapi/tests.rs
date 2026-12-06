@@ -44,51 +44,107 @@ impl Drop for Swtpm {
     }
 }
 
+/// The lowest port the kernel gives to an outgoing connection (10000 when it cannot be read: the
+/// default range of Linux starts at 32768).
+fn ephemeral_floor() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32768)
+}
+
+/// Two adjacent free ports (data and control) **below the range of the kernel's ephemeral ports**.
+///
+/// The ports used to come from the ephemeral range (bind to port 0, ask for the number, let go),
+/// where any outgoing connection of any process on the machine is given its source port from the
+/// same range: one that took the chosen number before swtpm bound it kept swtpm from listening
+/// ("swtpm did not listen"), and a probe to a port nobody listens on can even connect to itself
+/// (TCP simultaneous open), which passed for a running swtpm and then failed with "Connection
+/// refused". A port below the range is never an outgoing connection's source port.
 fn free_pair() -> u16 {
-    // Two adjacent ports are needed: data and control.
-    for _ in 0..200 {
-        let first = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = first.local_addr().expect("addr").port();
-        if port < 65000 && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    const LOW: u16 = 10_000;
+    let high = ephemeral_floor().saturating_sub(2);
+    assert!(
+        high > LOW + 1000,
+        "no room for test ports below the ephemeral range"
+    );
+    let span = u32::from(high - LOW);
+    // The process and the clock spread concurrent test processes over the range.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let start = nanos ^ std::process::id().wrapping_mul(2_654_435_761);
+    for _ in 0..span {
+        let step = u32::from(NEXT.fetch_add(2, std::sync::atomic::Ordering::Relaxed));
+        let port = LOW + u16::try_from((start + step) % span).expect("below the span");
+        if TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+        {
             return port;
         }
     }
-    panic!("no two adjacent free ports");
+    panic!("no two adjacent free ports below the ephemeral range");
 }
 
-/// Held from the choice of the ports to the first connection, so two tests never pick the same pair.
+/// Held from the choice of the ports to swtpm's readiness, so two tests never pick the same pair.
 static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Asks swtpm's control channel for its capabilities (`CMD_GET_CAPABILITY`): the answer is eight
+/// bytes. A closed port, another program or a connection to itself does not answer so, which a
+/// connect to the data port could not tell.
+fn control_answers(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut answer = [0_u8; 8];
+    stream.write_all(&1_u32.to_be_bytes()).is_ok()
+        && stream.read_exact(&mut answer).is_ok()
+        && answer != [0_u8; 8]
+}
+
+/// The most times a start is tried again with new ports when swtpm itself stopped (the ports it
+/// was given were taken between the choice and its bind).
+const START_TRIES: usize = 3;
 
 fn start(tag: &str) -> Swtpm {
     let _one_at_a_time = START
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = std::env::temp_dir().join(format!("sw{}-{tag}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("state folder");
-    let port = free_pair();
-    let child = Command::new("swtpm")
-        .arg("socket")
-        .arg("--tpm2")
-        .arg("--tpmstate")
-        .arg(format!("dir={}", dir.display()))
-        .arg("--server")
-        .arg(format!("type=tcp,port={port},bindaddr=127.0.0.1"))
-        .arg("--ctrl")
-        .arg(format!("type=tcp,port={},bindaddr=127.0.0.1", port + 1))
-        .arg("--flags")
-        .arg("startup-clear")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("swtpm starts");
-    let swtpm = Swtpm { child, dir, port };
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return swtpm;
+    let mut said = String::new();
+    for attempt in 0..START_TRIES {
+        let dir = std::env::temp_dir().join(format!("sw{}-{tag}-{attempt}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("state folder");
+        let port = free_pair();
+        let child = Command::new("swtpm")
+            .arg("socket")
+            .arg("--tpm2")
+            .arg("--tpmstate")
+            .arg(format!("dir={}", dir.display()))
+            .arg("--server")
+            .arg(format!("type=tcp,port={port},bindaddr=127.0.0.1"))
+            .arg("--ctrl")
+            .arg(format!("type=tcp,port={},bindaddr=127.0.0.1", port + 1))
+            .arg("--flags")
+            .arg("startup-clear")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("swtpm.err")).expect("log file"))
+            .spawn()
+            .expect("swtpm starts");
+        let mut swtpm = Swtpm { child, dir, port };
+        for _ in 0..100 {
+            if swtpm.child.try_wait().expect("status").is_some() {
+                break;
+            }
+            if control_answers(port + 1) {
+                return swtpm;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        thread::sleep(Duration::from_millis(50));
+        said = std::fs::read_to_string(swtpm.dir.join("swtpm.err")).unwrap_or_default();
     }
-    panic!("swtpm did not listen");
+    panic!("swtpm did not start in {START_TRIES} tries: {said}");
 }
 
 fn tcti(port: u16) -> TctiNameConf {

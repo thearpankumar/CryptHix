@@ -2020,7 +2020,11 @@ mod tests {
                 "ab".repeat(32)
             ),
         ] {
-            assert!(parse_request(bad.as_bytes()).is_err(), "{bad}");
+            assert_eq!(
+                parse_request(bad.as_bytes()).err(),
+                Some(RequestError::Schema),
+                "{bad}"
+            );
         }
         let nine = vec![[1_u8; 32]; 9];
         assert_eq!(states_from_text(&states_text(&[nine])), None);

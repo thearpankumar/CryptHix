@@ -825,7 +825,8 @@ pub fn tpm_change<T>(
     let (prepared, change) = prepare()?;
     let hash = tagged_hash(action.name(), &change);
     let presence = show_presence(ledger, gate, polkit, who, offer, &hash)?;
-    let entry = playbook_record(who, [0; 32], action, presence, None, None);
+    // Key -9 holds the digest of the change: what the PCRs, flags and boot states were (R-77).
+    let entry = playbook_record(who, [0; 32], action, presence, None, Some((hash, [0; 32])));
     ledger
         .append(vec![draft(KIND_APPROVAL, &entry)?])
         .map_err(|why| {
@@ -1985,6 +1986,11 @@ mod tests {
         assert_eq!(record.action, ProtectedAction::TpmEnrol);
         assert_eq!(record.presence, Presence::Passphrase);
         assert_eq!(record.approver_uid, 1000);
+        assert_eq!(
+            record.policy,
+            Some(tagged_hash(ProtectedAction::TpmEnrol.name(), &[9; 32])),
+            "the entry names the change it approved (R-77)"
+        );
     }
 
     #[test]

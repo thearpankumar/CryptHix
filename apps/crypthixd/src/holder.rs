@@ -2193,6 +2193,13 @@ fn unlock_inner(
     }
 }
 
+/// The wipe state of `status` as `key=value` words: where the listener is (its text comes last,
+/// since it may hold spaces), how many times the key arenas were released and how many a live key
+/// kept at the last release.
+fn sleep_wipe_text(listener: &str, wipes: u64, arenas_kept: u64) -> String {
+    format!("wipes={wipes} arenas_kept={arenas_kept} listener={listener}")
+}
+
 fn status(shared: &Shared, uid: u32) -> HolderReply {
     let memory = secure_mem::status();
     let level = |l: Option<secure_mem::Level>| l.map_or("none yet", secure_mem::Level::as_str);
@@ -2216,20 +2223,19 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
             DAEMON_RECORDS_FIELD,
             Field::Str(process_gap_for_status(shared)),
         ),
-        // One field, to stay within the answer's field limit: the state of the listener and
-        // how many times the key arenas were released.
+        // One field, since the answer is at its field limit: `key=value` words that a reader
+        // splits on spaces (the listener's state is one word or none of them has a space).
         field(
             "sleep_wipe",
-            Field::Str(format!(
-                "{}, {} wipes, {} arenas kept",
-                *shared
+            Field::Str(sleep_wipe_text(
+                &shared
                     .sleep_wipe
                     .lock()
                     .expect("the sleep state lock is never poisoned"),
                 shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed),
                 shared
                     .arenas_kept
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .load(std::sync::atomic::Ordering::Relaxed),
             )),
         ),
     ];
@@ -2301,6 +2307,14 @@ pub(crate) fn wipe_all(shared: &Shared) -> secure_mem::Released {
         }
     });
     release_keys(shared)
+}
+
+/// The screen of one of `uid`'s sessions was locked (M-11): that user's vault is given up and the
+/// key arenas no live key uses are released. Other users' vaults stay, and a user may unlock
+/// again at once (no sleep is coming). Returns what the release did, or `None` when the user had
+/// no open vault.
+pub(crate) fn wipe_user(shared: &Shared, uid: u32) -> Option<secure_mem::Released> {
+    lock_user(shared, uid).ok.then(|| release_keys(shared))
 }
 
 /// The machine is awake again (or the sleep did not happen): vaults may be opened.
@@ -3250,17 +3264,13 @@ fn watch_guard(shared: &Arc<Shared>) -> Result<(), String> {
         .map_err(|e| format!("cannot start the guard watch: {}", e.kind()))
 }
 
-/// The TCTI the key holder opens its TPM through (`--tpm-device`), set by `main` before the
-/// holder runs. Nothing is opened without it.
-pub static TPM_DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 /// The TPM of this process, opened before the sandbox is set (the context keeps its descriptor);
 /// `None` without the `tpm-device` feature, without `--tpm-device`, or when the chip does not
 /// answer, which is said on standard error.
 #[cfg(feature = "tpm-device")]
-fn open_tpm() -> Option<holder_tpm::Device> {
+fn open_tpm(tcti: Option<&str>) -> Option<holder_tpm::Device> {
     use crypthix_keys::tpm::{EsapiTpm, TctiNameConf};
-    let name = TPM_DEVICE.get()?;
+    let name = tcti?;
     let Ok(tcti) = name.parse::<TctiNameConf>() else {
         eprintln_note("crypthixd: --tpm-device is not a TCTI name: no TPM slot is available");
         return None;
@@ -3274,8 +3284,8 @@ fn open_tpm() -> Option<holder_tpm::Device> {
 }
 
 #[cfg(not(feature = "tpm-device"))]
-fn open_tpm() -> Option<holder_tpm::Device> {
-    if TPM_DEVICE.get().is_some() {
+fn open_tpm(tcti: Option<&str>) -> Option<holder_tpm::Device> {
+    if tcti.is_some() {
         eprintln_note("crypthixd: this build has no TPM support: --tpm-device is ignored");
     }
     None
@@ -3287,12 +3297,21 @@ fn open_tpm() -> Option<holder_tpm::Device> {
 /// # Errors
 ///
 /// The reason the holder could not start, also sent to the front.
+// The owned `Option<String>` is the shape of `ChildMain`, which the roles share.
+#[allow(clippy::needless_pass_by_value)]
 pub fn run(
     store_root: PathBuf,
     require: crate::sandbox::Require,
     peers: &[u32],
+    tpm_device: Option<String>,
 ) -> Result<(), String> {
-    run_with(store_root, PathBuf::from(HELPER_SOCKET), require, peers)
+    run_with(
+        store_root,
+        PathBuf::from(HELPER_SOCKET),
+        require,
+        peers,
+        tpm_device.as_deref(),
+    )
 }
 
 /// Where the root helper listens.
@@ -3308,6 +3327,7 @@ pub fn run_with(
     helper: PathBuf,
     require: crate::sandbox::Require,
     peers: &[u32],
+    tpm_device: Option<&str>,
 ) -> Result<(), String> {
     use std::os::fd::AsFd;
     // Told by the front, which started the others: without them nothing says which processes
@@ -3325,7 +3345,7 @@ pub fn run_with(
             .map_err(|e| format!("no control channel: {}", e.kind()))?,
     );
     // The TPM first of all: its context keeps the descriptor the sandbox would not let it open.
-    let tpm = open_tpm();
+    let tpm = open_tpm(tpm_device);
     // Secret memory first, then the sandbox: it refuses the calls and files that setup needs.
     let started = crypthix_hardening::process::drop_all_capabilities()
         .and_then(|()| startup::begin().map(|_| ()).map_err(|e| e.0))
@@ -3876,6 +3896,61 @@ mod tests {
         );
         assert_eq!(wipes(), 2, "a lock releases the arenas too");
         assert!(shared.vaults.lock().expect("lock").is_empty());
+    }
+
+    /// The wipe state of `status` is `key=value` words, the listener's text last.
+    #[test]
+    fn the_wipe_state_of_status_reads_as_key_value_words() {
+        assert_eq!(
+            sleep_wipe_text("no system bus: keys are not wiped before sleep", 3, 1),
+            "wipes=3 arenas_kept=1 listener=no system bus: keys are not wiped before sleep"
+        );
+    }
+
+    /// A screen lock gives up the vault of the session's user and no other, releases the arenas,
+    /// and sets no sleep: the user may unlock again at once (M-11). A user with no open vault
+    /// costs nothing.
+    #[test]
+    fn a_screen_lock_gives_up_one_users_vault_only() {
+        let shared = shared_with(false);
+        let owner = |uid: u32| {
+            let rx = open_slot(&shared, uid, true);
+            std::thread::spawn(move || {
+                if let Ok(Cmd::Lock(reply)) = rx.recv() {
+                    let _ = reply.send(success(Vec::new()));
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        let mine = owner(1000);
+        let other = open_slot(&shared, 1001, true);
+        let wipes = || shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(wipe_user(&shared, 1000).is_some(), "the vault was given up");
+        assert!(
+            mine.join().expect("the owner ends"),
+            "the owner was told to lock"
+        );
+        assert_eq!(wipes(), 1, "the arenas were released");
+        assert!(
+            !shared.asleep.load(std::sync::atomic::Ordering::SeqCst),
+            "a screen lock is no sleep"
+        );
+        let map = shared.vaults.lock().expect("lock");
+        assert!(!map.contains_key(&1000), "that user's slot is gone");
+        assert!(map.contains_key(&1001), "another user's vault stays");
+        drop(map);
+        assert!(other.try_recv().is_err(), "the other owner was not asked");
+        assert!(
+            wipe_user(&shared, 1000).is_none(),
+            "nothing open, nothing wiped"
+        );
+        assert!(
+            wipe_user(&shared, 4242).is_none(),
+            "an unknown user, nothing wiped"
+        );
+        assert_eq!(wipes(), 1, "no release without a vault");
     }
 
     /// A store tree with one vault folder for the user, as `unlock_by` finds it.

@@ -1,7 +1,7 @@
 //! The messages of the system bus that the daemon reads to learn of a sleep (M-11): no input
 //! panics, a message that reads has the length its header gives and a serial above zero, no
 //! cut of it reads, and the sleep event comes only from a signal of logind's manager with one
-//! boolean.
+//! boolean, and a screen lock only from a `Lock` or `PropertiesChanged` signal of a session path.
 
 use crypthix_hardening::logind::{Event, Kind, ParseError, classify, message_len, parse};
 
@@ -21,15 +21,32 @@ pub fn logind_message(data: &[u8]) {
         "the header gives the length"
     );
     assert_ne!(message.serial, 0);
-    if let Event::Sleep(_) = classify(&message) {
-        assert_eq!(message.kind, Kind::Signal);
-        assert_eq!(message.member.as_deref(), Some("PrepareForSleep"));
-        assert_eq!(
-            message.interface.as_deref(),
-            Some("org.freedesktop.login1.Manager")
-        );
-        assert_eq!(message.signature, "b");
-        assert_eq!(message.body.len(), 4);
+    match classify(&message) {
+        Event::Sleep(_) => {
+            assert_eq!(message.kind, Kind::Signal);
+            assert_eq!(message.member.as_deref(), Some("PrepareForSleep"));
+            assert_eq!(
+                message.interface.as_deref(),
+                Some("org.freedesktop.login1.Manager")
+            );
+            assert_eq!(message.signature, "b");
+            assert_eq!(message.body.len(), 4);
+        }
+        Event::Locked(session) => {
+            assert_eq!(message.kind, Kind::Signal);
+            assert_eq!(message.path.as_deref(), Some(session.as_str()));
+            let name = session
+                .strip_prefix("/org/freedesktop/login1/session/")
+                .expect("a session path");
+            assert!(
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            );
+            assert!(matches!(
+                message.member.as_deref(),
+                Some("Lock" | "PropertiesChanged")
+            ));
+        }
+        _ => {}
     }
     for cut in [1, 8, data.len() - 1] {
         assert_eq!(

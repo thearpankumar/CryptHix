@@ -1170,7 +1170,7 @@ fn tpm_status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> 
             if flag(&a, "tpm_pin") {
                 "yes (the chip counts wrong tries and locks)"
             } else {
-                "no (the TPM alone opens the vault)"
+                "no (the TPM alone opens the vault, also for every program of yours)"
             },
             text(&a, "tpm_pcrs"),
             number(&a, "tpm_states")
@@ -1200,7 +1200,10 @@ fn tpm_enrol(
     } else {
         say(
             out,
-            "With no PIN the TPM alone opens the vault: anyone who boots this machine in this state can unlock it.\n",
+            "With no PIN the TPM alone opens the vault, on this boot state and with no secret and no\n\
+question: anyone who boots this machine in this state can unlock it, and so can every program\n\
+that runs as you, at any time, also right after `crypthix lock` or a sleep (the lock then\n\
+protects nothing against such a program). A PIN closes that.\n",
         )?;
         let answer = ask_line("Type `single factor` to agree, anything else to stop: ")?;
         let agreed = answer.trim() == "single factor";

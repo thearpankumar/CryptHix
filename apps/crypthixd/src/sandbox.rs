@@ -510,6 +510,104 @@ mod tests {
         });
     }
 
+    /// The key holder listens to logind on the system bus (M-11): it connects to a socket by path
+    /// outside the store, authenticates and receives the sleep lock as a passed descriptor, all
+    /// under its real filter and Landlock ruleset, so the wipe needs no grant of its own (T-206).
+    /// The bus is a fake one in a thread that has no sandbox.
+    #[test]
+    fn the_key_holder_s_sandbox_lets_the_bus_client_connect_and_receive_the_sleep_lock() {
+        use std::io::Read;
+        use std::mem::MaybeUninit;
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+
+        fn line(stream: &mut UnixStream) -> String {
+            let mut text = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !text.ends_with(b"\r\n") {
+                stream.read_exact(&mut byte).expect("a byte");
+                text.push(byte[0]);
+            }
+            String::from_utf8(text).expect("text")
+        }
+        /// The serial of the next call the client sends.
+        fn call_serial(stream: &mut UnixStream) -> u32 {
+            let mut head = [0_u8; 16];
+            stream.read_exact(&mut head).expect("head");
+            let total = crypthix_hardening::logind::message_len(&head).expect("length");
+            let mut rest = vec![0_u8; total - 16];
+            stream.read_exact(&mut rest).expect("rest");
+            u32::from_le_bytes(head[8..12].try_into().expect("four bytes"))
+        }
+        /// A method return to `to` that carries the descriptor `fd`, when there is one.
+        fn answer(stream: &UnixStream, to: u32, fd: Option<&OwnedFd>) {
+            let mut fields = vec![5, 1, b'u', 0];
+            fields.extend_from_slice(&to.to_le_bytes());
+            let body: &[u8] = if fd.is_some() { &[0, 0, 0, 0] } else { &[] };
+            if fd.is_some() {
+                fields.extend_from_slice(&[9, 1, b'u', 0, 1, 0, 0, 0]);
+                fields.extend_from_slice(&[8, 1, b'g', 0, 1, b'h', 0]);
+            }
+            let mut m = vec![b'l', 2, 0, 1];
+            m.extend_from_slice(&u32::try_from(body.len()).expect("small").to_le_bytes());
+            m.extend_from_slice(&99_u32.to_le_bytes());
+            m.extend_from_slice(&u32::try_from(fields.len()).expect("small").to_le_bytes());
+            m.extend_from_slice(&fields);
+            while m.len() % 8 != 0 {
+                m.push(0);
+            }
+            m.extend_from_slice(body);
+            let borrowed: Vec<_> = fd.iter().map(|fd| fd.as_fd()).collect();
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            if !borrowed.is_empty() {
+                assert!(control.push(SendAncillaryMessage::ScmRights(&borrowed)));
+            }
+            sendmsg(
+                stream,
+                &[std::io::IoSlice::new(&m)],
+                &mut control,
+                SendFlags::empty(),
+            )
+            .expect("sends");
+        }
+
+        if !landlock_here(
+            "the_key_holder_s_sandbox_lets_the_bus_client_connect_and_receive_the_sleep_lock",
+        ) {
+            return;
+        }
+        let s = scratch("bus");
+        let socket = s.outside.join("bus.sock");
+        let listener = UnixListener::bind(&socket).expect("binds");
+        let bus = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a client");
+            let mut nul = [0_u8; 1];
+            stream.read_exact(&mut nul).expect("the first byte");
+            assert!(line(&mut stream).starts_with("AUTH EXTERNAL "));
+            stream.write_all(b"OK 00112233\r\n").expect("ok");
+            assert_eq!(line(&mut stream), "NEGOTIATE_UNIX_FD\r\n");
+            stream.write_all(b"AGREE_UNIX_FD\r\n").expect("agree");
+            assert_eq!(line(&mut stream), "BEGIN\r\n");
+            let hello = call_serial(&mut stream);
+            answer(&stream, hello, None);
+            let inhibit = call_serial(&mut stream);
+            let (_read, write) = UnixStream::pair().expect("pair");
+            answer(&stream, inhibit, Some(&OwnedFd::from(write)));
+        });
+        let uid = rustix::process::geteuid().as_raw();
+        sandboxed(Role::KeyHolder, &s, move || {
+            let mut client = crypthix_hardening::logind::Bus::connect(&socket, uid)
+                .expect("the key holder connects to the bus under its filter and ruleset");
+            client
+                .take_sleep_lock()
+                .expect("the lock arrives as a passed descriptor under the filter");
+        });
+        bus.join().expect("the fake bus");
+    }
+
     #[test]
     fn every_role_refuses_a_program_and_a_network_socket() {
         use rustix::net::{AddressFamily, SocketType, socket};

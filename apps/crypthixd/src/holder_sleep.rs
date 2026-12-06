@@ -5,7 +5,9 @@
 //! holds a delay lock for sleep; when logind announces `PrepareForSleep(true)` it gives up every
 //! open vault, so that no key stays in memory across the sleep, and releases the key arenas, so
 //! that no `memfd_secret` mapping blocks hibernation; only then does it let go of the lock. After
-//! the resume the vault is locked: the user unlocks it again. No new privilege is needed: the
+//! the resume the vault is locked: the user unlocks it again. A screen lock (a session's `Lock`
+//! signal or its `LockedHint` turning true, from logind's own connection) gives up the vault of
+//! that session's user only and releases the arenas the same way (M-11). No new privilege is needed: the
 //! process already makes Unix sockets, and the system bus is one (a Landlock rule for connecting
 //! to a socket by path does not exist in the ABI this daemon handles). Where there is no system
 //! bus, `status` says the keys are not wiped on suspend, and the listener tries again.
@@ -16,7 +18,7 @@ use std::time::Duration;
 
 use crypthix_hardening::logind::{Bus, SYSTEM_BUS, watch};
 
-use crate::holder::{Shared, eprintln_note, resume, wipe_all};
+use crate::holder::{Shared, eprintln_note, resume, wipe_all, wipe_user};
 
 /// Where the listener is, as `status` shows it.
 pub(crate) const LISTENING: &str = "listening";
@@ -40,6 +42,14 @@ pub(crate) fn serve_bus(shared: &Shared, bus: &mut Bus) -> std::io::Error {
             ));
         },
         || resume(shared),
+        |uid| {
+            if let Some(released) = wipe_user(shared, uid) {
+                eprintln_note(&format!(
+                    "crypthixd: keys wiped on a screen lock of user {uid} ({} arenas released, {} kept)",
+                    released.arenas, released.kept
+                ));
+            }
+        },
     )
 }
 
@@ -49,7 +59,7 @@ fn listen(shared: &Shared, path: &Path) {
     let mut wait = Duration::from_secs(5);
     loop {
         set(shared, "connecting");
-        match Bus::connect(path, uid).and_then(|mut bus| bus.watch_sleep().map(|()| bus)) {
+        match Bus::connect(path, uid).and_then(|mut bus| bus.watch_events().map(|()| bus)) {
             Ok(mut bus) => {
                 set(shared, LISTENING);
                 wait = Duration::from_secs(5);

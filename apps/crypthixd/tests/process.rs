@@ -560,9 +560,17 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
         )),
         "MAX_WAITING is one fewer than the session's threads"
     );
-    assert!(main.contains("decider::run(root, require)"));
+    // Each role runs its own main; only the key holder is given the daemon's processes and the
+    // TPM's name.
+    assert!(
+        main.contains(
+            "Some(\"decider\") => Some(|root, require, _, _| decider::run(root, require))"
+        )
+    );
     assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
-    assert!(main.contains("mountproc::run(root, require)"));
+    assert!(main.contains(
+        "Some(\"mount-server\") => Some(|root, require, _, _| mountproc::run(root, require))"
+    ));
 }
 
 /// The mount process holds no key and no capability, is non-dumpable, and refuses a mount it

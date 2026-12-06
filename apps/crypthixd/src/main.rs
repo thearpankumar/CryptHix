@@ -11,10 +11,11 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use crypthixd::sandbox::Require;
 
-/// A child process's main: the store root, what is required and the processes of the daemon it
-/// is told of (the key holder alone uses them).
+/// A child process's main: the store root, what is required, the processes of the daemon it is
+/// told of and the TPM's TCTI name (the key holder alone uses the last two, the others ignore
+/// them).
 #[cfg(target_os = "linux")]
-type ChildMain = fn(PathBuf, Require, &[u32]) -> Result<(), String>;
+type ChildMain = fn(PathBuf, Require, &[u32], Option<String>) -> Result<(), String>;
 
 /// What the command line says.
 #[cfg(target_os = "linux")]
@@ -70,18 +71,18 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let child: Option<ChildMain> = match args.first().map(String::as_str) {
         Some("key-holder") => Some(holder::run),
-        Some("mount-server") => Some(|root, require, _| mountproc::run(root, require)),
-        Some("decider") => Some(|root, require, _| decider::run(root, require)),
+        Some("mount-server") => Some(|root, require, _, _| mountproc::run(root, require)),
+        Some("decider") => Some(|root, require, _, _| decider::run(root, require)),
         _ => None,
     };
     let result = if let Some(run) = child {
         match parse(&args[1..], false) {
-            Ok(options) => {
-                if let Some(name) = options.tpm_device {
-                    let _ = holder::TPM_DEVICE.set(name);
-                }
-                run(options.store_root, options.require, &options.peers)
-            }
+            Ok(options) => run(
+                options.store_root,
+                options.require,
+                &options.peers,
+                options.tpm_device,
+            ),
             Err(e) => Err(e),
         }
     } else {

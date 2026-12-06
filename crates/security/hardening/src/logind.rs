@@ -1,9 +1,15 @@
-//! The suspend signal of systemd-logind, read from the system bus with a delay lock (M-11, T-30).
+//! The suspend and screen-lock signals of systemd-logind, read from the system bus with a delay
+//! lock (M-11, T-30).
 //!
 //! The daemon wipes its keys before the machine sleeps. logind announces a sleep with the
 //! `PrepareForSleep(true)` signal and waits only for processes that hold a **delay** inhibitor
 //! lock, so a watcher without one is racy (systemd's inhibitor-locks document). [`watch`] takes
 //! the lock, calls the wipe on `true`, releases the lock after it, and takes it again on `false`.
+//!
+//! A screen lock is the `Lock` signal of a session object (what `loginctl lock-session` sends)
+//! or a change of its `LockedHint` property to true (what a screen locker sets). The signal names
+//! a session, not a user, so [`watch`] asks logind's `ListSessions` for the session's user and
+//! calls `locked` with that user's ID only: one user's lock never wipes another user's vault.
 //!
 //! This is a small client of the D-Bus wire protocol: the SASL `EXTERNAL` handshake, `Hello`,
 //! `AddMatch` (for the signal, from the sender `org.freedesktop.login1`), `GetNameOwner` and
@@ -41,6 +47,13 @@ const MAX_LINE: usize = 256;
 pub const LOGIN1: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
+const LOGIN1_SESSION: &str = "org.freedesktop.login1.Session";
+const SESSION_PREFIX: &str = "/org/freedesktop/login1/session/";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// The most sessions of one `ListSessions` answer this client reads.
+const MAX_SESSIONS: usize = 1024;
+/// The longest object path of a session this client accepts.
+const MAX_SESSION_PATH: usize = 128;
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// The system bus.
@@ -100,12 +113,15 @@ pub struct Message {
 }
 
 /// What the bus told that matters here.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Event {
     /// `PrepareForSleep`: `true` before the machine sleeps, `false` after it resumes (or when the
     /// sleep failed).
     Sleep(bool),
+    /// The screen of a session was locked: the object path of the session, from its `Lock`
+    /// signal or a `LockedHint` that became true.
+    Locked(String),
     /// Anything else.
     Other,
 }
@@ -320,17 +336,50 @@ pub fn parse(bytes: &[u8]) -> Result<Message, ParseError> {
     Ok(message)
 }
 
-/// What a message means: the `PrepareForSleep` signal of logind's manager, with one boolean, or
-/// nothing this client acts on.
+/// Whether `path` is the object path of one session of logind: the prefix and then the
+/// characters an object path element may have.
+fn is_session_path(path: &str) -> bool {
+    path.len() <= MAX_SESSION_PATH
+        && path.strip_prefix(SESSION_PREFIX).is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+/// What a message means: the `PrepareForSleep` signal of logind's manager, with one boolean, a
+/// session's `Lock` signal or a session's `LockedHint` that became true, or nothing this client
+/// acts on. The sender is not looked at here (the connection checks it against logind's owner).
 #[must_use]
 pub fn classify(message: &Message) -> Event {
-    let is_signal = message.kind == Kind::Signal
-        && message.path.as_deref() == Some(LOGIN1_PATH)
-        && message.interface.as_deref() == Some(LOGIN1_MANAGER)
-        && message.member.as_deref() == Some("PrepareForSleep")
-        && message.signature == "b"
-        && message.body.len() == 4;
-    if !is_signal {
+    if message.kind != Kind::Signal {
+        return Event::Other;
+    }
+    let (Some(path), Some(interface), Some(member)) = (
+        message.path.as_deref(),
+        message.interface.as_deref(),
+        message.member.as_deref(),
+    ) else {
+        return Event::Other;
+    };
+    if path == LOGIN1_PATH && interface == LOGIN1_MANAGER && member == "PrepareForSleep" {
+        return sleep_of(message);
+    }
+    if !is_session_path(path) {
+        return Event::Other;
+    }
+    let locked = match (interface, member) {
+        (LOGIN1_SESSION, "Lock") => message.signature.is_empty() && message.body.is_empty(),
+        (PROPERTIES, "PropertiesChanged") => locked_hint(message) == Some(true),
+        _ => false,
+    };
+    if locked {
+        Event::Locked(path.to_owned())
+    } else {
+        Event::Other
+    }
+}
+
+fn sleep_of(message: &Message) -> Event {
+    if message.signature != "b" || message.body.len() != 4 {
         return Event::Other;
     }
     let bytes: [u8; 4] = [
@@ -349,6 +398,100 @@ pub fn classify(message: &Message) -> Event {
         1 => Event::Sleep(true),
         _ => Event::Other,
     }
+}
+
+/// The `LockedHint` of a `PropertiesChanged` body `(s a{sv} as)` for the session interface, when
+/// it is among the changed properties and the whole body reads. A property of a type this reader
+/// does not skip makes the body unread: nothing is guessed past it.
+fn locked_hint(message: &Message) -> Option<bool> {
+    if message.signature != "sa{sv}as" {
+        return None;
+    }
+    let mut cursor = Cursor {
+        data: &message.body,
+        pos: 0,
+        little: message.little,
+    };
+    if cursor.string().ok()? != LOGIN1_SESSION {
+        return None;
+    }
+    let len = cursor.u32().ok()? as usize;
+    cursor.align(8).ok()?;
+    let end = cursor.pos.checked_add(len)?;
+    if end > message.body.len() {
+        return None;
+    }
+    let mut hint = None;
+    while cursor.pos < end {
+        cursor.align(8).ok()?;
+        let key = cursor.string().ok()?;
+        let kind = cursor.signature().ok()?;
+        let value = match kind.as_str() {
+            "b" => Some(cursor.u32().ok()?),
+            "s" | "o" => {
+                cursor.string().ok()?;
+                None
+            }
+            "g" => {
+                cursor.signature().ok()?;
+                None
+            }
+            "u" | "i" => {
+                cursor.u32().ok()?;
+                None
+            }
+            "t" | "x" | "d" => {
+                cursor.align(8).ok()?;
+                cursor.take(8).ok()?;
+                None
+            }
+            _ => return None,
+        };
+        if key == "LockedHint" && kind == "b" {
+            hint = value.map(|v| v == 1);
+        }
+    }
+    if cursor.pos != end {
+        return None;
+    }
+    // The invalidated names, `as`, and nothing after them.
+    let names = cursor.u32().ok()? as usize;
+    let names_end = cursor.pos.checked_add(names)?;
+    while cursor.pos < names_end {
+        cursor.string().ok()?;
+    }
+    (cursor.pos == names_end && names_end == message.body.len())
+        .then_some(hint)
+        .flatten()
+}
+
+/// The sessions of a `ListSessions` answer, `a(susso)`, as (user ID, object path).
+fn session_list(message: &Message) -> Option<Vec<(u32, String)>> {
+    if message.signature != "a(susso)" {
+        return None;
+    }
+    let mut cursor = Cursor {
+        data: &message.body,
+        pos: 0,
+        little: message.little,
+    };
+    let len = cursor.u32().ok()? as usize;
+    cursor.align(8).ok()?;
+    let end = cursor.pos.checked_add(len)?;
+    let mut sessions = Vec::new();
+    while cursor.pos < end {
+        cursor.align(8).ok()?;
+        cursor.string().ok()?;
+        let uid = cursor.u32().ok()?;
+        cursor.string().ok()?;
+        cursor.string().ok()?;
+        let path = cursor.string().ok()?;
+        if sessions.len() == MAX_SESSIONS {
+            return None;
+        }
+        sessions.push((uid, path));
+    }
+    (cursor.pos == end && end == message.body.len()).then_some(sessions)
 }
 
 struct Writer(Vec<u8>);
@@ -436,6 +579,37 @@ pub fn add_match(serial: u32) -> Vec<u8> {
         "type='signal',sender='{LOGIN1}',interface='{LOGIN1_MANAGER}',member='PrepareForSleep',path='{LOGIN1_PATH}'"
     );
     call(serial, BUS, BUS_PATH, BUS, "AddMatch", &[&rule])
+}
+
+/// `AddMatch` for the `Lock` signal of every session, from logind only.
+#[must_use]
+pub fn add_lock_match(serial: u32) -> Vec<u8> {
+    let rule = format!(
+        "type='signal',sender='{LOGIN1}',interface='{LOGIN1_SESSION}',member='Lock',path_namespace='/org/freedesktop/login1/session'"
+    );
+    call(serial, BUS, BUS_PATH, BUS, "AddMatch", &[&rule])
+}
+
+/// `AddMatch` for the property changes of every session, from logind only (`LockedHint`).
+#[must_use]
+pub fn add_hint_match(serial: u32) -> Vec<u8> {
+    let rule = format!(
+        "type='signal',sender='{LOGIN1}',interface='{PROPERTIES}',member='PropertiesChanged',arg0='{LOGIN1_SESSION}',path_namespace='/org/freedesktop/login1/session'"
+    );
+    call(serial, BUS, BUS_PATH, BUS, "AddMatch", &[&rule])
+}
+
+/// `ListSessions`, which answers with each session's user and object path.
+#[must_use]
+pub fn list_sessions(serial: u32) -> Vec<u8> {
+    call(
+        serial,
+        LOGIN1,
+        LOGIN1_PATH,
+        LOGIN1_MANAGER,
+        "ListSessions",
+        &[],
+    )
 }
 
 /// `Inhibit("sleep", who, why, "delay")`, which answers with the lock as a descriptor.
@@ -578,15 +752,15 @@ impl Bus {
         self.serial
     }
 
-    /// Asks for the sleep signal and for the changes of logind's owner, then learns who owns
-    /// logind's name now (the matches come first, so a change between the two is not missed).
-    /// Where logind has no owner yet, no sleep signal counts until one appears.
+    /// Asks for the sleep signal, the lock signals of the sessions and the changes of logind's
+    /// owner, then learns who owns logind's name now (the matches come first, so a change between
+    /// the two is not missed). Where logind has no owner yet, no signal counts until one appears.
     ///
     /// # Errors
     ///
     /// The system's error, or `InvalidData` for an error reply to a match.
-    pub fn watch_sleep(&mut self) -> io::Result<()> {
-        for rule in [add_match, add_owner_match] {
+    pub fn watch_events(&mut self) -> io::Result<()> {
+        for rule in [add_match, add_lock_match, add_hint_match, add_owner_match] {
             let serial = self.next_serial();
             self.stream.write_all(&rule(serial))?;
             self.wait_for_reply(serial)?;
@@ -647,12 +821,27 @@ impl Bus {
             return Event::Other;
         }
         match classify(message) {
-            Event::Sleep(value) => match (&self.owner, &message.sender) {
-                (Some(owner), Some(sender)) if owner == sender => Event::Sleep(value),
+            Event::Other => Event::Other,
+            event => match (&self.owner, &message.sender) {
+                (Some(owner), Some(sender)) if owner == sender => event,
                 _ => Event::Other,
             },
-            other => other,
         }
+    }
+
+    /// The user of a session of logind, from `ListSessions`: `None` for a session that is gone.
+    ///
+    /// # Errors
+    ///
+    /// The system's error, or `InvalidData` for an error reply or an answer that is not a list.
+    pub fn session_user(&mut self, session: &str) -> io::Result<Option<u32>> {
+        let serial = self.next_serial();
+        self.stream.write_all(&list_sessions(serial))?;
+        let reply = self.wait_for_reply(serial)?;
+        let list = session_list(&reply).ok_or_else(|| bad("not a list of sessions"))?;
+        Ok(list
+            .into_iter()
+            .find_map(|(uid, path)| (path == session).then_some(uid)))
     }
 
     fn wait_for_reply(&mut self, serial: u32) -> io::Result<Message> {
@@ -666,7 +855,8 @@ impl Bus {
                 };
             }
             // Not the reply: a signal that matters waits for `next_event`.
-            if let event @ Event::Sleep(_) = self.event_of(&message) {
+            let event = self.event_of(&message);
+            if event != Event::Other {
                 if self.events.len() == MAX_EVENTS {
                     self.events.pop_front();
                 }
@@ -736,12 +926,18 @@ fn line(stream: &mut UnixStream) -> io::Result<String> {
 /// Holds the sleep lock and calls `wipe` when the machine is about to sleep, until the bus
 /// closes. On `PrepareForSleep(true)` the order is: `wipe`, then the lock is released (so logind
 /// sleeps only after the keys are gone); on `false` `resumed` is called and the lock is taken
-/// again.
+/// again. When a session's screen is locked `locked` is called with the session's user (a
+/// session that logind no longer lists, or an answer it refuses, is ignored: no user is guessed).
 ///
 /// # Errors
 ///
 /// What ended the loop: the bus closed, or a call failed.
-pub fn watch(bus: &mut Bus, mut wipe: impl FnMut(), mut resumed: impl FnMut()) -> io::Error {
+pub fn watch(
+    bus: &mut Bus,
+    mut wipe: impl FnMut(),
+    mut resumed: impl FnMut(),
+    mut locked: impl FnMut(u32),
+) -> io::Error {
     let mut lock: Option<OwnedFd> = match bus.take_sleep_lock() {
         Ok(fd) => Some(fd),
         Err(error) => return error,
@@ -761,6 +957,15 @@ pub fn watch(bus: &mut Bus, mut wipe: impl FnMut(), mut resumed: impl FnMut()) -
                     }
                 }
             }
+            Ok(Event::Locked(session)) => match bus.session_user(&session) {
+                Ok(Some(uid)) => locked(uid),
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => {
+                    drop(lock);
+                    return error;
+                }
+            },
             Ok(Event::Other) => {}
             Err(error) => {
                 drop(lock);
@@ -981,7 +1186,7 @@ mod tests {
         parse(&all).expect("a call")
     }
 
-    /// The bus's side of the handshake, `Hello` and the three calls of `watch_sleep`, with
+    /// The bus's side of the handshake, `Hello` and the five calls of `watch_events`, with
     /// logind owned by `owner`.
     fn greet(server: &mut UnixStream, owner: Option<&str>) {
         let mut first = [0_u8; 1];
@@ -994,7 +1199,7 @@ mod tests {
         let hello = next_call(server);
         assert_eq!(hello.member.as_deref(), Some("Hello"));
         reply_with(server, hello.serial, None, Some(":1.1"));
-        for member in ["AddMatch", "AddMatch"] {
+        for member in ["AddMatch", "AddMatch", "AddMatch", "AddMatch"] {
             let add = next_call(server);
             assert_eq!(add.member.as_deref(), Some(member));
             reply(server, add.serial, None);
@@ -1069,7 +1274,7 @@ mod tests {
             watched
         });
         let mut bus_client = Bus::over(client, 1000).expect("handshake");
-        bus_client.watch_sleep().expect("match");
+        bus_client.watch_events().expect("match");
         let sleeps = std::cell::Cell::new(0);
         let resumes = std::cell::Cell::new(0);
         let error = watch(
@@ -1079,6 +1284,7 @@ mod tests {
                 wiped.store(true, Ordering::SeqCst);
             },
             || resumes.set(resumes.get() + 1),
+            |_| {},
         );
         assert_eq!(resumes.get(), 1, "the resume was told");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "the bus closed");
@@ -1196,12 +1402,292 @@ mod tests {
             server
         });
         let mut bus = Bus::over(client, 1000).expect("handshake");
-        bus.watch_sleep().expect("match");
+        bus.watch_events().expect("match");
         let lock = bus.take_sleep_lock().expect("the lock");
         assert_eq!(bus.next_event().expect("queued"), Event::Sleep(true));
         assert_eq!(bus.events.len(), 0, "the stranger's was not kept");
         drop(lock);
         drop(bus_thread.join().expect("the bus thread"));
+    }
+
+    /// A signal as logind's bus would put it on the wire, with the body given by the caller.
+    fn signal_on(
+        path: &str,
+        interface: &str,
+        member: &str,
+        sender: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut fields = Writer(Vec::new());
+        fields.field(1, "o", path);
+        fields.field(2, "s", interface);
+        fields.field(3, "s", member);
+        fields.field(7, "s", sender);
+        if !signature.is_empty() {
+            fields.field(8, "g", signature);
+        }
+        let mut m = vec![b'l', 4, 1, 1];
+        m.extend_from_slice(&u32::try_from(body.len()).expect("small").to_le_bytes());
+        m.extend_from_slice(&5_u32.to_le_bytes());
+        m.extend_from_slice(&u32::try_from(fields.0.len()).expect("small").to_le_bytes());
+        m.extend_from_slice(&fields.0);
+        while m.len() % 8 != 0 {
+            m.push(0);
+        }
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// The body of a `PropertiesChanged` of the session interface with these changed properties
+    /// (key, type, value: a boolean or an unsigned number), and nothing invalidated.
+    fn properties_body(entries: &[(&str, &str, u32)]) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.string(LOGIN1_SESSION);
+        w.u32(0);
+        let len_at = w.0.len() - 4;
+        w.align(8);
+        let start = w.0.len();
+        for (key, kind, value) in entries {
+            w.align(8);
+            w.string(key);
+            w.signature(kind);
+            match *kind {
+                "b" | "u" => w.u32(*value),
+                _ => w.string("text"),
+            }
+        }
+        let len = u32::try_from(w.0.len() - start).expect("small");
+        w.0[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+        w.u32(0);
+        w.0
+    }
+
+    const SESSION_1: &str = "/org/freedesktop/login1/session/_31";
+    const SESSION_2: &str = "/org/freedesktop/login1/session/c2";
+
+    fn lock_signal(path: &str, sender: &str) -> Vec<u8> {
+        signal_on(path, LOGIN1_SESSION, "Lock", sender, "", &[])
+    }
+
+    fn hint_signal(path: &str, sender: &str, hint: bool) -> Vec<u8> {
+        signal_on(
+            path,
+            PROPERTIES,
+            "PropertiesChanged",
+            sender,
+            "sa{sv}as",
+            &properties_body(&[
+                ("Name", "s", 0),
+                ("IdleHint", "b", 1),
+                ("LockedHint", "b", u32::from(hint)),
+            ]),
+        )
+    }
+
+    /// M-11: a session's `Lock` signal and a `LockedHint` that becomes true read as a screen lock
+    /// of that session; nothing else of a session does.
+    #[test]
+    fn a_session_s_lock_and_a_locked_hint_read_as_a_screen_lock_and_nothing_else_does() {
+        let read = |bytes: Vec<u8>| classify(&parse(&bytes).expect("reads"));
+        assert_eq!(
+            read(lock_signal(SESSION_1, ":1.5")),
+            Event::Locked(SESSION_1.to_owned())
+        );
+        assert_eq!(
+            read(hint_signal(SESSION_2, ":1.5", true)),
+            Event::Locked(SESSION_2.to_owned())
+        );
+        assert_eq!(read(hint_signal(SESSION_2, ":1.5", false)), Event::Other);
+        // The `Unlock` signal, a lock on the manager's path, a path outside the sessions, an
+        // empty or odd session name and a lock with a body are no screen lock.
+        assert_eq!(
+            read(signal_on(
+                SESSION_1,
+                LOGIN1_SESSION,
+                "Unlock",
+                ":1.5",
+                "",
+                &[]
+            )),
+            Event::Other
+        );
+        for path in [
+            "/org/freedesktop/login1",
+            "/org/freedesktop/login1/session/",
+            "/org/freedesktop/login1/session/a/b",
+            "/org/freedesktop/login1/session/a-b",
+            "/org/freedesktop/login1/user/_1000",
+        ] {
+            assert_eq!(read(lock_signal(path, ":1.5")), Event::Other, "{path}");
+        }
+        let long = format!(
+            "{SESSION_PREFIX}{}",
+            "a".repeat(MAX_SESSION_PATH - SESSION_PREFIX.len())
+        );
+        assert_eq!(
+            read(lock_signal(&long, ":1.5")),
+            Event::Locked(long.clone())
+        );
+        let too_long = format!("{long}a");
+        assert_eq!(read(lock_signal(&too_long, ":1.5")), Event::Other);
+        assert_eq!(
+            read(signal_on(
+                SESSION_1,
+                LOGIN1_SESSION,
+                "Lock",
+                ":1.5",
+                "s",
+                &{
+                    let mut w = Writer(Vec::new());
+                    w.string("x");
+                    w.0
+                }
+            )),
+            Event::Other
+        );
+        // A property change of another interface, or with a hint of another type, is nothing.
+        let mut other = properties_body(&[("LockedHint", "b", 1)]);
+        other[4] = b'X';
+        assert_eq!(
+            read(signal_on(
+                SESSION_1,
+                PROPERTIES,
+                "PropertiesChanged",
+                ":1.5",
+                "sa{sv}as",
+                &other
+            )),
+            Event::Other
+        );
+        let wrong_type = properties_body(&[("LockedHint", "u", 1)]);
+        assert_eq!(
+            read(signal_on(
+                SESSION_1,
+                PROPERTIES,
+                "PropertiesChanged",
+                ":1.5",
+                "sa{sv}as",
+                &wrong_type
+            )),
+            Event::Other
+        );
+        // Every cut of a property change is refused or nothing, and never a panic.
+        let body = properties_body(&[("LockedHint", "b", 1)]);
+        for cut in 0..body.len() {
+            let message = parse(&signal_on(
+                SESSION_1,
+                PROPERTIES,
+                "PropertiesChanged",
+                ":1.5",
+                "sa{sv}as",
+                &body[..cut],
+            ))
+            .expect("reads");
+            assert_eq!(classify(&message), Event::Other, "cut at {cut}");
+        }
+    }
+
+    /// A method return with the given body, for the `ListSessions` answer.
+    fn reply_body(server: &mut UnixStream, to: u32, signature: &str, body: &[u8]) {
+        let mut fields = Writer(Vec::new());
+        fields.align(8);
+        fields.0.extend_from_slice(&[5, 1, b'u', 0]);
+        fields.0.extend_from_slice(&to.to_le_bytes());
+        fields.field(8, "g", signature);
+        let mut m = vec![b'l', 2, 0, 1];
+        m.extend_from_slice(&u32::try_from(body.len()).expect("small").to_le_bytes());
+        m.extend_from_slice(&99_u32.to_le_bytes());
+        m.extend_from_slice(&u32::try_from(fields.0.len()).expect("small").to_le_bytes());
+        m.extend_from_slice(&fields.0);
+        while m.len() % 8 != 0 {
+            m.push(0);
+        }
+        m.extend_from_slice(body);
+        server.write_all(&m).expect("send");
+    }
+
+    /// What `ListSessions` answers: (user, session object path) for each session.
+    fn sessions_body(sessions: &[(u32, &str)]) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.u32(0);
+        w.align(8);
+        let start = w.0.len();
+        for (uid, path) in sessions {
+            w.align(8);
+            w.string("c1");
+            w.u32(*uid);
+            w.string("someone");
+            w.string("seat0");
+            w.string(path);
+        }
+        let len = u32::try_from(w.0.len() - start).expect("small");
+        w.0[0..4].copy_from_slice(&len.to_le_bytes());
+        w.0
+    }
+
+    /// A screen lock wipes the user of that session and nobody else, and only when logind's own
+    /// connection says so: a lock from another sender, a hint that is false and a session that
+    /// logind no longer lists call nothing (M-11, M-158).
+    #[test]
+    fn a_screen_lock_wipes_the_user_of_that_session_only() {
+        let (client, server) = UnixStream::pair().expect("pair");
+        let bus_thread = thread::spawn(move || {
+            let mut server = server;
+            greet(&mut server, Some(":1.5"));
+            let inhibit = next_call(&mut server);
+            let (_read_end, held) = UnixStream::pair().expect("pair");
+            let write_end = OwnedFd::from(held);
+            reply(&mut server, inhibit.serial, Some(&write_end));
+            let answer = |server: &mut UnixStream| {
+                let ask = next_call(server);
+                assert_eq!(ask.member.as_deref(), Some("ListSessions"));
+                reply_body(
+                    server,
+                    ask.serial,
+                    "a(susso)",
+                    &sessions_body(&[(1000, SESSION_1), (1001, SESSION_2)]),
+                );
+            };
+            // A stranger's lock: no question is asked.
+            server
+                .write_all(&lock_signal(SESSION_1, ":1.9"))
+                .expect("stranger");
+            // Logind's lock of the first session, then a hint that is false (nothing), then a
+            // hint that is true for the second, then a session that is not listed.
+            server
+                .write_all(&lock_signal(SESSION_1, ":1.5"))
+                .expect("lock");
+            answer(&mut server);
+            server
+                .write_all(&hint_signal(SESSION_2, ":1.5", false))
+                .expect("hint off");
+            server
+                .write_all(&hint_signal(SESSION_2, ":1.5", true))
+                .expect("hint on");
+            answer(&mut server);
+            server
+                .write_all(&lock_signal("/org/freedesktop/login1/session/_99", ":1.5"))
+                .expect("gone");
+            answer(&mut server);
+            drop(write_end);
+        });
+        let mut bus = Bus::over(client, 1000).expect("handshake");
+        bus.watch_events().expect("matches");
+        let locked = std::cell::RefCell::new(Vec::new());
+        let error = watch(
+            &mut bus,
+            || panic!("no sleep"),
+            || {},
+            |uid| locked.borrow_mut().push(uid),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "the bus closed");
+        assert_eq!(
+            *locked.borrow(),
+            [1000, 1001],
+            "each user of a locked session, once"
+        );
+        bus_thread.join().expect("the bus thread");
     }
 
     /// A bus that never answers ends the call instead of hanging the listener for good.
