@@ -608,7 +608,7 @@ fn guard_learning_shows_the_state_and_guard_except_asks_for_the_passphrase() {
     if !can_run("guard_learning_shows_the_state_and_guard_except_asks_for_the_passphrase") {
         return;
     }
-    let (root, socket) = daemon_store("cli-daemon-learning");
+    let (root, socket) = daemon_store("cli-daemon-learn");
     let daemon = start(&root, &socket);
     let store = target_dir("cli-learning-unused");
     assert_eq!(
