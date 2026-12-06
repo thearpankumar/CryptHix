@@ -239,7 +239,7 @@ fn daemon_questions_actor() {
     // programs and the second read shows its tree.
     let first = telemetry(&socket).expect("telemetry");
     println!("actor: baseline programs={}", first.programs.len());
-    let dir = PathBuf::from(std::env::var("CRYPTHIX_VM_DIR").unwrap_or_else(|_| "/dev/shm".into()));
+    let dir = PathBuf::from(std::env::var_os("WORK_DIR").expect("a folder of the daemon's user"));
     for n in 0..300 {
         fs::write(dir.join(format!("tele-{n}")), b"x").expect("writes");
         drop(fs::read(dir.join(format!("tele-{n}"))));
@@ -322,6 +322,10 @@ fn the_helper_answers_the_daemons_questions_and_refuses_a_stranger_and_tells_a_l
         status::read(&root.join(status::STATUS_FILE)).is_ok()
     });
 
+    let work = root.join("work");
+    fs::create_dir(&work).expect("folder");
+    chown(&work, Some(DAEMON_UID), Some(DAEMON_UID)).expect("owner");
+
     // Root is not the daemon: every question is refused before its bytes are read.
     println!("stranger (root)");
     assert!(matches!(
@@ -348,6 +352,7 @@ fn the_helper_answers_the_daemons_questions_and_refuses_a_stranger_and_tells_a_l
                 "--test-threads=1",
             ])
             .env("HELPER_SOCKET", &socket)
+            .env("WORK_DIR", &work)
             .env("EXPECT", expect)
             .uid(DAEMON_UID)
             .gid(DAEMON_UID)
