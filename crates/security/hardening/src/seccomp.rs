@@ -451,7 +451,7 @@ const ARG2_LOW: u32 = 32;
 /// Offset of the fourth argument's low word: the flags of `mmap`.
 const ARG3_LOW: u32 = 40;
 
-/// The classic BPF program of the inspector's filter: [`INSPECTOR_CALLS`], `openat` only with
+/// The classic BPF program of the inspector's filter: the calls of `INSPECTOR_CALLS`, `openat` only with
 /// exactly `O_RDONLY | O_CLOEXEC` or `O_PATH | O_CLOEXEC`, so no open can write, create, truncate
 /// or follow a link it was not asked to, and `mmap` only for anonymous memory, so no file it
 /// opens can be mapped and read. Another call fails with `EPERM`; another architecture or an x32
