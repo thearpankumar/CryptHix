@@ -19,7 +19,7 @@ crypthix-policy = { version = "0.0.0", path = "../../../crates/access/policy" }
 crypthix-hardening = { version = "0.0.0", path = "../../../crates/security/hardening" }
 crypthix-guard = { version = "0.0.0", path = "../../../crates/security/guard" }
 crypthix-fs = { version = "0.0.0", path = "../../../crates/access/fs" }
-crypthix-keys = { version = "0.0.0", path = "../../../crates/engine/keys" }
+crypthix-keys = { version = "0.0.0", path = "../../../crates/engine/keys", features = ["tpm"] }
 crypthix-log = { version = "0.0.0", path = "../../../crates/engine/log" }
 crypthix-snapshot = { version = "0.0.0", path = "../../../crates/engine/snapshot" }
 crypthix-store = { version = "0.0.0", path = "../../../crates/engine/store" }

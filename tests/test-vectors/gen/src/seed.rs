@@ -1771,7 +1771,7 @@ pub fn seeds() -> Vec<Seed> {
     out
 }
 
-/// The seeds of the key-file targets from TV-06, TV-08, TV-14 and TV-16: each test's own inputs
+/// The seeds of the key-file targets from TV-06, TV-08, TV-14, TV-16 and TV-26: each test's own inputs
 /// laid out as the target reads them, so the fuzzer starts from files that open and from each
 /// rule broken once.
 #[allow(clippy::too_many_lines, reason = "one table of layouts")]
@@ -1784,7 +1784,7 @@ fn key_file_seeds() -> Vec<Seed> {
         Option<u8>,
         &'static [&'static str],
     );
-    const LAYOUTS: [Layout; 12] = [
+    const LAYOUTS: [Layout; 14] = [
         (
             "TV-06",
             "KeyringFile",
@@ -1821,6 +1821,14 @@ fn key_file_seeds() -> Vec<Seed> {
             &["rootKey", "vaultId", "file"],
         ),
         ("TV-08", "SlotParse", SeedTarget::SlotParse, None, &["file"]),
+        ("TV-26", "TpmSlot", SeedTarget::SlotParse, None, &["file"]),
+        (
+            "TV-26",
+            "TpmProtector",
+            SeedTarget::KeyFile,
+            Some(3),
+            &["rootKey", "vaultId", "file"],
+        ),
         (
             "TV-15",
             "StateFile",

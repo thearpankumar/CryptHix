@@ -31,7 +31,7 @@ impl Pin {
     }
 
     /// Lends the `authValue` to the TPM call that needs it.
-    pub(crate) fn with_auth<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
+    pub fn with_auth<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
         self.0.with_bytes_for_tpm(f)
     }
 }

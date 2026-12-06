@@ -2,6 +2,7 @@
 //! FS-36, FS-37, section 9).
 
 use crypthix_crypto::key::{KdfKey, SealKey};
+use crypthix_keys::tpm::parse_tpm_protector;
 use crypthix_keys::{
     KeysError, open_device_key_file, open_epoch_file, open_keyring_file, open_log_key_file,
     open_vault_sign_file, seal_device_key_file, seal_epoch_file, seal_keyring_file,
@@ -97,16 +98,37 @@ pub fn key_file_open(data: &[u8]) {
             }
             Err(error) => known(&error),
         },
-        _ => match open_device_key_file(file, &root, &vault) {
-            Ok((device_id, device)) => {
-                let again =
-                    seal_device_key_file(&root, &vault, &device_id, &device).expect("seals");
-                let (second_id, second) =
-                    open_device_key_file(&again, &root, &vault).expect("opens again");
-                assert_eq!(second_id, device_id);
-                assert_eq!(second.verifying_key(), device.verifying_key());
+        _ => {
+            tpm_protector(file);
+            match open_device_key_file(file, &root, &vault) {
+                Ok((device_id, device)) => {
+                    let again =
+                        seal_device_key_file(&root, &vault, &device_id, &device).expect("seals");
+                    let (second_id, second) =
+                        open_device_key_file(&again, &root, &vault).expect("opens again");
+                    assert_eq!(second_id, device_id);
+                    assert_eq!(second.verifying_key(), device.verifying_key());
+                }
+                Err(error) => known(&error),
             }
-            Err(error) => known(&error),
-        },
+        }
+    }
+}
+
+/// A device key file with a TPM protector reads to fields within the limits of 9.6, or to a
+/// format error; a file the root opener opens has no TPM protector the reader could also take.
+fn tpm_protector(file: &[u8]) {
+    match parse_tpm_protector(file) {
+        Ok(info) => {
+            assert!(info.kind == 2 || info.kind == 3);
+            assert_eq!(
+                info.kind == 3,
+                info.blob.pin,
+                "the kind and the PIN flag differ"
+            );
+            assert!(info.blob.signed.len() <= 8);
+            assert!((1..=8).contains(&info.blob.pcrs.as_slice().len()));
+        }
+        Err(error) => known(&error),
     }
 }

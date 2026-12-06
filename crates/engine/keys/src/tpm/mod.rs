@@ -12,6 +12,7 @@ mod blob;
 mod device;
 mod device_key;
 mod error;
+#[cfg(feature = "tpm-device")]
 mod esapi;
 #[cfg(test)]
 mod fake;
@@ -24,10 +25,11 @@ mod slot;
 pub use blob::{MAX_SIGNED_POLICIES, SignedPolicy, TpmBlob};
 pub use device::{SealRequest, TpmDevice, UnsealRequest};
 pub use device_key::{
-    PROTECTOR_TPM, PROTECTOR_TPM_PIN, open_device_key_file_tpm, reseal_device_key_file_tpm,
-    seal_device_key_file_tpm,
+    PROTECTOR_TPM, PROTECTOR_TPM_PIN, TpmProtectorInfo, open_device_key_file_tpm,
+    parse_tpm_protector, reseal_device_key_file_tpm, seal_device_key_file_tpm,
 };
 pub use error::{TpmError, classify_response_code};
+#[cfg(feature = "tpm-device")]
 pub use esapi::EsapiTpm;
 pub use pin::Pin;
 pub use policy::{
@@ -39,4 +41,5 @@ pub use slot::{
     SLOT_KIND_TPM, TpmSlotInfo, TpmSlotParams, open_tpm_slot, parse_tpm_slot, reseal_tpm_slot,
     seal_tpm_slot,
 };
+#[cfg(feature = "tpm-device")]
 pub use tss_esapi::TctiNameConf;

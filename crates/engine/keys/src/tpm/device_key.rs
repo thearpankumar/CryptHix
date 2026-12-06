@@ -127,16 +127,32 @@ struct Opened {
     blob: TpmBlob,
 }
 
-fn open_inner(
-    tpm: &mut impl TpmDevice,
-    file: &[u8],
-    vault_id: &VaultId,
-    pin: Option<&Pin>,
-) -> Result<Opened, TpmError> {
+/// The clear fields of a device key file with a TPM protector, checked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TpmProtectorInfo {
+    /// `device_id`.
+    pub device_id: DeviceId,
+    /// The device's public key, which the opened seed must give.
+    pub public_key: VerifyingKey,
+    /// 2 (TPM) or 3 (TPM and PIN).
+    pub kind: u8,
+    /// The `tpm` map.
+    pub blob: TpmBlob,
+    wrap: [u8; 104],
+    tpm_map: Vec<u8>,
+}
+
+/// Reads the clear fields of a device key file and its one TPM protector.
+///
+/// # Errors
+///
+/// In the order of FS-93: the preamble and CBOR errors, `Schema`, `MissingKey` for a file with no
+/// TPM protector, `Schema` for two, `Binding` for a kind that disagrees with the map's PIN flag.
+pub fn parse_tpm_protector(file: &[u8]) -> Result<TpmProtectorInfo, KeysError> {
     let document = document(unframe(file, FileType::DeviceKey)?)?;
     let mut map = document.root().map()?;
     let device_id = DeviceId::try_from_bytes(map.required(-1)?.bytes_exact()?)?;
-    let sig_pk = VerifyingKey::from_bytes(&map.required(-2)?.bytes_exact()?)?;
+    let public_key = VerifyingKey::from_bytes(&map.required(-2)?.bytes_exact()?)?;
     let mut found: Option<(u8, [u8; 104], TpmBlob, Vec<u8>)> = None;
     for protector in map.required(-3)?.array()? {
         let mut protector = protector?.map()?;
@@ -163,11 +179,35 @@ fn open_inner(
     if (kind == PROTECTOR_TPM_PIN) != blob.pin {
         return Err(FormatError::Binding.into());
     }
+    Ok(TpmProtectorInfo {
+        device_id,
+        public_key,
+        kind,
+        blob,
+        wrap,
+        tpm_map,
+    })
+}
+
+fn open_inner(
+    tpm: &mut impl TpmDevice,
+    file: &[u8],
+    vault_id: &VaultId,
+    pin: Option<&Pin>,
+) -> Result<Opened, TpmError> {
+    let TpmProtectorInfo {
+        device_id,
+        public_key,
+        kind,
+        blob,
+        wrap,
+        tpm_map,
+    } = parse_tpm_protector(file)?;
     let key = unseal_object(tpm, &blob, pin)?;
     let device =
         cx_aead::open_key::<SigningKey>(&key, &aad(vault_id, &device_id, kind, &tpm_map), &wrap)
             .map_err(KeysError::from)?;
-    if device.verifying_key() != sig_pk {
+    if device.verifying_key() != public_key {
         return Err(FormatError::Binding.into());
     }
     Ok(Opened {

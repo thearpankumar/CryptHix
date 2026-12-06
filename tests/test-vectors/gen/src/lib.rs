@@ -51,6 +51,7 @@ mod tv22;
 mod tv23;
 mod tv24;
 mod tv25;
+mod tv26;
 mod vector_set;
 mod zstd_frame;
 

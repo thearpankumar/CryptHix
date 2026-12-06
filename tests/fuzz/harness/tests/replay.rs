@@ -71,8 +71,8 @@ const MIN_SEEDS: [(&str, usize); 46] = [
     // TV-06: the keyring, epoch, vault signing key, device key and log key files with their keys and
     // vault IDs, each rule broken once; TV-08: the slot files; TV-16: the recovery texts with
     // their vault IDs; TV-14: the configs, certificates and device sets with their pins.
-    ("key_file_open", 40),
-    ("slot_parse", 27),
+    ("key_file_open", 51),
+    ("slot_parse", 58),
     ("recovery_decode", 22),
     ("trust_open", 60),
     // TV-15: the state files and the maps the target signs itself.
