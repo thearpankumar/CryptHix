@@ -21,7 +21,7 @@
 //! paths, the holes and the places segments lie), so a commit that touches one folder reads that
 //! folder and no more.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::iter::Peekable;
 
 use crypthix_types::format_error::FormatError;
@@ -70,6 +70,21 @@ fn just_after(key: &[u8]) -> Vec<u8> {
     next
 }
 
+// How many holes the lookups and insertions of this thread looked at, for the test that shows the
+// cost of a key follows the depth of its path and the log of the holes, not their number.
+#[cfg(test)]
+thread_local! {
+    pub(super) static HOLE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `count` holes looked at.
+fn hole_visits(count: usize) {
+    #[cfg(test)]
+    HOLE_VISITS.with(|visits| visits.set(visits.get() + count.max(1)));
+    #[cfg(not(test))]
+    let _ = count;
+}
+
 /// A part of a segment's region the segment does not show.
 #[derive(Clone, Debug)]
 enum Hole {
@@ -80,13 +95,6 @@ enum Hole {
 }
 
 impl Hole {
-    fn covers(&self, key: &[u8]) -> bool {
-        match self {
-            Hole::Key(hole) => hole == key,
-            Hole::Tree(hole) => region_contains(hole, key),
-        }
-    }
-
     /// The path the hole starts at.
     fn start(&self) -> &[u8] {
         match self {
@@ -103,13 +111,101 @@ impl Hole {
     }
 }
 
+/// The holes of a segment, in two sorted sets so that whether a path is out costs a probe for
+/// each of its folders and a log of the holes, not a scan of them (a removal of all but 20 of
+/// 50,000 files one by one held 50,000 holes and asked this for each path).
+#[derive(Clone, Debug, Default)]
+struct Holes {
+    /// Paths that are out, each alone.
+    keys: BTreeSet<Vec<u8>>,
+    /// Paths that are out with everything below them.
+    trees: BTreeSet<Vec<u8>>,
+}
+
+impl FromIterator<Hole> for Holes {
+    fn from_iter<I: IntoIterator<Item = Hole>>(holes: I) -> Self {
+        let mut all = Self::default();
+        for hole in holes {
+            all.insert(hole);
+        }
+        all
+    }
+}
+
+impl Holes {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.keys.len() + self.trees.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Hole> + '_ {
+        let keys = self.keys.iter().map(|path| Hole::Key(path.clone()));
+        keys.chain(self.trees.iter().map(|path| Hole::Tree(path.clone())))
+    }
+
+    fn insert(&mut self, hole: Hole) {
+        match hole {
+            Hole::Key(path) => self.keys.insert(path),
+            Hole::Tree(path) => self.trees.insert(path),
+        };
+    }
+
+    /// The outermost tree hole whose region holds `path` (the path itself included).
+    fn tree_over(&self, path: &[u8]) -> Option<&[u8]> {
+        if self.trees.is_empty() {
+            return None;
+        }
+        let folders = path
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'/')
+            .map(|(at, _)| &path[..at]);
+        for prefix in std::iter::once(&path[..0]).chain(folders).chain([path]) {
+            hole_visits(1);
+            if let Some(found) = self.trees.get(prefix) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn covers(&self, key: &[u8]) -> bool {
+        hole_visits(1);
+        self.keys.contains(key) || self.tree_over(key).is_some()
+    }
+
+    /// Drops the holes that start at `path` or below it.
+    fn drop_region(&mut self, path: &[u8]) {
+        use std::ops::Bound::{Excluded, Included};
+        for set in [&mut self.keys, &mut self.trees] {
+            if path.is_empty() {
+                set.clear();
+                continue;
+            }
+            let (alone_end, below_lo, below_hi) =
+                (just_after(path), below_start(path), after_region(path));
+            let doomed: Vec<Vec<u8>> = set
+                .range::<[u8], _>((Included(path), Excluded(alone_end.as_slice())))
+                .chain(set.range::<[u8], _>((
+                    Included(below_lo.as_slice()),
+                    Excluded(below_hi.as_slice()),
+                )))
+                .cloned()
+                .collect();
+            for key in doomed {
+                set.remove(&key);
+            }
+        }
+    }
+}
+
 /// The base entries at and below `src` show at `dest` and below it, but for the holes (paths in
 /// the `dest` space).
 #[derive(Clone, Debug)]
 struct Segment {
     dest: Vec<u8>,
     src: Vec<u8>,
-    holes: Vec<Hole>,
+    holes: Holes,
 }
 
 impl Segment {
@@ -117,7 +213,10 @@ impl Segment {
         Self {
             dest: Vec::new(),
             src: Vec::new(),
-            holes: Vec::new(),
+            holes: Holes {
+                keys: BTreeSet::new(),
+                trees: BTreeSet::new(),
+            },
         }
     }
 
@@ -126,14 +225,12 @@ impl Segment {
     }
 
     fn excluded(&self, key: &[u8]) -> bool {
-        self.holes.iter().any(|hole| hole.covers(key))
+        self.holes.covers(key)
     }
 
     /// Whether `path` lies in a tree hole: nothing at or below it shows.
     fn excluded_tree_of(&self, path: &[u8]) -> bool {
-        self.holes
-            .iter()
-            .any(|hole| matches!(hole, Hole::Tree(tree) if region_contains(tree, path)))
+        self.holes.tree_over(path).is_some()
     }
 
     /// Whether the segment shows an entry at `key` if the base has one at its source.
@@ -164,28 +261,24 @@ impl Segment {
     /// Where a walk that stands at the dest path `key` goes on when `key` lies below a tree
     /// hole: the first path above that hole.
     fn hole_end(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.holes.iter().find_map(|hole| match hole {
-            Hole::Tree(path) if key != path.as_slice() && region_contains(path, key) => {
-                Some(after_region(path))
-            }
-            _ => None,
-        })
+        // The tree hole that is outermost is the one the walk leaves; one that is the key itself
+        // is where it stands.
+        let over = self.holes.tree_over(key).filter(|path| *path != key)?;
+        Some(after_region(over))
     }
 
     /// Takes a hole in, dropping what it makes redundant; no change if it is already covered.
     fn add_hole(&mut self, hole: Hole) {
-        if self.holes.iter().any(|known| match (known, &hole) {
-            (Hole::Tree(path), _) => region_contains(path, hole.start()),
-            (Hole::Key(path), Hole::Key(new)) => path == new,
-            (Hole::Key(_), Hole::Tree(_)) => false,
-        }) {
+        if self.holes.covers(hole.start()) && !matches!(hole, Hole::Tree(_)) {
+            return;
+        }
+        if matches!(hole, Hole::Tree(_)) && self.holes.tree_over(hole.start()).is_some() {
             return;
         }
         if let Hole::Tree(path) = &hole {
-            self.holes
-                .retain(|known| !region_contains(path, known.start()));
+            self.holes.drop_region(path);
         }
-        self.holes.push(hole);
+        self.holes.insert(hole);
     }
 
     /// The segment with every path at or below `from` (its region and its holes) at `to`
@@ -282,9 +375,7 @@ impl Segment {
 
     /// The segment shows nothing: a hole takes out its whole region.
     fn is_empty(&self) -> bool {
-        self.holes
-            .iter()
-            .any(|hole| matches!(hole, Hole::Tree(path) if region_contains(path, &self.dest)))
+        self.holes.tree_over(&self.dest).is_some()
     }
 }
 
@@ -1003,7 +1094,7 @@ impl Overlay {
         for segment in &mut self.segments {
             if !segment.is_root() && region_contains(path, &segment.dest) {
                 // The whole segment lies in the removed folder.
-                segment.holes.push(Hole::Tree(segment.dest.clone()));
+                segment.holes.insert(Hole::Tree(segment.dest.clone()));
             } else if region_contains(&segment.dest, path) {
                 segment.add_hole(Hole::Tree(path.to_vec()));
             }
@@ -1168,10 +1259,10 @@ impl Overlay {
             if !segment.is_root() {
                 tree(&segment.dest, &mut intervals);
             }
-            for hole in &segment.holes {
+            for hole in segment.holes.iter() {
                 match hole {
-                    Hole::Key(path) => point(path, &mut intervals),
-                    Hole::Tree(path) => tree(path, &mut intervals),
+                    Hole::Key(path) => point(&path, &mut intervals),
+                    Hole::Tree(path) => tree(&path, &mut intervals),
                 }
             }
         }

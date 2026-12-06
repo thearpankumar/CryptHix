@@ -811,3 +811,53 @@ mod random {
         }
     }
 }
+
+/// Removing nearly every file of a folder one by one, and reading the result, looks at the holes
+/// a number of times that grows a little faster than the files, not with their square: a hole
+/// list that is scanned for every path made a removal of all but 20 of 50,000 files take 389 s.
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn removing_most_of_a_folder_path_by_path_costs_little_more_than_linear() {
+    let work = |files: usize| {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..files)
+            .map(|n| Change::PutSymlink {
+                path: path(&format!("d/f{n:05}")),
+                target: SymlinkTarget::try_new(b"t").expect("target"),
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            None,
+        )
+        .expect("opens");
+        let base = Some(&reader);
+        let mut overlay = Overlay::new(usize::MAX, 0);
+        crate::write::overlay::HOLE_VISITS.with(|visits| visits.set(0));
+        for n in 20..files {
+            overlay
+                .remove(base, format!("d/f{n:05}").as_bytes())
+                .expect("removes");
+        }
+        assert_eq!(overlay.below(base, b"d").count(), 20, "the rest shows");
+        let changes = overlay.changes(base).count();
+        assert_eq!(changes, files - 20, "every removal is a change");
+        crate::write::overlay::HOLE_VISITS.with(std::cell::Cell::get)
+    };
+    let (small, large) = (work(500), work(2_000));
+    // Four times the files: linear is 4, with logs about 5, the square 16.
+    assert!(
+        large < small * 8,
+        "{small} holes looked at for 500 files and {large} for 2,000"
+    );
+}
