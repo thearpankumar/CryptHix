@@ -110,6 +110,7 @@ impl HolderRequest {
         let windows;
         let scope_text;
         let tpm_text;
+        let notify_text;
         let (op, flag, path, decision, id) = match &self.request {
             Request::Status => (1_u8, false, "", 0, 0),
             Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
@@ -220,6 +221,25 @@ impl HolderRequest {
                 (42, *polkit, tpm_text.as_str(), u8::from(*pin), 0)
             }
             Request::UnlockTpm { pin } => (43, *pin, "", 0, 0),
+            Request::NotifyList => (44, false, "", 0, 0),
+            Request::NotifyAdd {
+                format,
+                url,
+                polkit,
+            } => {
+                notify_text = format!("{format} {url}");
+                (45, *polkit, notify_text.as_str(), 0, 0)
+            }
+            Request::NotifyRemove { id, polkit } => {
+                notify_text = crate::request::id16_hex(id);
+                (46, *polkit, notify_text.as_str(), 0, 0)
+            }
+            Request::NotifyTest { id } => {
+                notify_text = id
+                    .as_ref()
+                    .map_or_else(String::new, crate::request::id16_hex);
+                (47, false, notify_text.as_str(), 0, 0)
+            }
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -373,6 +393,29 @@ impl HolderRequest {
                 polkit,
             },
             (43, pin, true) => Request::UnlockTpm { pin },
+            (44, false, true) => Request::NotifyList,
+            (45, polkit, false) => {
+                let (format, url) = path.split_once(' ').ok_or(InternalError)?;
+                if format.is_empty() || url.is_empty() {
+                    return Err(InternalError);
+                }
+                Request::NotifyAdd {
+                    format: format.to_owned(),
+                    url: url.to_owned(),
+                    polkit,
+                }
+            }
+            (46, polkit, false) => Request::NotifyRemove {
+                id: crate::request::id16_from_hex(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (47, false, _) => Request::NotifyTest {
+                id: if path.is_empty() {
+                    None
+                } else {
+                    Some(crate::request::id16_from_hex(&path).ok_or(InternalError)?)
+                },
+            },
             (35, false, true) if decision == 0 && (1..=crate::request::MAX_ID).contains(&id) => {
                 Request::IncidentShow { incident: id }
             }
@@ -756,6 +799,18 @@ mod tests {
             },
             Request::UnlockTpm { pin: true },
             Request::UnlockTpm { pin: false },
+            Request::NotifyList,
+            Request::NotifyAdd {
+                format: "siem".into(),
+                url: "https://siem.example.org:6514/in".into(),
+                polkit: false,
+            },
+            Request::NotifyRemove {
+                id: [7; 16],
+                polkit: true,
+            },
+            Request::NotifyTest { id: None },
+            Request::NotifyTest { id: Some([9; 16]) },
         ]
     }
 
@@ -881,6 +936,65 @@ mod tests {
                 Ok(message)
             );
         }
+    }
+
+    #[test]
+    fn a_notify_request_of_another_shape_than_the_encoder_writes_is_refused() {
+        let wire = |request: Request| {
+            HolderRequest {
+                uid: 1,
+                gid: 2,
+                pid: 3,
+                start_ticks: 4,
+                request,
+            }
+            .encode()
+            .expect("within the limits")
+        };
+        // The fixed part is 4 + 4 + 4 + 8 + 1 + 1 (version, uid, gid, pid, ticks, then op).
+        let op_at = 21;
+        let mut named = wire(Request::NotifyRemove {
+            id: [7; 16],
+            polkit: false,
+        });
+        named[op_at] = 44;
+        assert!(HolderRequest::decode(&named).is_err(), "a list names none");
+        let mut zero = wire(Request::NotifyRemove {
+            id: [7; 16],
+            polkit: false,
+        });
+        let text_at = zero.len() - 32;
+        zero[text_at..].fill(b'0');
+        assert!(HolderRequest::decode(&zero).is_err(), "an ID of zeros");
+        let mut upper = wire(Request::NotifyTest {
+            id: Some([0xab; 16]),
+        });
+        let last = upper.len() - 1;
+        upper[last] = b'B';
+        assert!(
+            HolderRequest::decode(&upper).is_err(),
+            "one spelling of an ID"
+        );
+        let mut flagged = wire(Request::NotifyTest { id: None });
+        flagged[op_at + 1] = 1;
+        assert!(
+            HolderRequest::decode(&flagged).is_err(),
+            "a test asks no presence"
+        );
+        let mut nonsense = wire(Request::NotifyAdd {
+            format: "slack".into(),
+            url: "https://a.org/".into(),
+            polkit: false,
+        });
+        let space = nonsense
+            .iter()
+            .position(|b| *b == b' ')
+            .expect("a space between the format and the URL");
+        nonsense[space] = b'x';
+        assert!(
+            HolderRequest::decode(&nonsense).is_err(),
+            "no format and URL"
+        );
     }
 
     #[test]

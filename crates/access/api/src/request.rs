@@ -513,6 +513,35 @@ pub enum Request {
         /// Whether the slot has a PIN, which the pipe holds.
         pin: bool,
     },
+    /// Lists the caller's notice destinations (M4): each one's ID, format and host, never the
+    /// rest of its URL, where a secret sits. No presence: it reads what the log approved.
+    NotifyList,
+    /// Adds a destination for notices (M4, M-163), a protected action: presence (one descriptor
+    /// with the passphrase unless `polkit`) and a signed entry that names the new list by its
+    /// hash. The daemon makes the destination's ID.
+    NotifyAdd {
+        /// `generic`, `slack` or `siem`.
+        format: String,
+        /// The `https` URL; the daemon refuses any other and any address it would never dial.
+        url: String,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Removes a destination, a protected action like [`Request::NotifyAdd`]: a removal would
+    /// silence the alerts.
+    NotifyRemove {
+        /// The destination's ID, as `notify list` shows it.
+        id: [u8; 16],
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Sends one signed test notice to a destination, or to every destination of the caller when
+    /// none is named. No presence: the notice holds no data of the vault and goes through the
+    /// bounded lanes of the other notices.
+    NotifyTest {
+        /// The destination's ID, or none for all.
+        id: Option<[u8; 16]>,
+    },
 }
 
 /// What the daemon says when it has no TPM or the vault has no TPM slot: no fault of the user, and
@@ -607,6 +636,30 @@ pub fn hash_from_hex(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// A destination's ID as 32 lower-case hex digits.
+#[must_use]
+pub fn id16_hex(id: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    id.iter().fold(String::with_capacity(32), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// A destination's ID from [`id16_hex`]'s text; `None` for anything else, an ID of zeros
+/// included (the daemon never makes one).
+#[must_use]
+pub fn id16_from_hex(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0_u8; 16];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    (out != [0; 16]).then_some(out)
+}
+
 /// The scope of an unfreeze as text: `vault`, or the tree's hash as hex.
 #[must_use]
 pub fn scope_text(scope: Option<&[u8; 32]>) -> String {
@@ -663,7 +716,9 @@ impl Request {
                     2
                 }
             }
-            Request::TpmRemove { polkit } => {
+            Request::TpmRemove { polkit }
+            | Request::NotifyAdd { polkit, .. }
+            | Request::NotifyRemove { polkit, .. } => {
                 if *polkit {
                     0
                 } else {
@@ -718,6 +773,8 @@ impl Request {
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
             | Request::AgentAdd { polkit: true, .. }
+            | Request::NotifyList
+            | Request::NotifyTest { .. }
             | Request::Approve { .. } => 0,
         }
     }
@@ -802,7 +859,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
     Some(match method {
         "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules"
         | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status"
-        | "guard_learning" | "incident_list" | "tpm_status" => &[],
+        | "guard_learning" | "incident_list" | "tpm_status" | "notify_list" => &[],
         "guard_except" => &["program", "polkit"],
         "guard_unfreeze" => &["scope", "polkit"],
         "guard_config" => &["text", "polkit"],
@@ -818,6 +875,9 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "tpm_enrol" => &["pcrs", "pin", "consent", "polkit"],
         "tpm_reseal" => &["states", "pin", "polkit"],
         "unlock_tpm" => &["pin"],
+        "notify_add" => &["format", "url", "polkit"],
+        "notify_remove" => &["destination", "polkit"],
+        "notify_test" => &["destination"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
         "snapshot_restore" => &["path", "seq", "time"],
@@ -1129,6 +1189,22 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
             polkit: flag("polkit")?,
         },
         "unlock_tpm" => Request::UnlockTpm { pin: flag("pin")? },
+        "notify_list" => Request::NotifyList,
+        "notify_add" => Request::NotifyAdd {
+            format: text(&value, "format")?.to_owned(),
+            url: text(&value, "url")?.to_owned(),
+            polkit: flag("polkit")?,
+        },
+        "notify_remove" => Request::NotifyRemove {
+            id: id16_from_hex(text(&value, "destination")?).ok_or(RequestError::Schema)?,
+            polkit: flag("polkit")?,
+        },
+        "notify_test" => Request::NotifyTest {
+            id: match optional_text(&value, "destination")? {
+                None => None,
+                Some(text) => Some(id16_from_hex(text).ok_or(RequestError::Schema)?),
+            },
+        },
         "put" => Request::Put {
             path: path()?,
             secret: flag("secret")?,
@@ -1354,6 +1430,32 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         | Request::IncidentClose { .. }
         | Request::IncidentRotate { .. }
         | Request::IncidentRevoke { .. } => incident_method(request),
+        Request::NotifyList => ("notify_list", vec![]),
+        Request::NotifyAdd {
+            format,
+            url,
+            polkit,
+        } => (
+            "notify_add",
+            vec![
+                ("format", Field::Str(format.clone())),
+                ("url", Field::Str(url.clone())),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::NotifyRemove { id, polkit } => (
+            "notify_remove",
+            vec![
+                ("destination", Field::Str(id16_hex(id))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::NotifyTest { id } => (
+            "notify_test",
+            id.iter()
+                .map(|id| ("destination", Field::Str(id16_hex(id))))
+                .collect(),
+        ),
         Request::Revoke { rule, policy } => (
             "revoke",
             vec![
@@ -2465,6 +2567,105 @@ mod tests {
         ] {
             assert_eq!(request.descriptors(), descriptors);
         }
+    }
+
+    #[test]
+    fn the_notify_requests_take_their_keys_and_an_id_of_32_lower_case_hex_digits() {
+        let id = "0102030405060708090a0b0c0d0e0f10";
+        let bytes: [u8; 16] = std::array::from_fn(|n| u8::try_from(n + 1).expect("small"));
+        assert_eq!(
+            parse(r#"{"id":1,"method":"notify_list"}"#),
+            Ok((1, Request::NotifyList))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"notify_add","format":"slack","url":"https://a.org/x"}"#),
+            Ok((
+                1,
+                Request::NotifyAdd {
+                    format: "slack".to_owned(),
+                    url: "https://a.org/x".to_owned(),
+                    polkit: false
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&format!(
+                r#"{{"id":1,"method":"notify_remove","destination":"{id}","polkit":true}}"#
+            )),
+            Ok((
+                1,
+                Request::NotifyRemove {
+                    id: bytes,
+                    polkit: true
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&format!(
+                r#"{{"id":1,"method":"notify_test","destination":"{id}"}}"#
+            )),
+            Ok((1, Request::NotifyTest { id: Some(bytes) }))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"notify_test"}"#),
+            Ok((1, Request::NotifyTest { id: None }))
+        );
+    }
+
+    #[test]
+    fn a_rendered_notify_request_parses_back_to_itself_and_a_bad_one_is_refused() {
+        let id: [u8; 16] = std::array::from_fn(|n| u8::try_from(n + 1).expect("small"));
+        for request in [
+            Request::NotifyList,
+            Request::NotifyAdd {
+                format: "generic".to_owned(),
+                url: "https://hooks.example.org/a/b".to_owned(),
+                polkit: true,
+            },
+            Request::NotifyRemove { id, polkit: false },
+            Request::NotifyRemove { id, polkit: true },
+            Request::NotifyTest { id: None },
+            Request::NotifyTest { id: Some(id) },
+        ] {
+            let bytes = render_request(9, &request);
+            assert_eq!(parse_request(&bytes), Ok((9, request)));
+        }
+        assert_eq!(id16_from_hex(&id16_hex(&id)), Some(id));
+        for bad in [
+            "",
+            "0102",
+            "0102030405060708090A0B0C0D0E0F10", // upper case: one spelling
+            "0102030405060708090a0b0c0d0e0f1g",
+            "00000000000000000000000000000000",
+            "0102030405060708090a0b0c0d0e0f1011",
+        ] {
+            assert_eq!(id16_from_hex(bad), None, "{bad:?}");
+        }
+        for bad in [
+            r#"{"id":1,"method":"notify_add","url":"https://a.org/"}"#,
+            r#"{"id":1,"method":"notify_add","format":"slack"}"#,
+            r#"{"id":1,"method":"notify_add","format":5,"url":"https://a.org/"}"#,
+            r#"{"id":1,"method":"notify_add","format":"slack","url":"https://a.org/","polkit":1}"#,
+            r#"{"id":1,"method":"notify_remove"}"#,
+            r#"{"id":1,"method":"notify_remove","destination":"abcd"}"#,
+            r#"{"id":1,"method":"notify_test","destination":"zz"}"#,
+            r#"{"id":1,"method":"notify_test","destination":5}"#,
+            r#"{"id":1,"method":"notify_list","polkit":true}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let descriptors = |request: Request| request.descriptors();
+        assert_eq!(
+            descriptors(Request::NotifyAdd {
+                format: String::new(),
+                url: String::new(),
+                polkit: false
+            }),
+            1
+        );
+        assert_eq!(descriptors(Request::NotifyRemove { id, polkit: true }), 0);
+        assert_eq!(descriptors(Request::NotifyTest { id: None }), 0);
+        assert_eq!(descriptors(Request::NotifyList), 0);
     }
 
     #[test]

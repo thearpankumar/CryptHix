@@ -767,7 +767,8 @@ pub fn change_guard_settings(
     }
 }
 
-/// Changes the vault's TPM slot (O3, M-16, M-19, A14): a protected action, so the decider checks
+/// Changes a protected setting that is kept apart from the policy, the vault's TPM slot (O3,
+/// M-16, M-19, A14) or the list of notice destinations (M4, M-163): a protected action, so the decider checks
 /// who asks (the installed command line on a terminal, outside every agent's tree), `prepare`
 /// runs the checks that need no presence and change nothing (the recovery text typed back, a TPM
 /// that answers) and gives the digest of what will change (the PCRs, the PIN flag, the consent,
@@ -789,7 +790,7 @@ pub fn change_guard_settings(
     clippy::too_many_arguments,
     reason = "the parts of one protected action, each of a different kind"
 )]
-pub fn tpm_change<T>(
+pub fn protected_change<T>(
     decider: &dyn Decider,
     ledger: &mut dyn Ledger,
     gate: &Mutex<PresenceGate>,
@@ -835,12 +836,13 @@ pub fn tpm_change<T>(
                 format!("the change could not be logged, so nothing was changed: {why}"),
             )
         })?;
+    let unchanged = match action {
+        ProtectedAction::NotifyConfig => "the notice destinations were not changed",
+        _ => "the TPM slot was not changed",
+    };
     apply(prepared).map_err(|failure| Failure {
         code: failure.code,
-        message: format!(
-            "{} The change is logged, but the TPM slot was not changed.",
-            failure.message
-        ),
+        message: format!("{} The change is logged, but {unchanged}.", failure.message),
     })
 }
 
@@ -1888,7 +1890,7 @@ mod tests {
             log: &log,
             drafts: Vec::new(),
         };
-        let result = tpm_change(
+        let result = protected_change(
             &decider,
             &mut ledger,
             &gate(),
@@ -1947,7 +1949,7 @@ mod tests {
                 log: &log,
                 drafts: Vec::new(),
             };
-            tpm_change(
+            protected_change(
                 &decider,
                 &mut ledger,
                 &gate(),

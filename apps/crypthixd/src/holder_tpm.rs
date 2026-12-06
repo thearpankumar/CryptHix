@@ -3,7 +3,7 @@
 //!
 //! The recovery text and the PIN arrive on a pipe the caller filled and closed, never in the
 //! request, so they pass no process but this one. A change shows presence and writes a signed
-//! entry before the slot file changes ([`approve::tpm_change`]); the recovery text is checked
+//! entry before the slot file changes ([`approve::protected_change`]); the recovery text is checked
 //! against the vault's own root secret before presence is asked (M-16), so a slot is never
 //! written for a user who has not shown that the vault opens without the TPM (T-51).
 
@@ -560,7 +560,7 @@ pub fn run_change(
             message: NOT_AVAILABLE.to_owned(),
         });
     }
-    approve::tpm_change(
+    approve::protected_change(
         decider,
         ledger,
         gate,
