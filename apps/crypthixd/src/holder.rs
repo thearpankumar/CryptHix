@@ -3594,7 +3594,7 @@ pub fn run_with(
     // as the same user from the same executable. A helper that is not there yet or that does not
     // answer is no reason to stop: a mount then asks again and is refused if it is still not
     // registered.
-    let _ = crypthix_fs::guard_client::register_holder(&helper);
+    let _ = crypthix_fs::helper_client::register_holder(&helper);
     let daemon_uid = rustix::process::geteuid().as_raw();
     let shared = Arc::new(Shared {
         root: StoreRoot::new(store_root, daemon_uid),

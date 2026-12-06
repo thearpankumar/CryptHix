@@ -163,7 +163,7 @@ pub fn start(
     // asks once more. Another key holder being alive keeps the refusal.
     let device = match ask() {
         Err(ClientError::Refused(Status::NotAllowed))
-            if crypthix_fs::guard_client::register_holder(helper).is_ok() =>
+            if crypthix_fs::helper_client::register_holder(helper).is_ok() =>
         {
             ask()
         }
