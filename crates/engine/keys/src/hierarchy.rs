@@ -309,8 +309,8 @@ pub fn create_vault(
 
 /// The key files of a store, by kind.
 #[derive(Default)]
-struct KeyFiles {
-    slots: Vec<SlotId>,
+pub(crate) struct KeyFiles {
+    pub(crate) slots: Vec<SlotId>,
     keyrings: Vec<KeyringGen>,
     epochs: Vec<Epoch>,
     log_key: bool,
@@ -318,7 +318,10 @@ struct KeyFiles {
 
 /// Lists `keys/`, stopping with `Limit` as soon as a kind passes its bound, so a hostile listing
 /// costs no more than the bound.
-fn list_keys(backend: &dyn Backend, hints: &UnlockHints<'_>) -> Result<KeyFiles, KeysError> {
+pub(crate) fn list_keys(
+    backend: &dyn Backend,
+    hints: &UnlockHints<'_>,
+) -> Result<KeyFiles, KeysError> {
     let mut found = KeyFiles::default();
     let mut too_many = false;
     backend.list(StorePrefix::Keys, &mut |entry| {
@@ -440,6 +443,28 @@ pub(crate) fn unlock_with(
             opened.ok_or(last)?
         }
     };
+    finish_unlock(
+        backend,
+        vault_id,
+        root_commit,
+        &files,
+        hints,
+        root,
+        opened_slot,
+    )
+}
+
+/// What every credential shares once it has given the root secret: the commitment check and
+/// the opening of every key file under the root key.
+pub(crate) fn finish_unlock(
+    backend: &dyn Backend,
+    vault_id: &VaultId,
+    root_commit: &Hash32,
+    files: &KeyFiles,
+    hints: &UnlockHints<'_>,
+    root: RootSecret,
+    opened_slot: Option<(SlotId, KdfParams)>,
+) -> Result<Unlocked, KeysError> {
     root.check_commit(vault_id, root_commit)?;
     let root_key = root.root_key(vault_id)?;
     let master = open_vault_sign_file(

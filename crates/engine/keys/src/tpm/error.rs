@@ -37,6 +37,11 @@ pub enum TpmError {
     /// A slot with no PIN was asked for without the user's consent: at t = 1 the TPM alone would
     /// be the whole root (FS-97).
     SingleFactor,
+    /// The vault already has a TPM slot: remove it first. At most one is kept, so the slot cap of
+    /// the unlock path is never reached by enrolments (T-51).
+    AlreadyEnrolled,
+    /// The vault has no TPM slot.
+    NotEnrolled,
     /// No TPM could be reached.
     Unavailable,
     /// A TPM response code that none of the above names.
@@ -56,6 +61,8 @@ impl fmt::Display for TpmError {
             TpmError::RecoveryMismatch => "the recovery text is not this vault's",
             TpmError::SignerInvalid => "the policy signer derived for this ID is not a valid key",
             TpmError::SingleFactor => "a TPM slot with no PIN needs the user's consent",
+            TpmError::AlreadyEnrolled => "the vault already has a TPM slot",
+            TpmError::NotEnrolled => "the vault has no TPM slot",
             TpmError::Unavailable => "no TPM could be reached",
             TpmError::Device(_) => "the TPM returned an error",
         })

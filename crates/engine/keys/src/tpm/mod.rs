@@ -21,6 +21,7 @@ mod pin;
 mod policy;
 mod recovery_proof;
 mod slot;
+mod store;
 
 pub use blob::{MAX_SIGNED_POLICIES, SignedPolicy, TpmBlob};
 pub use device::{SealRequest, TpmDevice, UnsealRequest};
@@ -40,6 +41,9 @@ pub use recovery_proof::RecoveryProof;
 pub use slot::{
     SLOT_KIND_TPM, SingleFactorConsent, TpmSlotInfo, TpmSlotParams, open_tpm_slot, parse_tpm_slot,
     reseal_tpm_slot, seal_tpm_slot,
+};
+pub use store::{
+    EnrolParams, enrol_tpm, recovery_text, remove_tpm, reseal_tpm, tpm_slots, unlock_tpm,
 };
 #[cfg(all(feature = "tpm-device", target_os = "linux"))]
 pub use tss_esapi::TctiNameConf;

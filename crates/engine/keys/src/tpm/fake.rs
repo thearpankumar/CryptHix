@@ -48,6 +48,24 @@ impl FakeTpm {
         fresh
     }
 
+    /// The same chip in the same state with its objects, for a second boot's view.
+    pub(crate) fn cleared_keep_objects(&self) -> Self {
+        Self {
+            pcrs: self.pcrs.clone(),
+            objects: self
+                .objects
+                .iter()
+                .map(|o| Object {
+                    key: o.key,
+                    policy_digest: o.policy_digest,
+                    auth: o.auth,
+                })
+                .collect(),
+            failures: 0,
+            bus: Vec::new(),
+        }
+    }
+
     pub(crate) fn extend(&mut self, pcr: u8) {
         let value = self.pcrs.get_mut(&pcr).expect("pcr");
         *value = sha256(&[&value[..], b"extend"]);
