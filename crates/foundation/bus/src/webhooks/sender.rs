@@ -110,22 +110,31 @@ impl Sender {
 
     /// Redacts `event` and queues the notice at every destination; returns how many took it.
     /// A destination that is full counts the drop and the others are not affected.
+    /// A test notice is bounded as [`Sender::notify_to`]'s is.
     pub fn notify(&self, event: &RawEvent) -> usize {
         let notice = redact(event);
+        let test = notice.kind == NoticeKind::Test;
         self.destinations
             .iter()
-            .filter(|destination| destination.outbox.enqueue(&notice).is_ok())
+            .filter(|destination| {
+                if test {
+                    destination.outbox.enqueue_test(&notice).is_ok()
+                } else {
+                    destination.outbox.enqueue(&notice).is_ok()
+                }
+            })
             .count()
     }
 
     /// Redacts `event` and queues the notice at the destination named `id` alone (`crypthix
-    /// notify test`); returns 1, or 0 for no such destination or a full outbox.
+    /// notify test`); returns 1, or 0 for no such destination, an outbox that has no spare room
+    /// for a test (a test never takes the place of a real notice) or a failed one.
     pub fn notify_to(&self, id: &[u8; 16], event: &RawEvent) -> usize {
         let notice = redact(event);
         self.destinations
             .iter()
             .filter(|destination| destination.config.id == *id)
-            .filter(|destination| destination.outbox.enqueue(&notice).is_ok())
+            .filter(|destination| destination.outbox.enqueue_test(&notice).is_ok())
             .count()
     }
 

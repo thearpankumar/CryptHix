@@ -18,6 +18,10 @@ use crate::job::JobKind;
 /// How long a queued notice lives: a week, after which the queue itself removes it.
 const TTL_SECS: u64 = 7 * 24 * 3_600;
 
+/// The number of waiting notices at which a test notice is refused (see
+/// [`Outbox::enqueue_test`]).
+pub const TEST_ROOM: u64 = 16;
+
 /// How a failed delivery is tried again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RetryPolicy {
@@ -167,6 +171,28 @@ impl Outbox {
             self.state().stats.dropped.full += 1;
         }
         result
+    }
+
+    /// Queues a test notice (`crypthix notify test`) only while fewer than [`TEST_ROOM`] notices
+    /// wait, so tests can never hold more than that many of the outbox's places and never take
+    /// the room a real notice needs. A refusal is not counted as a drop: a test is not an alert.
+    ///
+    /// # Errors
+    ///
+    /// [`NotQueued`] when that many notices already wait, or the outbox is full or failed.
+    pub fn enqueue_test(&self, notice: &Notice) -> Result<(), NotQueued> {
+        let waiting = {
+            let stats = self.state().stats;
+            stats
+                .queued
+                .saturating_sub(stats.delivered)
+                .saturating_sub(stats.dropped.attempts)
+                .saturating_sub(stats.dropped.corrupt)
+        };
+        if waiting >= TEST_ROOM {
+            return Err(NotQueued);
+        }
+        self.publish(notice)
     }
 
     /// Queues the notice about drops. A refusal is not counted as a drop, so telling the owner

@@ -322,13 +322,25 @@ struct State {
     refused: HashMap<u32, u64>,
     /// How each user's last list went.
     setup: HashMap<u32, Setup>,
-    /// Test notices that wait to be sent, in the order they were asked: at most [`MAX_TESTS`].
+    /// Test notices that wait to be sent, in the order they were asked: at most [`MAX_TESTS`],
+    /// and at most [`MAX_TESTS_PER_USER`] of one user. They are sent only when no real notice
+    /// waits.
     tests: VecDeque<(u32, Option<[u8; 16]>, Notice)>,
+    /// When each user last asked for a test: one in [`TEST_EVERY`].
+    last_test: HashMap<u32, Instant>,
 }
 
-/// The most test notices that wait at once, over all users: a test is a command of the user, so
-/// a flood of them is a user's own, and it never holds a place a real notice would have.
+/// The most test notices that wait at once, over all users.
 const MAX_TESTS: usize = 8;
+/// The most test notices of one user that wait at once, so one user cannot fill the queue and
+/// refuse the others.
+const MAX_TESTS_PER_USER: usize = 2;
+/// The least time between two tests of one user: a test needs no presence, so a loop of them
+/// must not be a load on the destination, the link or the outbox.
+#[cfg(not(test))]
+const TEST_EVERY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const TEST_EVERY: Duration = Duration::from_millis(300);
 
 /// How long a notifier may take to answer one message.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
@@ -498,6 +510,9 @@ impl Notify {
             && held == token
         {
             state.served.remove(&uid);
+            // A test that waits for a user whose vault closed is not sent: it would be refused
+            // and counted as a drop.
+            state.tests.retain(|(owner, ..)| *owner != uid);
             state.lists.insert(
                 uid,
                 ToNotifier::Destinations {
@@ -525,14 +540,31 @@ impl Notify {
 
     /// Queues one test notice for `uid`: for the destination with that ID, or for all of the
     /// user's when none is named. A notice of kind test holds no data of the vault. False when the
-    /// user has no destination that is served, or when 8 tests already wait.
+    /// user has no destination that is served, when the user asked for another less than
+    /// [`TEST_EVERY`] ago, or when the user's share or the whole queue of waiting tests is full.
+    /// A test is sent after every real notice that waits and, at the destination, only into the
+    /// few places an outbox keeps for tests.
     #[must_use]
     pub fn test(&self, uid: u32, only: Option<[u8; 16]>, now: u64) -> bool {
         let notice = redact(&RawEvent::new(NoticeKind::Test, now));
         let mut state = self.state();
-        if !state.served.contains_key(&uid) || state.tests.len() >= MAX_TESTS {
+        let mine = state
+            .tests
+            .iter()
+            .filter(|(owner, ..)| *owner == uid)
+            .count();
+        let too_soon = state
+            .last_test
+            .get(&uid)
+            .is_some_and(|at| at.elapsed() < TEST_EVERY);
+        if !state.served.contains_key(&uid)
+            || state.tests.len() >= MAX_TESTS
+            || mine >= MAX_TESTS_PER_USER
+            || too_soon
+        {
             return false;
         }
+        state.last_test.insert(uid, Instant::now());
         state.tests.push_back((uid, only, notice));
         self.inner.wake.notify_one();
         true
@@ -675,16 +707,16 @@ impl State {
             self.refreshed = Some(Instant::now());
             return Some(ToNotifier::Status);
         }
-        // The tests of the owner come before the notices that wait, and never more than a few.
-        if let Some((uid, only, notice)) = self.tests.pop_front() {
-            return Some(ToNotifier::Notice { uid, only, notice });
+        // A real notice always goes before a test: a test is a command of the user and waits.
+        if let Some((uid, notice)) = self.lanes.pop() {
+            return Some(ToNotifier::Notice {
+                uid,
+                only: None,
+                notice,
+            });
         }
-        let (uid, notice) = self.lanes.pop()?;
-        Some(ToNotifier::Notice {
-            uid,
-            only: None,
-            notice,
-        })
+        let (uid, only, notice) = self.tests.pop_front()?;
+        Some(ToNotifier::Notice { uid, only, notice })
     }
 
     /// What an answer of the notifier changes here.
@@ -1054,6 +1086,11 @@ mod tests {
         assert_eq!((uid, only), (1000, Some([2; 16])));
         assert_eq!((notice.kind, notice.time), (NoticeKind::Test, 11));
         assert!(notice.programs.is_empty() && notice.incident.is_none() && notice.count == 0);
+        assert!(
+            !notify.test(1000, None, 12),
+            "a second test at once is refused"
+        );
+        std::thread::sleep(TEST_EVERY + Duration::from_millis(50));
         assert!(notify.test(1000, None, 12));
         let ToNotifier::Notice { only, .. } = next(&seen) else {
             panic!("a notice");
@@ -1066,12 +1103,13 @@ mod tests {
     }
 
     #[test]
-    fn the_waiting_test_notices_are_bounded_and_go_before_the_other_notices() {
+    fn the_waiting_test_notices_are_bounded_for_each_user_and_go_after_the_real_notices() {
         // A notifier that answers nothing until the test lets it, so everything waits.
         let (mine, theirs) = UnixStream::pair().expect("pair");
         let notify = Notify::new();
         assert!(notify.attach(mine));
         notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        notify.vault_opened(2000, [8; 16], &specs(1), &mut keys);
         // The first message is on the wire, and the writer waits for its answer.
         let first = {
             let bytes = read_message(&theirs).expect("the destinations");
@@ -1079,12 +1117,25 @@ mod tests {
         };
         assert!(matches!(first, ToNotifier::Destinations { .. }));
         notify.event(1000, &Event::KekRotation, 1);
+        // One user's flood is one test, then a refusal: a test every few seconds, never a queue.
         let taken = (0..1000).filter(|_| notify.test(1000, None, 2)).count();
-        assert_eq!(
-            taken, MAX_TESTS,
-            "the queue of tests holds {MAX_TESTS} and no more"
+        assert_eq!(taken, 1, "a loop of tests gets one in the time of one");
+        // The other user's test is still taken: one user's tests do not refuse another's.
+        assert!(
+            notify.test(2000, None, 3),
+            "another user's test is not refused"
         );
-        assert!(!notify.test(1000, None, 3), "a full queue is a no");
+        // A user's own share of the waiting tests is a few, and after the time another is taken.
+        std::thread::sleep(TEST_EVERY + Duration::from_millis(50));
+        assert!(
+            notify.test(1000, None, 4),
+            "a second test after the interval"
+        );
+        std::thread::sleep(TEST_EVERY + Duration::from_millis(50));
+        assert!(
+            !notify.test(1000, None, 5),
+            "a third waits for the others: the user's share is {MAX_TESTS_PER_USER}"
+        );
         let answer = encode_from_notifier(&FromNotifier::Done { took: 1 }).expect("encodes");
         write_message(&theirs, &answer).expect("answers");
         let next_kind = |theirs: &UnixStream| loop {
@@ -1096,7 +1147,53 @@ mod tests {
                 }
             }
         };
-        assert_eq!(next_kind(&theirs), NoticeKind::Test, "tests come first");
+        assert_eq!(
+            next_kind(&theirs),
+            NoticeKind::KekRotation,
+            "a real notice goes before every test that waits"
+        );
+        write_message(&theirs, &answer).expect("answers");
+        assert_eq!(next_kind(&theirs), NoticeKind::Test, "then the tests");
+    }
+
+    #[test]
+    fn a_test_waiting_for_a_user_whose_vault_closed_is_not_sent() {
+        let (mine, theirs) = UnixStream::pair().expect("pair");
+        let notify = Notify::new();
+        assert!(notify.attach(mine));
+        let token = notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        let _ = read_message(&theirs).expect("the destinations");
+        assert!(notify.test(1000, None, 2));
+        notify.vault_closed(1000, token);
+        assert!(
+            notify.state().tests.is_empty(),
+            "the closed user's test is dropped, not counted as a drop"
+        );
+    }
+
+    /// The rule of a release build (`AddrPolicy::Internet`), whatever feature the tests are built
+    /// with: a list that names this machine or a metadata address is not a list (T-210). A private network address is allowed, since a SIEM often sits on one.
+    #[test]
+    fn the_production_address_rule_refuses_a_loopback_or_metadata_destination_in_a_list() {
+        use crypthix_bus::webhooks::config::parse_list;
+        use crypthix_bus::webhooks::target::AddrPolicy;
+        let line = |url: &str| format!("{} generic {url}\n", "ab".repeat(16));
+        for url in [
+            "https://127.0.0.1/in",
+            "https://[::1]/in",
+            "https://127.9.9.9:8443/in",
+            "https://169.254.169.254/latest",
+            "https://[64:ff9b::7f00:1]/in",
+        ] {
+            assert!(
+                parse_list(&line(url), AddrPolicy::Internet).is_err(),
+                "{url} must be refused"
+            );
+        }
+        assert!(parse_list(&line("https://hooks.example.org/in"), AddrPolicy::Internet).is_ok());
+        assert!(parse_list(&line("https://10.1.2.3/in"), AddrPolicy::Internet).is_ok());
+        // The tests' own rule lets loopback through, which is why this test names the other.
+        assert!(parse_list(&line("https://127.0.0.1/in"), AddrPolicy::WithLoopback).is_ok());
     }
 
     #[test]

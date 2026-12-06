@@ -260,6 +260,9 @@ fn a_url_the_daemon_would_refuse_and_a_ninth_destination_are_refused_before_pres
         ("slack", "https://hooks.example.org/in with space"),
         ("slack", "https://169.254.169.254/latest"),
         ("slack", "https://[fe80::1]/in"),
+        // A release build refuses this machine too; the tests' own rule lets loopback through.
+        #[cfg(not(feature = "test-tls"))]
+        ("slack", "https://127.0.0.1/in"),
         ("mail", "https://hooks.example.org/in"),
         ("", "https://hooks.example.org/in"),
     ] {

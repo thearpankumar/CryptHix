@@ -536,8 +536,9 @@ pub enum Request {
         polkit: bool,
     },
     /// Sends one signed test notice to a destination, or to every destination of the caller when
-    /// none is named. No presence: the notice holds no data of the vault and goes through the
-    /// bounded lanes of the other notices.
+    /// none is named. No presence: the notice holds no data of the vault. It is bounded and
+    /// waits for the real notices: one in a few seconds for each user, a few waiting for each user,
+    /// sent only when no real notice waits and refused by an outbox with few places left.
     NotifyTest {
         /// The destination's ID, or none for all.
         id: Option<[u8; 16]>,

@@ -8,7 +8,7 @@ use common::{Shared, SimFs, TestClock, id, open_with, recipient};
 use crypthix_bus::QueueLimits;
 use crypthix_bus::webhooks::notice::{Notice, NoticeKind, RawEvent, redact};
 use crypthix_bus::webhooks::outbox::{
-    Outbox, Outcome, RetryPolicy, Route, decode_notice, encode_notice,
+    Outbox, Outcome, RetryPolicy, Route, TEST_ROOM, decode_notice, encode_notice,
 };
 use crypthix_types::id::Epoch;
 
@@ -210,6 +210,38 @@ fn a_flood_fills_a_fixed_outbox_and_every_refusal_is_counted() {
     // The oldest are the ones kept, in order.
     let first = outbox.next(5_000).expect("reads").expect("due");
     assert_eq!(first.notice.count, 0);
+}
+
+#[test]
+fn a_flood_of_tests_never_takes_more_than_its_room_and_leaves_the_rest_to_real_notices() {
+    let fs = Arc::new(SimFs::new());
+    let clock = TestClock::at(5_000);
+    let limit = usize::try_from(TEST_ROOM).expect("small") * 4;
+    let outbox = outbox(&fs, &clock, QueueLimits::new(limit, 1 << 20, 4), policy());
+    let test = redact(&RawEvent::new(NoticeKind::Test, 1_000));
+    let taken = (0..1_000)
+        .filter(|_| outbox.enqueue_test(&test).is_ok())
+        .count();
+    assert_eq!(taken as u64, TEST_ROOM, "tests stop at their room");
+    let stats = outbox.stats();
+    assert_eq!(stats.dropped.full, 0, "a refused test is not a drop");
+    // Every other place is still there for real notices.
+    let real = (0..1_000)
+        .filter(|n| outbox.enqueue(&notice(*n)).is_ok())
+        .count();
+    assert_eq!(
+        real,
+        limit - taken,
+        "the real notices fill what the tests left"
+    );
+    // Delivered tests make room again, and a waiting real notice counts as waiting too.
+    let head = outbox.next(5_000).expect("reads").expect("due");
+    outbox.succeeded(&head).expect("acknowledges");
+    assert!(outbox.enqueue(&notice(2_000)).is_ok());
+    assert!(
+        outbox.enqueue_test(&test).is_err(),
+        "tests wait while a room's worth of notices wait, whatever they are"
+    );
 }
 
 /// How many of the notices of [`notice`] (all of one size for a count under 24) an outbox
