@@ -121,8 +121,9 @@ pub fn run(
         | Command::GuardExcept { .. }
         | Command::GuardUnfreeze { .. }
         | Command::GuardConfig { .. }
+        | Command::Rollback { .. }
         | Command::Approve { .. } => Err(CliError::Failed(format!(
-            "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add, guard and review are for the daemon (start crypthixd, or give --socket)",
+            "no daemon answers on {}: unlock, lock, mount, prompts, approve, revoke, agent feed, agent add, guard, rollback and review are for the daemon (start crypthixd, or give --socket)",
             crate::daemon::socket_path(global).display()
         ))),
     }
@@ -946,6 +947,120 @@ fn restore(
     )
 }
 
+/// What a rollback answered, as the daemon's fields give it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RollbackReport {
+    pub dry_run: bool,
+    pub snapshot: u64,
+    pub first_anomaly: u64,
+    pub changes: u64,
+    pub collisions: u64,
+    pub kept_clean: u64,
+    pub unattributed: u64,
+    pub canaries: u64,
+    pub flagged: u64,
+    pub attribution: String,
+    pub root: u64,
+    pub pinned: u64,
+    pub lines: String,
+}
+
+/// The text `rollback` prints: what was (or would be) put back, what was kept and why, and
+/// what needs a look, then the files. Decoys are counted, never named.
+pub(crate) fn rollback_text(r: &RollbackReport) -> String {
+    let head = if r.dry_run {
+        format!(
+            "dry run, nothing was changed: a rollback to snapshot {} (the newest taken before the first anomaly, at @{}) would",
+            r.snapshot, r.first_anomaly
+        )
+    } else if r.root == 0 {
+        format!(
+            "nothing to roll back: the files already match snapshot {}\n",
+            r.snapshot
+        )
+    } else {
+        format!(
+            "rolled back to snapshot {} (the newest taken before the first anomaly, at @{}, root {}):",
+            r.snapshot, r.first_anomaly, r.root
+        )
+    };
+    if !r.dry_run && r.root == 0 {
+        return head;
+    }
+    let verb = if r.dry_run { "change" } else { "changed" };
+    let mut out = format!("{head} {verb} {} file{}", r.changes, plural(r.changes));
+    let mut notes: Vec<String> = Vec::new();
+    if r.canaries > 0 {
+        notes.push(format!(
+            "{} decoy{} put back",
+            r.canaries,
+            plural(r.canaries)
+        ));
+    }
+    if r.collisions > 0 {
+        notes.push(format!(
+            "{} left as {} because another program changed {} too",
+            r.collisions,
+            if r.collisions == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            if r.collisions == 1 { "it" } else { "them" },
+        ));
+    }
+    if r.kept_clean > 0 {
+        notes.push(format!(
+            "{} clean edit{} kept",
+            r.kept_clean,
+            plural(r.kept_clean)
+        ));
+    }
+    if r.unattributed > 0 {
+        notes.push(format!(
+            "{} file{} differ{} that no program is known to have changed (put back only with --whole)",
+            r.unattributed,
+            plural(r.unattributed),
+            if r.unattributed == 1 { "s" } else { "" },
+        ));
+    }
+    if r.flagged > 0 {
+        notes.push(format!(
+            "{} restored file{} to review before you trust {} (an executable or a steering file)",
+            r.flagged,
+            plural(r.flagged),
+            if r.flagged == 1 { "it" } else { "them" },
+        ));
+    }
+    if r.pinned > 0 {
+        notes.push(format!(
+            "the tree it replaced is kept as pinned snapshot {}",
+            r.pinned
+        ));
+    }
+    out.push_str(&notes.iter().fold(String::new(), |mut text, note| {
+        text.push_str("; ");
+        text.push_str(note);
+        text
+    }));
+    out.push('\n');
+    match r.attribution.as_str() {
+        "partial" => out.push_str(
+            "warning: the guard dropped some records of who changed what, so a clean edit may have been taken for the program's\n",
+        ),
+        "none" => out.push_str(
+            "warning: the guard holds no record of that program's changes (the daemon may have restarted): nothing can be told apart, so --whole puts back every difference (the pinned snapshot keeps the tree as it was)\n",
+        ),
+        _ => {}
+    }
+    out.push_str(&r.lines);
+    out
+}
+
+fn plural(n: u64) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
 /// The line `restore` prints, the same through the daemon.
 pub(crate) fn restored_text(
     path: Option<&str>,
@@ -1079,6 +1194,64 @@ fn status(global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+
+    fn report() -> RollbackReport {
+        RollbackReport {
+            snapshot: 7,
+            first_anomaly: 1_700_000_000,
+            changes: 500,
+            collisions: 2,
+            kept_clean: 40,
+            flagged: 3,
+            attribution: "complete".into(),
+            root: 12,
+            lines: "restore a\n".into(),
+            ..RollbackReport::default()
+        }
+    }
+
+    #[test]
+    fn a_rollback_report_says_what_was_changed_kept_and_left_to_review() {
+        let text = rollback_text(&report());
+        assert_eq!(
+            text,
+            "rolled back to snapshot 7 (the newest taken before the first anomaly, at @1700000000, root 12): changed 500 files; 2 left as they are because another program changed them too; 40 clean edits kept; 3 restored files to review before you trust them (an executable or a steering file)\nrestore a\n"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_says_so_and_changes_nothing_in_its_words() {
+        let mut dry = report();
+        dry.dry_run = true;
+        dry.root = 0;
+        let text = rollback_text(&dry);
+        assert!(
+            text.starts_with("dry run, nothing was changed: a rollback to snapshot 7"),
+            "{text}"
+        );
+        assert!(text.contains("would change 500 files"), "{text}");
+    }
+
+    #[test]
+    fn a_rollback_with_nothing_to_do_and_a_partial_ledger_say_so() {
+        let mut idle = report();
+        idle.root = 0;
+        assert_eq!(
+            rollback_text(&idle),
+            "nothing to roll back: the files already match snapshot 7\n"
+        );
+        let mut partial = report();
+        partial.attribution = "partial".into();
+        assert!(rollback_text(&partial).contains("warning: the guard dropped some records"));
+        partial.attribution = "none".into();
+        partial.pinned = 9;
+        let text = rollback_text(&partial);
+        assert!(
+            text.contains("holds no record of that program's changes"),
+            "{text}"
+        );
+        assert!(text.contains("pinned snapshot 9"), "{text}");
+    }
     #[test]
     fn the_import_the_usage_and_init_never_go_through_the_daemon() {
         use crate::args::Command;

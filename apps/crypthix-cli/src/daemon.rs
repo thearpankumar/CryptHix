@@ -172,6 +172,12 @@ pub fn run(
             at,
         } => snapshot_restore(client, path, *at, out),
         Command::Restore { path: None, at } => snapshot_restore_all(client, *at, out),
+        Command::Rollback {
+            program,
+            whole,
+            dry_run,
+            polkit,
+        } => rollback(client, (*program, *whole, *dry_run, *polkit), out),
         Command::SnapshotPending => {
             let a = call(client, &Request::SnapshotPending, &[])?;
             say(
@@ -360,6 +366,40 @@ fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Res
     say(
         out,
         &restored_text(None, at, root, number(&a, "changes"), kept, 0),
+    )
+}
+
+/// A rollback (U3): a dry run lists and asks for no presence; the real one comes with the
+/// passphrase as a pipe, or polkit.
+fn rollback(
+    client: &mut Client,
+    (program, whole, dry_run, polkit): (Option<[u8; 32]>, bool, bool, bool),
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let request = Request::Rollback {
+        offender: program,
+        whole,
+        dry_run,
+        polkit,
+    };
+    let a = with_presence(client, &request)?;
+    say(
+        out,
+        &crate::commands::rollback_text(&crate::commands::RollbackReport {
+            dry_run: flag(&a, "dry_run"),
+            snapshot: number(&a, "snapshot"),
+            first_anomaly: number(&a, "first_anomaly"),
+            changes: number(&a, "changes"),
+            collisions: number(&a, "collisions"),
+            kept_clean: number(&a, "kept_clean"),
+            unattributed: number(&a, "unattributed"),
+            canaries: number(&a, "canaries"),
+            flagged: number(&a, "flagged"),
+            attribution: text(&a, "attribution").to_owned(),
+            root: number(&a, "root"),
+            pinned: number(&a, "pinned"),
+            lines: text(&a, "text").to_owned(),
+        }),
     )
 }
 

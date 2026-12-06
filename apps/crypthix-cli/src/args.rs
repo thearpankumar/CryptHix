@@ -206,6 +206,20 @@ pub enum Command {
         /// The snapshot, by number or by time.
         at: At,
     },
+    /// Roll the vault back after an attack (U3): put back what a program changed since the last
+    /// clean snapshot, keep what others changed and say what both changed (daemon only: the
+    /// ledger of who changed what is the guard's).
+    Rollback {
+        /// The program (hash or path of its executable) or agent tree (hash); none means the
+        /// newest anomaly of the log.
+        program: Option<[u8; 32]>,
+        /// Every file that differs from the clean snapshot, not only the offender's.
+        whole: bool,
+        /// Only list what would change; asks for no presence.
+        dry_run: bool,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Move secret files into the vault and remove them from the disk (direct mode only).
     SecretsImport {
         /// The folder the vault paths are taken below; none means the working directory.
@@ -272,6 +286,12 @@ commands:\n\
   guard unfreeze [--polkit] vault|<tree hash>  lift a freeze; asks for presence (passphrase or --polkit)
   guard config [--polkit] <file>     propose a guard.toml (the playbook's levels and budgets); shows
                                      it, then asks for presence; used only once the log names it
+  rollback [--dry-run] [--whole] [--polkit] [<hash|path>]  after an attack: put back what that program (or\n\
+                                     agent tree; the newest anomaly of the log if none is named) changed since\n\
+                                     the last clean snapshot, keep what others changed, say what both changed;\n\
+                                     --whole also puts back files nobody is known to have changed (the tree it\n\
+                                     replaces is kept as a pinned snapshot); --dry-run lists and changes nothing;\n\
+                                     asks for presence (passphrase or --polkit) (daemon)\n\
   guard except [--polkit] <hash|path>  propose an exception for a program, by the hash of its\n\
                                      executable or the path of it: its behaviour signals weigh less, a canary touch\n\
                                      is never excused; asks for presence (passphrase or --polkit)\n\
@@ -557,6 +577,25 @@ fn restore_command(
     }
 }
 
+/// `rollback [--whole] [--dry-run] [--polkit] [<hash|path>]`.
+fn rollback_command(
+    positional: &[&String],
+    has: &dyn Fn(&str) -> bool,
+) -> Result<Command, CliError> {
+    let (dry_run, polkit) = (has("--dry-run"), has("--polkit"));
+    if dry_run && polkit {
+        return Err(usage(
+            "a dry run asks for no presence: leave out --polkit, or leave out --dry-run",
+        ));
+    }
+    Ok(Command::Rollback {
+        program: positional.first().map(|p| program_hash(p)).transpose()?,
+        whole: has("--whole"),
+        dry_run,
+        polkit,
+    })
+}
+
 /// The program an exception names: 64 hex digits, or a path (it has a `/`) to the executable,
 /// hashed as the daemon hashes a program, so what the user points at is what the guard scores.
 fn program_hash(text: &str) -> Result<[u8; 32], CliError> {
@@ -685,6 +724,7 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
         ("approve", [id, answer]) => approve_command(id, answer, has("--polkit"))?,
         ("review", []) => review_command(has("--polkit")),
         ("revoke", [] | [_]) => revoke_command(positional.as_slice())?,
+        ("rollback", [] | [_]) => rollback_command(&positional, &has)?,
         ("lock", []) => Command::Lock,
         ("snapshot", [sub]) if sub.as_str() == "list" => Command::SnapshotList,
         ("snapshot", [sub]) if sub.as_str() == "create" => Command::SnapshotCreate,
@@ -802,6 +842,7 @@ fn known_flags(command: &str) -> &'static [&'static str] {
         "log" => &["--verify", "--all"],
         "approve" | "review" | "retention" | "snapshot" | "guard" => &["--polkit"],
         "restore" => &["--all"],
+        "rollback" => &["--whole", "--dry-run", "--polkit"],
         _ => &[],
     }
 }
@@ -1339,6 +1380,39 @@ mod tests {
             ],
         ] {
             assert_eq!(parsed(bad).expect_err("refused").exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rollback_parses_with_an_optional_program_and_its_options() {
+        let hash = "ab".repeat(32);
+        let roll = |program, whole, dry_run, polkit| Command::Rollback {
+            program,
+            whole,
+            dry_run,
+            polkit,
+        };
+        assert_eq!(
+            parsed(&["rollback"]).expect("p").1,
+            roll(None, false, false, false)
+        );
+        assert_eq!(
+            parsed(&["rollback", "--dry-run", "--whole"]).expect("p").1,
+            roll(None, true, true, false)
+        );
+        assert_eq!(
+            parsed(&["rollback", "--polkit", &hash]).expect("p").1,
+            roll(Some([0xab; 32]), false, false, true)
+        );
+        for bad in [
+            &["rollback", "--dry-run", "--polkit"][..],
+            &["rollback", "zz"],
+            &["rollback", &hash, &hash],
+            &["rollback", "--all"],
+            &["rollback", "--at", "3"],
+        ] {
+            let error = parsed(bad).expect_err("refused");
+            assert_eq!(error.exit_code(), 2, "{bad:?}");
         }
     }
 

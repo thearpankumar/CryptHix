@@ -34,7 +34,7 @@ const MIN_SEEDS: [(&str, usize); 44] = [
     ("store_key", 64),
     ("config_toml", 5),
     ("id_text", 30),
-    ("cli_args", 27),
+    ("cli_args", 30),
     ("cx_open", 105),
     ("verifying_key", 3),
     ("inner_plaintext", 19),

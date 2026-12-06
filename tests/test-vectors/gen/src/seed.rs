@@ -215,7 +215,7 @@ const GUARD_TOMLS: [(&str, &str); 14] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 27] = [
+const CLI_ARGS: [(&str, &str); 30] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -252,6 +252,15 @@ const CLI_ARGS: [(&str, &str); 27] = [
     ),
     ("restore-no-at", "restore\x00a/b"),
     ("restore-bad-at", "restore\x00a\x00--at\x002026-02-30"),
+    ("rollback-newest", "rollback\x00--dry-run\x00--whole"),
+    (
+        "rollback-program",
+        "rollback\x00--polkit\x00abababababababababababababababababababababababababababababababab",
+    ),
+    (
+        "rollback-dry-run-polkit",
+        "rollback\x00--dry-run\x00--polkit",
+    ),
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
