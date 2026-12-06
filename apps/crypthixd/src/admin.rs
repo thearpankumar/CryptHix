@@ -380,6 +380,8 @@ pub struct Admin {
     polkit: PolkitJobs,
     /// Whether the kind a program's name gives is one a policy may declare for it.
     kind_known: fn(&[u8]) -> bool,
+    /// The root of the tree that holds `proc` and `sys`, for the leak check (A9).
+    leak_root: Mutex<PathBuf>,
 }
 
 fn kind_is_known(exe_path: &[u8]) -> bool {
@@ -408,7 +410,14 @@ impl Admin {
             approvers,
             polkit: PolkitJobs::new(polkit),
             kind_known: kind_is_known,
+            leak_root: Mutex::new(PathBuf::from("/")),
         }
+    }
+
+    /// Looks for `proc` and `sys` below `root` in the leak check, for tests.
+    #[cfg(test)]
+    fn set_leak_root(&self, root: PathBuf) {
+        *self.leak_root.lock().expect("the root is not poisoned") = root;
     }
 
     /// An admin whose idea of a known program kind is `kind_known`, for tests whose programs
@@ -575,8 +584,22 @@ impl Admin {
             AdminAsk::GuardConfig { uid, accepted } => self.guard_config(uid, accepted),
             AdminAsk::PrepareWithdraw { uid, program } => self.prepare_withdraw(uid, &program),
             AdminAsk::PlaybookStatus { uid } => self.playbook_status(uid),
+            AdminAsk::LeakCheck { uid } => self.leak_check(uid),
             AdminAsk::Summaries { uid } => self.summaries(uid),
         }
+    }
+
+    /// An unlock of `uid`: looks at the machine's swap and starts the notices of this unlock
+    /// afresh (A9, M-27). What it finds is shown as a notice, never sent back.
+    fn leak_check(&self, uid: u32) -> AdminReply {
+        let root = self
+            .leak_root
+            .lock()
+            .expect("the root is not poisoned")
+            .clone();
+        let found = crypthix_fs::leak::swap::findings(&root);
+        self.user(uid).prompts.leaks.begin_unlock(&found);
+        AdminReply::Done
     }
 
     /// The tainted projects the log does not hold yet, as the details of one taint record, or
@@ -711,6 +734,12 @@ impl Admin {
             .expect("decision is not poisoned")
             .as_ref()
             .map_or_else(String::new, |d| d.notice());
+        let leaks = user.prompts.leaks.text();
+        let notice = match (notice.is_empty(), leaks.is_empty()) {
+            (_, true) => notice,
+            (true, false) => leaks,
+            (false, false) => format!("{notice}; {leaks}"),
+        };
         AdminReply::Prompts { notice, list }
     }
 
@@ -1807,6 +1836,43 @@ mod tests {
             dir,
             uid,
         }
+    }
+
+    #[test]
+    fn a_leak_check_tells_of_an_unencrypted_swap_in_the_prompts_notice_once_per_unlock() {
+        let rig = rig("leak", Err("no approver".to_owned()));
+        let root = rig.dir.join("leakroot");
+        std::fs::create_dir_all(root.join("proc")).expect("proc");
+        std::fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n/dev/sda2 partition 100 0 -2\n",
+        )
+        .expect("swaps");
+        rig.admin.set_leak_root(root.clone());
+        let notice = |rig: &Rig| match rig.admin.handle(&AdminAsk::List { uid: rig.uid }) {
+            AdminReply::Prompts { notice, .. } => notice,
+            other => panic!("a list: {other:?}"),
+        };
+        assert!(!notice(&rig).contains("swap"), "nothing before an unlock");
+        assert_eq!(
+            rig.admin.handle(&AdminAsk::LeakCheck { uid: rig.uid }),
+            AdminReply::Done
+        );
+        let shown = notice(&rig);
+        assert!(
+            shown.contains("swap is not encrypted") && shown.contains("/dev/sda2"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("/dev/sda2").count(), 1, "{shown}");
+        // An encrypted swap on the next unlock: the notice goes.
+        std::fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n",
+        )
+        .expect("swaps");
+        let _ = rig.admin.handle(&AdminAsk::LeakCheck { uid: rig.uid });
+        assert!(!notice(&rig).contains("swap"));
+        let _ = std::fs::remove_dir_all(&rig.dir);
     }
 
     impl Rig {

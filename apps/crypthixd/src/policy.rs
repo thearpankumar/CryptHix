@@ -375,6 +375,7 @@ impl PolicyDecision {
     ) {
         let allowed = verdict == RuleVerdict::Allow;
         let write = allowed && op == rules::Operation::Write;
+        self.prompts.leaks.agent_seen(name);
         self.prompts.agent_access(
             name,
             FeedEntry {
@@ -697,6 +698,29 @@ mod tests {
         assert_eq!(exe_name(b"cat"), b"cat");
         assert_eq!(exe_name(b"/usr/bin/"), b"");
         assert_eq!(exe_name(b""), b"");
+    }
+
+    #[test]
+    fn the_first_access_of_an_agent_tree_in_an_unlock_adds_its_transcript_notice_once() {
+        let d = agents_on("version = 1\n");
+        d.prompts.leaks.begin_unlock(&[]);
+        assert_eq!(d.prompts.leaks.text(), "");
+        let agent = identity("/usr/bin/cat", 1, true);
+        let _ = judge(&d, &agent, b"app/src/a.rs", Operation::Read);
+        let _ = judge(&d, &agent, b"app/.env", Operation::Read);
+        let text = d.prompts.leaks.text();
+        assert_eq!(text.matches("claude-code").count(), 1, "{text}");
+        assert!(!text.contains("app/"), "no path of the vault: {text}");
+        // A caller that is no agent adds nothing.
+        let fresh = agents_on("version = 1\n");
+        fresh.prompts.leaks.begin_unlock(&[]);
+        let _ = judge(
+            &fresh,
+            &identity("/usr/bin/cat", 2, false),
+            b"a",
+            Operation::Read,
+        );
+        assert_eq!(fresh.prompts.leaks.text(), "");
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub struct PromptState {
     /// push a canary alert into the anonymous summary (T-162).
     alerts: DenyAggregator,
     agent: Mutex<AgentState>,
+    /// What leak-path control told this unlock, and what it still shows (A9).
+    pub leaks: crate::leak_notice::LeakNotices,
     guard: Mutex<Guard>,
     /// The response playbook: what is frozen and throttled, in memory like the scores (A8).
     playbook: Mutex<Playbook>,
@@ -96,6 +98,7 @@ impl PromptState {
             queue: PromptQueue::new(),
             denials: DenyAggregator::new(),
             alerts: DenyAggregator::new(),
+            leaks: crate::leak_notice::LeakNotices::new(),
             agent: Mutex::new(AgentState {
                 feed: Feed::new(),
                 taint: TaintBook::new(DEFAULT_PROJECT_DEPTH),

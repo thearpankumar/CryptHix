@@ -1190,6 +1190,7 @@ impl Flushes {
 /// whether the decider has the learning state (A16), false when it could not be read or told.
 fn tell_decider(duty: &Duty, vault: &SharedVault) -> (bool, bool) {
     holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
+    holder_admin::push_leak_check(&duty.shared.admin, duty.uid);
     let learned = holder_admin::push_guard_state(&duty.shared.admin, duty.uid, vault, now());
     let canaries = holder_admin::push_canaries(&duty.shared.admin, duty.uid, vault, now());
     let read = with_vault(vault, |v| v.latest_taint());
@@ -2890,6 +2891,41 @@ mod tests {
             presence: Mutex::new(PresenceGate::new()),
             started: Instant::now(),
         })
+    }
+
+    /// Each unlock starts the leak notices of the decider afresh (A9, M-27).
+    #[test]
+    fn an_unlock_asks_the_decider_for_its_leak_check() {
+        use crypthix_api::admin_channel::{AdminAsk, AdminReply, MAX_ADMIN};
+        let shared = shared_with(false);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(shared.admin.attach(ours));
+        theirs
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .expect("timeout");
+        let decider = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Ok((body, _)) = recv_frame(&theirs, MAX_ADMIN, 0) {
+                seen.push(AdminAsk::decode(&body).expect("an ask"));
+                send_frame(&theirs, &AdminReply::Done.encode().expect("reply"), &[]).expect("sent");
+            }
+            seen
+        });
+        let duty = Duty {
+            shared: Arc::clone(&shared),
+            uid: 1000,
+        };
+        let vault: SharedVault = Arc::new(Mutex::new(None));
+        let _ = tell_decider(&duty, &vault);
+        let seen = decider.join().expect("decider");
+        let at = |ask: &AdminAsk| seen.iter().position(|s| s == ask);
+        at(&AdminAsk::LeakCheck { uid: 1000 }).expect("a leak check was asked");
+        assert_eq!(
+            seen.iter()
+                .filter(|s| matches!(s, AdminAsk::LeakCheck { .. }))
+                .count(),
+            1
+        );
     }
 
     /// The key holder tells the decider that a get, a put or a restore touched a path, with the

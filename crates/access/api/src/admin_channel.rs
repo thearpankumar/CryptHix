@@ -294,6 +294,13 @@ pub enum AdminAsk {
         /// The user.
         uid: u32,
     },
+    /// A vault of `uid` was unlocked: the decider looks at the machine's swap and starts the
+    /// leak notices of this unlock afresh (A9, M-27). The answer is [`AdminReply::Done`]; what
+    /// it found is told to the user as a notice, never carried back.
+    LeakCheck {
+        /// The user.
+        uid: u32,
+    },
     /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
     /// starts no process (M-56) and learns only the verdict for this one change (A14).
     PolkitStart {
@@ -556,7 +563,7 @@ fn put_guard_api(
     out.push(touch.code());
 }
 
-/// The asks of the response playbook (A8), codes 21 to 25.
+/// The asks of the response playbook (A8) and the leak check (A9), codes 21 to 26.
 fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError> {
     Ok(match code {
         21 => AdminAsk::Unfreeze {
@@ -578,7 +585,9 @@ fn read_playbook(code: u8, r: &mut Reader<'_>) -> Result<AdminAsk, InternalError
             uid: r.u32()?,
             program: array(r)?,
         },
-        _ => AdminAsk::PlaybookStatus { uid: r.u32()? },
+        25 => AdminAsk::PlaybookStatus { uid: r.u32()? },
+        26 => AdminAsk::LeakCheck { uid: r.u32()? },
+        _ => return Err(InternalError),
     })
 }
 
@@ -681,6 +690,7 @@ impl AdminAsk {
                 out.extend_from_slice(program);
             }
             AdminAsk::PlaybookStatus { uid } => put_uid(&mut out, 25, *uid),
+            AdminAsk::LeakCheck { uid } => put_uid(&mut out, 26, *uid),
             AdminAsk::GuardApi {
                 uid,
                 pid,
@@ -854,7 +864,7 @@ impl AdminAsk {
             }
             19 => AdminAsk::GuardLearning { uid: r.u32()? },
             20 => read_guard_api(&mut r)?,
-            code @ 21..=25 => read_playbook(code, &mut r)?,
+            code @ 21..=26 => read_playbook(code, &mut r)?,
             _ => return Err(InternalError),
         };
         r.end()?;
@@ -1133,6 +1143,7 @@ mod tests {
                 program: [5; 32],
             },
             AdminAsk::PlaybookStatus { uid: 3 },
+            AdminAsk::LeakCheck { uid: 3 },
         ]
     }
 

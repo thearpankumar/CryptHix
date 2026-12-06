@@ -23,6 +23,8 @@ pub mod holder_admin;
 #[cfg(target_os = "linux")]
 pub mod layout;
 #[cfg(target_os = "linux")]
+pub mod leak_notice;
+#[cfg(target_os = "linux")]
 pub mod mode;
 #[cfg(target_os = "linux")]
 pub mod mount;

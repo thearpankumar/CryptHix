@@ -192,6 +192,13 @@ pub fn push_expected(link: &AdminLink, uid: u32, vault: &SharedVault) {
     push_guard_settings(link, uid, vault);
 }
 
+/// Asks the decider to look at the machine's swap and to start the leak notices of this unlock
+/// afresh (A9, M-27). Nothing comes back but "done": what it found is shown as a notice, and a
+/// decider that cannot be reached is the case every other call here already handles.
+pub fn push_leak_check(link: &AdminLink, uid: u32) {
+    let _ = link.call(&AdminAsk::LeakCheck { uid });
+}
+
 /// Tells the decider which `guard.toml` hash the log names for `uid` (A8): the decider uses the
 /// file only if its hash is this one. A log that cannot be read, or that never named one, says
 /// none, so the safe defaults hold and nothing fails open.
