@@ -167,8 +167,7 @@ test("an incident view gives its timeline lines and the program the actions are 
     program: "ab".repeat(32),
     text: "41: open, opened 1 by a freeze\nprogram " + "ab".repeat(32) + "\nactions taken: none\nentry 40 at 1700000050: guard operation 22 x1\n",
   });
-  assert.equal(view.open, true);
   assert.equal(view.lines.length, 4);
   assert.equal(incidentModel(new ProtocolError("io", "x")).lines.length, 0);
-  assert.equal(incidentModel({ open: "yes", text: 5 }).open, false, "only a real true is open");
+  assert.equal(incidentModel({ text: 5 }).lines.length, 0, "a text that is not text has no lines");
 });

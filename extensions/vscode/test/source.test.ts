@@ -90,7 +90,7 @@ test("the rollback buttons only type: the dry run first, and the real one is the
 
 test("the incident actions only type, and each is offered on an open incident alone", () => {
   const extension = read("extension.ts");
-  for (const name of ["incidentRollbackPreview", "incidentRollback", "incidentRotate", "incidentRevoke", "incidentUnfreeze", "incidentClose"]) {
+  for (const name of ["incidentRollbackPreview", "incidentRollback", "incidentRotate", "incidentRevoke", "incidentUnfreeze", "incidentUnfreezeVault", "incidentClose"]) {
     assert.match(extension, new RegExp(`registerCommand\\("crypthix\\.${name}", \\(item\\?: vscode\\.TreeItem\\) => incidentAction\\(item, "`), name);
     const entry = manifest.contributes.menus["view/item/context"]?.find((m) => m.command === `crypthix.${name}`);
     assert.match(entry?.when ?? "", /viewItem == incident-open/, name);

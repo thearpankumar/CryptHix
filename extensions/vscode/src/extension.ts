@@ -75,7 +75,7 @@ class Incidents implements vscode.TreeDataProvider<vscode.TreeItem> {
 }
 
 /** One action of an incident: the command is typed into a terminal and the user presses Enter and gives presence there. */
-function incidentAction(item: vscode.TreeItem | undefined, action: IncidentAction, options: { dryRun?: boolean } = {}): void {
+function incidentAction(item: vscode.TreeItem | undefined, action: IncidentAction, options: { dryRun?: boolean; wholeVault?: boolean } = {}): void {
   const id = typeof item?.id === "string" ? item.id : "";
   try {
     typeIntoTerminal(incidentCommand(action, id, options));
@@ -264,6 +264,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crypthix.incidentRotate", (item?: vscode.TreeItem) => incidentAction(item, "rotate")),
     vscode.commands.registerCommand("crypthix.incidentRevoke", (item?: vscode.TreeItem) => incidentAction(item, "revoke")),
     vscode.commands.registerCommand("crypthix.incidentUnfreeze", (item?: vscode.TreeItem) => incidentAction(item, "unfreeze")),
+    vscode.commands.registerCommand("crypthix.incidentUnfreezeVault", (item?: vscode.TreeItem) => incidentAction(item, "unfreeze", { wholeVault: true })),
     vscode.commands.registerCommand("crypthix.incidentClose", (item?: vscode.TreeItem) => incidentAction(item, "close")),
     {
       dispose: () => {

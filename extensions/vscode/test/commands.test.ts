@@ -34,6 +34,8 @@ test("an incident action is typed with the incident number and its own options, 
     assert.equal(incidentCommand(action, "40"), `crypthix incident ${action} 40`);
   }
   assert.equal(incidentCommand("rollback", "40", { dryRun: true }), "crypthix incident rollback 40 --dry-run");
+  assert.equal(incidentCommand("unfreeze", "40", { wholeVault: true }), "crypthix incident unfreeze 40 --whole-vault");
+  assert.equal(incidentCommand("rotate", "40", { wholeVault: true }), "crypthix incident rotate 40", "the whole vault is for an unfreeze only");
   assert.equal(incidentCommand("close", "40", { dryRun: true }), "crypthix incident close 40", "a dry run is for a rollback only");
 });
 

@@ -49,12 +49,15 @@ export type IncidentAction = "show" | "close" | "rollback" | "rotate" | "revoke"
 /**
  * `crypthix incident <action> <n>` (A15): the one-click actions of the incident view, typed and
  * never run. The command line shows what it will do and asks the user for presence itself, so
- * the extension adds no path of its own. `dryRun` is for a rollback only.
+ * the extension adds no path of its own. `dryRun` is for a rollback only and `wholeVault` for an
+ * unfreeze only (the playbook froze the vault, not a tree).
  */
-export function incidentCommand(action: IncidentAction, id: string, options: { dryRun?: boolean } = {}): string {
+export function incidentCommand(action: IncidentAction, id: string, options: { dryRun?: boolean; wholeVault?: boolean } = {}): string {
   if (!INCIDENT_ACTIONS.includes(action)) throw new Error("not an incident action");
   if (!INCIDENT_NUMBER.test(id)) throw new Error("not an incident number");
-  return `crypthix incident ${action} ${id}${action === "rollback" && options.dryRun === true ? " --dry-run" : ""}`;
+  const flag =
+    action === "rollback" && options.dryRun === true ? " --dry-run" : action === "unfreeze" && options.wholeVault === true ? " --whole-vault" : "";
+  return `crypthix incident ${action} ${id}${flag}`;
 }
 
 /** `crypthix agent add '<file>'` for an absolute path that needs no escaping inside single quotes. */

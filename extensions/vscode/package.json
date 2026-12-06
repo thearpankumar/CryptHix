@@ -116,17 +116,22 @@
       },
       {
         "command": "crypthix.incidentRotate",
-        "title": "CryptHix Incident: rotate the vault keys (types the command)",
+        "title": "CryptHix Incident: rotate the vault keys (types the command; you give presence in the terminal)",
         "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "crypthix.incidentRevoke",
-        "title": "CryptHix Incident: take back a standing approval (types the command)",
+        "title": "CryptHix Incident: take back the approvals of the incident's program (types the command; you give presence in the terminal)",
         "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "crypthix.incidentUnfreeze",
         "title": "CryptHix Incident: lift the freeze (types the command; you give presence in the terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.incidentUnfreezeVault",
+        "title": "CryptHix Incident: lift the freeze of the whole vault (types the command; you give presence in the terminal)",
         "enablement": "isWorkspaceTrusted"
       },
       {
@@ -179,6 +184,11 @@
         },
         {
           "command": "crypthix.incidentUnfreeze",
+          "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
+          "group": "1_incident"
+        },
+        {
+          "command": "crypthix.incidentUnfreezeVault",
           "when": "view == crypthix.incidents && viewItem == incident-open && isWorkspaceTrusted",
           "group": "1_incident"
         },
@@ -250,6 +260,10 @@
         },
         {
           "command": "crypthix.incidentUnfreeze",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.incidentUnfreezeVault",
           "when": "false"
         },
         {

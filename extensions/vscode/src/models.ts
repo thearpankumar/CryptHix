@@ -190,16 +190,13 @@ export function incidentsModel(outcome: Outcome): IncidentsModel {
 }
 
 export interface IncidentView {
-  /** Only a real `true` from the daemon makes an incident open, so no action is offered on a guess. */
-  open: boolean;
   lines: string[];
 }
 
 /** One incident: the lines of its view (header, programs, actions, timeline), each made safe. */
 export function incidentModel(outcome: Outcome): IncidentView {
-  if (outcome instanceof ProtocolError) return { open: false, lines: [] };
+  if (outcome instanceof ProtocolError) return { lines: [] };
   return {
-    open: outcome["open"] === true,
     lines: textLines(outcome["text"]).map((line) => sanitize(line, LINE_CODE_POINTS)),
   };
 }
