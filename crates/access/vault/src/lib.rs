@@ -17,6 +17,7 @@ pub mod flow;
 pub mod fs;
 pub mod gc;
 pub mod held;
+pub mod incident;
 pub mod init;
 pub mod lock;
 pub mod log;

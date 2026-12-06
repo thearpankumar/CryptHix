@@ -81,6 +81,8 @@ pub struct HeldVault {
     behind: bool,
     /// What the mount's reads keep between requests.
     pub(crate) fs_cache: crate::fs::FsCache,
+    /// The incidents the log shows and the anomalies none covers (A15).
+    pub(crate) incident_index: crate::incident::Index,
 }
 
 impl HeldVault {
@@ -114,6 +116,7 @@ impl HeldVault {
             lock,
             behind: false,
             fs_cache: crate::fs::FsCache::new(),
+            incident_index: crate::incident::Index::default(),
         })
     }
 
