@@ -56,7 +56,13 @@ fn free_pair() -> u16 {
     panic!("no two adjacent free ports");
 }
 
+/// Held from the choice of the ports to the first connection, so two tests never pick the same pair.
+static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn start(tag: &str) -> Swtpm {
+    let _one_at_a_time = START
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("sw{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("state folder");
     let port = free_pair();
