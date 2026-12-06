@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 51] = [
+const FUZZ_TARGETS: [FuzzTarget; 52] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -115,6 +115,12 @@ const FUZZ_TARGETS: [FuzzTarget; 51] = [
         dictionary: None,
         // A URL is at most 2,048 bytes and a status line 8,192; a seed one over each is for the limit.
         max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "inspector_request",
+        dictionary: None,
+        // A request is five bytes; a seed of 64 is for the length.
+        max_len: DEFAULT_MAX_LEN,
     },
     FuzzTarget {
         name: "verity_text",

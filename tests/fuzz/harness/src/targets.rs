@@ -12,13 +12,15 @@ use crate::{
     shard_open, store_key, table_load, table_structure, tree_node, tree_read, vault_read,
     verifying_key,
 };
-use crate::{notice_decode, notifier_link, snapshot_lock, snapshot_open, webhook_text};
+use crate::{
+    inspector_request, notice_decode, notifier_link, snapshot_lock, snapshot_open, webhook_text,
+};
 
 /// A fuzz target body: panics when a property fails on the input.
 pub type Target = fn(&[u8]);
 
 /// Every target, by the name its fuzz binary and regression directory use.
-pub const TARGETS: [(&str, Target); 51] = [
+pub const TARGETS: [(&str, Target); 52] = [
     ("preamble", preamble),
     ("cbor_document", cbor_document),
     ("cbor_differential", cbor_differential),
@@ -70,4 +72,5 @@ pub const TARGETS: [(&str, Target); 51] = [
     ("notice_decode", notice_decode),
     ("notifier_link", notifier_link),
     ("webhook_text", webhook_text),
+    ("inspector_request", inspector_request),
 ];

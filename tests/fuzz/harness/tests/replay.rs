@@ -27,7 +27,7 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 50] = [
+const MIN_SEEDS: [(&str, usize); 51] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
@@ -120,6 +120,9 @@ const MIN_SEEDS: [(&str, usize); 50] = [
     // two frames, a length of 2^24 and of 2^32 - 1, and cuts.
     ("notifier_link", 14),
     ("webhook_text", 63),
+    // The inspector's request: each file of the list, the process ID at its edges, an unknown
+    // file, and lengths either side of five.
+    ("inspector_request", 19),
 ];
 
 #[test]

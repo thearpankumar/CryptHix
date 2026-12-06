@@ -369,6 +369,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "inspector_request"
+path = "fuzz_targets/inspector_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "webhook_text"
 path = "fuzz_targets/webhook_text.rs"
 test = false

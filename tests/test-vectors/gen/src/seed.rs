@@ -111,6 +111,8 @@ pub enum SeedTarget {
     /// A selector byte (0 URL, 1 status line, 2 signature headers, 3 list of destinations, 4 a
     /// message to the notifier, 5 a message from it), then the text that reader takes (M4, T-212).
     WebhookText,
+    /// The inspector's request: a file code and a process ID, five bytes (R-160).
+    InspectorRequest,
 }
 
 impl SeedTarget {
@@ -157,6 +159,7 @@ impl SeedTarget {
             SeedTarget::NotifierLink => &["notifier_link"],
             SeedTarget::NoticeDecode => &["notice_decode"],
             SeedTarget::WebhookText => &["webhook_text"],
+            SeedTarget::InspectorRequest => &["inspector_request"],
             SeedTarget::LogSegment => &["log_segment"],
             SeedTarget::SnapshotOpen => &["snapshot_open"],
             SeedTarget::SnapshotLock => &["snapshot_lock"],
@@ -1847,6 +1850,7 @@ fn fixed_seeds() -> Vec<Seed> {
     notifier_link_seeds(&mut out);
     notice_decode_seeds(&mut out);
     webhook_text_seeds(&mut out);
+    inspector_request_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,
@@ -1855,6 +1859,44 @@ fn fixed_seeds() -> Vec<Seed> {
         });
     }
     out
+}
+
+/// The inspector's request (R-160): a file code and a process ID in big-endian, five bytes,
+/// written by hand here: each of the six files, the process ID at 1, at `i32::MAX` and one over,
+/// 0 and the largest, a code that names no file, and lengths either side of five.
+fn inspector_request_seeds(out: &mut Vec<Seed>) {
+    let request = |code: u8, pid: u32| [vec![code], pid.to_be_bytes().to_vec()].concat();
+    let mut seeds: Vec<(String, Vec<u8>)> =
+        ["exe", "environ", "ns-mnt", "ns-pid", "ns-user", "fd0"]
+            .iter()
+            .zip(0_u8..)
+            .map(|(name, code)| (format!("file-{name}"), request(code, 4242)))
+            .collect();
+    seeds.extend([
+        ("pid-1".to_owned(), request(0, 1)),
+        ("pid-max".to_owned(), request(0, 0x7fff_ffff)),
+        ("pid-over-max".to_owned(), request(0, 0x8000_0000)),
+        ("pid-0".to_owned(), request(0, 0)),
+        ("pid-largest".to_owned(), request(0, u32::MAX)),
+        ("code-6".to_owned(), request(6, 4242)),
+        ("code-255".to_owned(), request(255, 4242)),
+        ("empty".to_owned(), Vec::new()),
+        ("one-byte".to_owned(), vec![0]),
+        ("four-bytes".to_owned(), vec![0, 0, 0, 1]),
+        ("six-bytes".to_owned(), [request(0, 4242), vec![0]].concat()),
+        (
+            "two-requests".to_owned(),
+            [request(0, 4242), request(1, 4242)].concat(),
+        ),
+        ("sixty-four-bytes".to_owned(), vec![1; 64]),
+    ]);
+    for (name, bytes) in seeds {
+        out.push(Seed {
+            target: SeedTarget::InspectorRequest,
+            name: format!("inspector-{name}"),
+            bytes,
+        });
+    }
 }
 
 /// The frames of the notifier link (M-164): a length of four bytes and a body, at 0, 1 and the
