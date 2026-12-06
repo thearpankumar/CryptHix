@@ -221,11 +221,12 @@ fn daemon_questions_actor() {
         RecordVerdict::Verified { kind: 1 },
         "the record of the daemon's own exec"
     );
-    // The same record for a start time one tick later is a process that is not this one.
+    // A start time one tick later is another process: the helper keys its records by the
+    // process and its start, so it has none for it.
     assert_eq!(
         exec_record(&socket, std::process::id(), start + 1).expect("answers"),
-        record,
-        "the helper answers by the process; the resolver compares the start"
+        None,
+        "a process of this number that started at another time"
     );
     assert!(
         exec_record(&socket, std::process::id().wrapping_add(7_000_000), 1)
