@@ -272,6 +272,7 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
     before(run, "startup::begin", "crate::sandbox::settle");
     before(run, "crate::sandbox::settle", "recv_frame");
     before(run, "crate::sandbox::settle", "thread::Builder");
+    before(run, "crate::sandbox::settle", "watch_guard(&shared)");
     let mount = include_str!("../src/mountproc.rs");
     let run = mount.split("pub fn run(").nth(1).expect("run");
     before(run, "drop_all_capabilities", "crate::sandbox::settle");
@@ -559,9 +560,9 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
         )),
         "MAX_WAITING is one fewer than the session's threads"
     );
-    assert!(main.contains("Some(\"decider\") => Some(decider::run)"));
+    assert!(main.contains("decider::run(root, require)"));
     assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
-    assert!(main.contains("Some(\"mount-server\") => Some(mountproc::run)"));
+    assert!(main.contains("mountproc::run(root, require)"));
 }
 
 /// The mount process holds no key and no capability, is non-dumpable, and refuses a mount it

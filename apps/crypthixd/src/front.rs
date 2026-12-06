@@ -256,6 +256,7 @@ fn start_child(
     role: &str,
     root: &Path,
     require: crate::sandbox::Require,
+    peers: &[u32],
 ) -> Result<Started, String> {
     let name = match role {
         "key-holder" => "the key holder",
@@ -271,6 +272,10 @@ fn start_child(
     }
     if require.binary {
         command.arg(crate::binary::REQUIRE_BINARY_ARGUMENT);
+    }
+    if !peers.is_empty() {
+        let ids: Vec<String> = peers.iter().map(u32::to_string).collect();
+        command.arg("--peers").arg(ids.join(","));
     }
     let mut child = command
         .env_clear()
@@ -395,7 +400,23 @@ fn mode_fields(evidence: &Evidence) -> [(String, Field); 2] {
     ]
 }
 
-fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
+/// Takes out of `fields` what the key holder says is wrong with the daemon's own processes (their
+/// exec-time records, M-20), empty for nothing.
+fn take_process_gap(fields: &mut Vec<(String, Field)>) -> String {
+    let mut found = String::new();
+    fields.retain(|(name, value)| {
+        if name != crate::holder::DAEMON_RECORDS_FIELD {
+            return true;
+        }
+        if let Field::Str(text) = value {
+            found.clone_from(text);
+        }
+        false
+    });
+    found
+}
+
+fn front_status_fields(front: &Front, process_gap: String) -> Vec<(String, Field)> {
     let memory = crypthix_crypto::secure_mem::status();
     let bpf = read_lsm();
     let gaps: Vec<String> = front
@@ -404,6 +425,7 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
         .chain(&front.binaries)
         .filter(|entry| !entry.gap.is_empty())
         .map(|entry| entry.gap.clone())
+        .chain((!process_gap.is_empty()).then_some(process_gap))
         .collect();
     let [mode, mode_why] = mode_fields(&Evidence {
         bpf_lsm_active: bpf,
@@ -620,7 +642,10 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
             link = None;
         }
         if is_status && reply.ok {
-            reply.fields.extend(front_status_fields(front));
+            // What the key holder found of the daemon's own processes joins the mode, and is
+            // not an answer field of its own.
+            let found = take_process_gap(&mut reply.fields);
+            reply.fields.extend(front_status_fields(front, found));
         }
         if send_frame(stream, &render(id, &reply), &[]).is_err() {
             return;
@@ -747,7 +772,7 @@ fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
 /// the decider and the mount process; on an error the ones started are stopped.
 fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), String> {
     let require = config.require;
-    let mut decider = start_child("decider", &config.store_root, require)?;
+    let mut decider = start_child("decider", &config.store_root, require, &[])?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
         stop_all(&mut [&mut decider.child]);
         return Err(reason);
@@ -759,7 +784,7 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
             return Err(reason);
         }
     };
-    let mut mounter = match start_child("mount-server", &config.store_root, require) {
+    let mut mounter = match start_child("mount-server", &config.store_root, require, &[]) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child]);
@@ -776,7 +801,10 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
         return Err(format!("passing on the decider: {}", e.kind()));
     }
     drop(decider.channel);
-    let mut holder = match start_child("key-holder", &config.store_root, require) {
+    // The key holder is told which processes are the daemon's: the front (this one), the decider
+    // and the mount process, which the decider checks against the helper's records (M-20).
+    let peers = [std::process::id(), decider.child.id(), mounter.child.id()];
+    let mut holder = match start_child("key-holder", &config.store_root, require, &peers) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child, &mut mounter.child]);
@@ -1090,6 +1118,62 @@ mod tests {
             crypthix_api::request::parse_answer(&render(1, &small))
                 .expect("an answer")
                 .ok
+        );
+    }
+
+    /// The front reads the helper's status file itself (it has no socket, O2): a file that is
+    /// not there, or not root's own, is a guard that is not whole, with a reason, never a guess
+    /// of whole (T-195).
+    #[test]
+    fn the_front_reads_the_status_file_and_believes_only_a_roots_fresh_full_line() {
+        let dir = std::env::temp_dir().join(format!("chx-front-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join(STATUS_FILE);
+        let gone = crate::mode::read_status(&file);
+        assert!(
+            matches!(&gone, GuardView::Down(why) if !why.is_empty()),
+            "{gone:?}"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        std::fs::write(&file, crypthix_hardening::bpf::status::line(now, None)).expect("write");
+        let mine = crate::mode::read_status(&file);
+        if rustix::process::geteuid().is_root() {
+            assert_eq!(mine, GuardView::Whole, "root's own fresh full line");
+        } else {
+            assert!(
+                matches!(&mine, GuardView::Down(why) if !why.is_empty()),
+                "a file of another user than root is not believed: {mine:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    /// What the key holder says of the daemon's processes leaves the answer as the mode's reason
+    /// and is not a field of its own (M-20, R-133).
+    #[test]
+    fn a_gap_in_the_daemons_records_comes_out_of_the_answer_and_into_the_mode() {
+        let mut fields = vec![
+            ("vault".to_owned(), Field::Str("a".to_owned())),
+            (
+                crate::holder::DAEMON_RECORDS_FIELD.to_owned(),
+                Field::Str("the mount process has no exec-time record".to_owned()),
+            ),
+        ];
+        let found = take_process_gap(&mut fields);
+        assert_eq!(found, "the mount process has no exec-time record");
+        assert_eq!(fields.len(), 1, "the field is gone");
+        assert!(take_process_gap(&mut fields).is_empty(), "nothing to take");
+        let [(_, mode), (_, why)] = mode_fields(&Evidence {
+            bpf_lsm_active: true,
+            guard: GuardView::Whole,
+            sandbox_gaps: vec![found],
+        });
+        assert_eq!(mode, Field::Str("degraded".into()));
+        assert!(
+            matches!(why, Field::Str(w) if w.contains("the mount process has no exec-time record"))
         );
     }
 }

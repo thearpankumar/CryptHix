@@ -1,7 +1,7 @@
 //! `crypthixd`: the daemon. `crypthixd [--store-root DIR] [--socket PATH] [--helper-exe PATH]`
 //! runs the front process, which starts the decider (`crypthixd decider --store-root DIR`), the mount process
 //! (`crypthixd mount-server --store-root DIR`) and the key holder
-//! (`crypthixd key-holder --store-root DIR`) itself.
+//! (`crypthixd key-holder --store-root DIR --peers FRONT,DECIDER,MOUNT`) itself.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,9 +10,10 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use crypthixd::sandbox::Require;
 
-/// A child process's main: the store root and what is required.
+/// A child process's main: the store root, what is required and the processes of the daemon it
+/// is told of (the key holder alone uses them).
 #[cfg(target_os = "linux")]
-type ChildMain = fn(PathBuf, Require) -> Result<(), String>;
+type ChildMain = fn(PathBuf, Require, &[u32]) -> Result<(), String>;
 
 /// What the command line says.
 #[cfg(target_os = "linux")]
@@ -21,6 +22,7 @@ struct Options {
     socket: PathBuf,
     helper_exe: PathBuf,
     require: Require,
+    peers: Vec<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -29,11 +31,18 @@ fn parse(args: &[String], takes_socket: bool) -> Result<Options, String> {
     let mut socket = PathBuf::from("/run/crypthix/api.sock");
     let mut helper_exe = PathBuf::from(crypthixd::binary::HELPER_EXE);
     let mut require = Require::default();
+    let mut peers = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = |name: &str| words.next().ok_or_else(|| format!("{name} needs a value"));
         match word.as_str() {
             "--store-root" => store_root = PathBuf::from(value("--store-root")?),
+            "--peers" if !takes_socket => {
+                peers = value("--peers")?
+                    .split(',')
+                    .map(|pid| pid.parse::<u32>().map_err(|_| "--peers: not a process ID"))
+                    .collect::<Result<Vec<u32>, _>>()?;
+            }
             "--socket" if takes_socket => socket = PathBuf::from(value("--socket")?),
             "--helper-exe" if takes_socket => helper_exe = PathBuf::from(value("--helper-exe")?),
             crypthixd::sandbox::REQUIRE_LANDLOCK_ARGUMENT => require.landlock = true,
@@ -46,6 +55,7 @@ fn parse(args: &[String], takes_socket: bool) -> Result<Options, String> {
         socket,
         helper_exe,
         require,
+        peers,
     })
 }
 
@@ -55,13 +65,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let child: Option<ChildMain> = match args.first().map(String::as_str) {
         Some("key-holder") => Some(holder::run),
-        Some("mount-server") => Some(mountproc::run),
-        Some("decider") => Some(decider::run),
+        Some("mount-server") => Some(|root, require, _| mountproc::run(root, require)),
+        Some("decider") => Some(|root, require, _| decider::run(root, require)),
         _ => None,
     };
     let result = if let Some(run) = child {
         match parse(&args[1..], false) {
-            Ok(options) => run(options.store_root, options.require),
+            Ok(options) => run(options.store_root, options.require, &options.peers),
             Err(e) => Err(e),
         }
     } else {

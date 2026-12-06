@@ -75,6 +75,19 @@ impl AdminLink {
 }
 
 impl AdminLink {
+    /// Whether the front has handed over the channel to the decider.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the link, which is a bug.
+    pub fn attached(&self) -> bool {
+        self.link
+            .lock()
+            .expect("the admin link is not poisoned")
+            .0
+            .is_some()
+    }
+
     /// Tells the decider something that needs no answer, without waiting for anything: dropped
     /// (`false`) when the channel is busy with a call, has none, or has no room for the message.
     /// The channel is made non-blocking for the one send under the same lock every call takes,

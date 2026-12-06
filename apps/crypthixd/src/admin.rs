@@ -14,8 +14,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, ApiTouch, Prepared, PromptRecord};
+use crypthix_api::admin_channel::{
+    AdminAsk, AdminReply, Answer, ApiTouch, Prepared, ProcessCheck, PromptRecord,
+};
 use crypthix_api::presence::PolkitCheck;
+use crypthix_hardening::bpf::exec_check::RecordVerdict;
+use crypthix_hardening::bpf::layout::KIND_DAEMON;
 use crypthix_hardening::bpf::telemetry::Snapshot;
 
 use crypthix_policy::denylog::tagged_hash;
@@ -144,6 +148,29 @@ fn is_approver(
         && !launch_untrusted
         && exe_protected
         && name == b"crypthix"
+}
+
+/// What the helper's exec-time record says of a process that should be one of the daemon's
+/// (M-20, R-133): the resolver read it through the process's own pinned descriptors and
+/// compared it with the file the process runs, so a record that is not there, is older than the
+/// process, names another file, or is a record of some other program is not a daemon process
+/// the kernel saw start. `None` is a process that could not be read.
+fn daemon_check(found: Option<&ProcessIdentity>) -> ProcessCheck {
+    let Some(identity) = found else {
+        return ProcessCheck::Unreadable;
+    };
+    match identity.exec_record {
+        RecordVerdict::Verified { kind } if kind == u32::from(KIND_DAEMON) => {
+            ProcessCheck::Verified
+        }
+        RecordVerdict::Verified { .. } => ProcessCheck::Foreign,
+        RecordVerdict::Missing => ProcessCheck::Missing,
+        RecordVerdict::Stale => ProcessCheck::Stale,
+        RecordVerdict::Mismatch => ProcessCheck::Mismatch,
+        // Told as it is, and also what a verdict this build does not know is: the process is
+        // not shown to be the daemon's.
+        _ => ProcessCheck::Unavailable,
+    }
 }
 
 /// The code a level has on the admin channel: every level named, so a new one does not compile
@@ -687,8 +714,25 @@ impl Admin {
                 since,
                 page,
             } => self.touched(uid, &offender, since, page),
+            AdminAsk::DaemonRecords { pids } => self.daemon_records(pids),
             AdminAsk::Summaries { uid } => self.summaries(uid),
         }
+    }
+
+    /// The daemon's own processes against the helper's exec-time records (M-20, R-133): each is
+    /// resolved here, where `/proc` is read, as a process of the daemon's own user (a process of
+    /// another user is not one of the daemon's), and the answer is one [`ProcessCheck`] for each.
+    /// It reads, and decides nothing: what the key holder does with a process that is not
+    /// verified is to say so and go on serving.
+    fn daemon_records(&self, pids: [u32; 4]) -> AdminReply {
+        let me = rustix::process::geteuid().as_raw();
+        let checks = pids.iter().map(|&pid| {
+            let found = (pid != 0)
+                .then(|| self.approvers.resolve(pid, me))
+                .flatten();
+            vec![daemon_check(found.as_ref()).code()]
+        });
+        AdminReply::Summaries(checks.collect())
     }
 
     /// An unlock of `uid`: looks at the machine's swap and starts the notices of this unlock
@@ -1876,6 +1920,8 @@ mod tests {
         long_lived: Vec<u32>,
         keep: Vec<[u8; 32]>,
         above: Vec<(u32, [u8; 32])>,
+        /// What the helper's record says of a process, by its ID; none says missing.
+        records: Vec<(u32, RecordVerdict)>,
     }
 
     impl Fixed {
@@ -1886,6 +1932,7 @@ mod tests {
                 long_lived,
                 keep: Vec::new(),
                 above: Vec::new(),
+                records: Vec::new(),
             }
         }
     }
@@ -1908,6 +1955,9 @@ mod tests {
                     b"/usr/bin/crypthix".to_vec(),
                 );
                 identity.pid = pid;
+                if let Some((_, verdict)) = self.records.iter().find(|(id, _)| *id == pid) {
+                    identity.exec_record = *verdict;
+                }
                 identity.ancestors = self
                     .above
                     .iter()
@@ -3523,5 +3573,46 @@ mod tests {
             admin.telemetry_pass(std::path::Path::new("/nonexistent/helper.sock")),
             (0, 0)
         );
+    }
+
+    /// The decider's check of the daemon's own processes: only a record that the helper made for
+    /// this process, of the daemon's own kind, is a verified process; every other case is told
+    /// as itself, and a process the decider cannot read is one that cannot be checked (M-20).
+    #[test]
+    fn the_daemons_own_processes_are_checked_against_their_records_one_by_one() {
+        use crypthix_api::admin_channel::ProcessCheck as C;
+        let mut fixed = Fixed::of(Ok([1; 32]), Vec::new(), Vec::new());
+        fixed.records = vec![
+            (11, RecordVerdict::Verified { kind: 1 }),
+            (12, RecordVerdict::Verified { kind: 2 }),
+            (13, RecordVerdict::Stale),
+            (14, RecordVerdict::Mismatch),
+            (15, RecordVerdict::Unavailable),
+        ];
+        let admin = Admin::new(Box::new(fixed));
+        let ask = |pids| {
+            let AdminReply::Summaries(list) = admin.handle(&AdminAsk::DaemonRecords { pids })
+            else {
+                panic!("a list");
+            };
+            list.iter()
+                .map(|line| C::from_code(line[0]).expect("a check"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ask([11, 12, 13, 14]),
+            [C::Verified, C::Foreign, C::Stale, C::Mismatch],
+            "a record of another kind of program is not the daemon's"
+        );
+        assert_eq!(
+            ask([15, 16, 0, 11]),
+            [C::Unavailable, C::Missing, C::Unreadable, C::Verified],
+            "no record is missing, a pid of 0 is no process"
+        );
+    }
+
+    #[test]
+    fn a_process_the_decider_cannot_read_is_not_verified() {
+        assert_eq!(daemon_check(None), ProcessCheck::Unreadable);
     }
 }

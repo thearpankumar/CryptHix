@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crypthix_api::admin_channel::Answer;
-use crypthix_api::admin_channel::{AdminAsk, ApiTouch};
+use crypthix_api::admin_channel::{AdminAsk, AdminReply, ApiTouch, DAEMON_PROCESSES, ProcessCheck};
 use crypthix_api::fds::{recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME, MAX_TEXT};
@@ -46,7 +46,7 @@ use crypthix_vault::snapshot::{At, RestoreScope, SnapshotInfo};
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
 use crypthix_hardening::bpf::status::STATUS_FILE;
-use crypthix_hardening::bpf::watch::Watch;
+use crypthix_hardening::bpf::watch::{Look, Watch};
 
 use crypthix_api::request::Offer as ApiOffer;
 
@@ -334,7 +334,32 @@ pub(crate) struct Shared {
     pub(crate) admin: AdminLink,
     pub(crate) presence: Mutex<PresenceGate>,
     started: Instant,
+    /// The processes of the daemon the key holder is told at start: the front, the decider and
+    /// the mount process (it is the fourth itself). Empty only in a test of the key holder
+    /// alone: the real start refuses to run without them.
+    peers: Vec<u32>,
+    /// The newest look at the guard, which `status` reads and never refreshes.
+    guard_look: Mutex<Option<GuardLook>>,
 }
+
+/// One look at the guard (O4, M-13, M-20): what the root helper says of it and, only while it
+/// says whole, what the decider found of the daemon's own processes against their exec-time
+/// records.
+#[derive(Clone, Debug)]
+struct GuardLook {
+    /// The view the heartbeat is told from: the helper's, with a loss of a process's record in
+    /// the place of "whole".
+    view: GuardView,
+    /// Whether the helper itself said whole: a guard that is down only because a process of the
+    /// daemon has no record was whole a moment ago, and its loss is one to tell.
+    helper_whole: bool,
+    /// What is wrong with the daemon's own processes, or none (also when it was not asked).
+    process_gap: Option<String>,
+}
+
+/// The field of the key holder's `status` that carries what is wrong with the daemon's own
+/// processes; the front reads it for the mode and takes it out of the answer.
+pub const DAEMON_RECORDS_FIELD: &str = "daemon_records";
 
 /// How often the owner thread hands the decider's denial summaries to the log.
 const DENIAL_EVERY: Duration = Duration::from_secs(60);
@@ -1200,6 +1225,8 @@ struct Flushes {
     /// The watch on the helper's guard, and when it looks next.
     guard: Watch,
     guard_at: Instant,
+    /// Whether the watch has been told that the helper said whole.
+    guard_primed: bool,
 }
 
 impl Flushes {
@@ -1218,6 +1245,7 @@ impl Flushes {
             // opens is a loss to tell in this vault's log too.
             guard: Watch::resumed(guard_was_whole),
             guard_at: Instant::now(),
+            guard_primed: guard_was_whole,
         }
     }
 
@@ -1239,23 +1267,24 @@ impl Flushes {
         }
     }
 
-    /// One look at the helper's guard. The loss of a guard that was whole is an entry like any
-    /// alert and goes out with them. The question has a short deadline of its own and a helper
-    /// that does not answer is a guard that is down, so the look never holds the owner thread
-    /// for long and never stops service (M-28).
+    /// One look at the helper's guard and at the daemon's own processes. The loss of a guard
+    /// that was whole, or of the record of a process of the daemon, is an entry like any alert
+    /// and goes out with them. The questions have short deadlines of their own and a helper that
+    /// does not answer is a guard that is down, so the look never holds the owner thread for
+    /// long and never stops service (M-28).
     fn look_at_guard(&mut self, duty: &Duty, vault: &SharedVault, summary: &SharedSummary) {
-        let view = read_guard(
-            &duty.shared.helper,
-            &duty.shared.helper.with_file_name(STATUS_FILE),
-        );
-        if view == GuardView::Whole {
-            GUARD_EVER_WHOLE.store(true, Ordering::Relaxed);
-        }
+        let look = look_at(&duty.shared);
         let clocks = Clocks {
             monotonic: duty.shared.started.elapsed().as_secs(),
             wall: now(),
         };
-        if holder_admin::guard_heartbeat(&mut self.guard, &view, clocks, &mut self.denials) {
+        if look.helper_whole && !self.guard_primed {
+            // A first look that finds a process of the daemon without its record: the helper's
+            // guard was whole, so the watch knows it before it hears of the loss.
+            self.guard_primed = true;
+            self.guard.observe(Look::Whole, clocks.monotonic);
+        }
+        if holder_admin::guard_heartbeat(&mut self.guard, &look.view, clocks, &mut self.denials) {
             flush_denials(duty, vault, summary, &mut self.denials);
         }
     }
@@ -1267,6 +1296,86 @@ impl Flushes {
             .min(self.guard_at)
             .saturating_duration_since(Instant::now())
     }
+}
+
+/// What the root helper says of the guard, and, while it says whole, what the decider finds of
+/// the daemon's own processes against their exec-time records (M-20, R-133). The look is kept
+/// for `status`. Whole needs both: a process of the daemon that the kernel's programs did not
+/// see start as the daemon's is a guard that is not whole, and the reason says which.
+fn look_at(shared: &Shared) -> GuardLook {
+    let helper = read_guard(&shared.helper, &shared.helper.with_file_name(STATUS_FILE));
+    let whole = helper == GuardView::Whole;
+    if whole {
+        GUARD_EVER_WHOLE.store(true, Ordering::Relaxed);
+    }
+    let process_gap = if whole { process_gap(shared) } else { None };
+    let view = match (&process_gap, helper) {
+        (Some(gap), GuardView::Whole) => GuardView::Down(gap.clone()),
+        (_, helper) => helper,
+    };
+    let look = GuardLook {
+        view,
+        helper_whole: whole,
+        process_gap,
+    };
+    *shared
+        .guard_look
+        .lock()
+        .expect("the guard look is never poisoned") = Some(look.clone());
+    look
+}
+
+/// What is wrong with the daemon's own processes, one sentence, or none: the decider compares
+/// each of the four with the helper's record (it reads `/proc`, which the key holder may not).
+/// A decider that does not answer leaves the processes unchecked, which is said and is not
+/// "fine". Nothing is checked before the channel to the decider is joined (the start), nor in
+/// a test of the key holder alone, which has no peers.
+fn process_gap(shared: &Shared) -> Option<String> {
+    let [front, decider, mount] = shared.peers[..] else {
+        return None;
+    };
+    if !shared.admin.attached() {
+        return None;
+    }
+    let ask = AdminAsk::DaemonRecords {
+        pids: [front, decider, mount, std::process::id()],
+    };
+    let Ok(AdminReply::Summaries(lines)) = shared.admin.call(&ask) else {
+        return Some(
+            "the daemon's own processes could not be checked against their exec-time records: \
+             the decider did not answer"
+                .to_owned(),
+        );
+    };
+    if lines.len() != DAEMON_PROCESSES.len() {
+        return Some("the decider's check of the daemon's processes was not understood".to_owned());
+    }
+    let told: Vec<String> = DAEMON_PROCESSES
+        .iter()
+        .zip(&lines)
+        .filter_map(|(name, line)| match line.as_slice() {
+            [code] => match ProcessCheck::from_code(*code) {
+                Some(ProcessCheck::Verified) => None,
+                Some(check) => Some(format!("{name} {}", check.describe())),
+                None => Some(format!("{name} could not be checked")),
+            },
+            _ => Some(format!("{name} could not be checked")),
+        })
+        .collect();
+    (!told.is_empty()).then(|| told.join("; "))
+}
+
+/// What `status` says of the daemon's own processes: the newest look's finding, empty for none
+/// (and before the first look). It reads the look and never makes one, so a flood of `status`
+/// requests costs the helper and the decider nothing.
+fn process_gap_for_status(shared: &Shared) -> String {
+    shared
+        .guard_look
+        .lock()
+        .expect("the guard look is never poisoned")
+        .as_ref()
+        .and_then(|look| look.process_gap.clone())
+        .unwrap_or_default()
 }
 
 /// What the decider is told when a vault opens: the hash of the policy the log names, which it
@@ -2010,6 +2119,11 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
         field(
             "core_dumps",
             Field::Bool(dump.map_or(true, |d| d.dumpable || d.core_limit != Some(0))),
+        ),
+        // For the front, which decides the mode and passes no more of it on.
+        field(
+            DAEMON_RECORDS_FIELD,
+            Field::Str(process_gap_for_status(shared)),
         ),
     ];
     // What the mount process holds, which is no key: only the fields it is asked for are taken.
@@ -2861,14 +2975,42 @@ fn session(shared: &Arc<Shared>, stream: &UnixStream) {
     }
 }
 
+/// Looks at the guard and at the daemon's own processes from the start of the daemon and every
+/// [`GUARD_EVERY`] after, with no vault open or with any, so that `status` shows a daemon process
+/// the kernel did not see start as the daemon's, and a machine with no vault unlocked is looked
+/// at as well. The owner thread of a vault tells what the look finds in that vault's log.
+fn watch_guard(shared: &Arc<Shared>) -> Result<(), String> {
+    let shared = Arc::clone(shared);
+    std::thread::Builder::new()
+        .name("guard-watch".to_owned())
+        .spawn(move || {
+            loop {
+                // The channel to the decider is joined a moment after the start: until then
+                // there is nothing to ask, and the first look comes as soon as there is.
+                if shared.admin.attached() {
+                    look_at(&shared);
+                    std::thread::sleep(GUARD_EVERY);
+                } else {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("cannot start the guard watch: {}", e.kind()))
+}
+
 /// The key holder's main. Its control channel is its standard input; it returns when that
 /// closes.
 ///
 /// # Errors
 ///
 /// The reason the holder could not start, also sent to the front.
-pub fn run(store_root: PathBuf, require: crate::sandbox::Require) -> Result<(), String> {
-    run_with(store_root, PathBuf::from(HELPER_SOCKET), require)
+pub fn run(
+    store_root: PathBuf,
+    require: crate::sandbox::Require,
+    peers: &[u32],
+) -> Result<(), String> {
+    run_with(store_root, PathBuf::from(HELPER_SOCKET), require, peers)
 }
 
 /// Where the root helper listens.
@@ -2883,8 +3025,17 @@ pub fn run_with(
     store_root: PathBuf,
     helper: PathBuf,
     require: crate::sandbox::Require,
+    peers: &[u32],
 ) -> Result<(), String> {
     use std::os::fd::AsFd;
+    // Told by the front, which started the others: without them nothing says which processes
+    // are the daemon's, and a check that is silently skipped is a check that fails open.
+    if peers.len() != 3 || peers.contains(&0) {
+        return Err(
+            "the key holder is not told the processes of the daemon (--peers front,decider,mount)"
+                .to_owned(),
+        );
+    }
     let control = UnixStream::from(
         std::io::stdin()
             .as_fd()
@@ -2915,7 +3066,10 @@ pub fn run_with(
         admin: AdminLink::default(),
         presence: Mutex::new(PresenceGate::new()),
         started: Instant::now(),
+        peers: peers.to_vec(),
+        guard_look: Mutex::new(None),
     });
+    watch_guard(&shared)?;
     loop {
         match recv_frame(&control, 64, 1) {
             Ok((body, mut fds)) => {
@@ -3063,6 +3217,8 @@ mod tests {
             admin: AdminLink::default(),
             presence: Mutex::new(PresenceGate::new()),
             started: Instant::now(),
+            peers: Vec::new(),
+            guard_look: Mutex::new(None),
         })
     }
 
@@ -3114,6 +3270,107 @@ mod tests {
             never.denials.is_empty(),
             "no guard ever: a degraded machine, no loss"
         );
+        helper.join().expect("helper");
+    }
+
+    /// A decider that answers each of the daemon's processes with `codes`, once.
+    fn decider_saying(shared: &Shared, codes: [u8; 4]) -> std::thread::JoinHandle<Vec<AdminAsk>> {
+        use crypthix_api::admin_channel::MAX_ADMIN;
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(shared.admin.attach(ours));
+        theirs
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .expect("timeout");
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Ok((body, _)) = recv_frame(&theirs, MAX_ADMIN, 0) {
+                seen.push(AdminAsk::decode(&body).expect("an ask"));
+                let reply = AdminReply::Summaries(codes.iter().map(|c| vec![*c]).collect());
+                send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+            }
+            seen
+        })
+    }
+
+    /// A key holder that is told its peers and finds the helper whole, but is told by the
+    /// decider that a process of the daemon has no record: the guard is not whole, the reason
+    /// names the process, `status` shows it, and the heartbeat writes the loss once (M-20, M-28,
+    /// R-133). A decider that says every process is verified leaves the guard whole.
+    #[test]
+    fn a_daemon_process_with_no_record_leaves_full_mode_with_its_reason_and_one_alert() {
+        let (socket, helper) = crate::mode::testing::helper_saying("proc", vec![true, true, true]);
+        let shared = {
+            let mut s = Arc::try_unwrap(shared_with_helper(false, socket))
+                .unwrap_or_else(|_| panic!("one owner"));
+            s.peers = vec![10, 11, 12];
+            Arc::new(s)
+        };
+        let decider = decider_saying(&shared, [0, 0, 1, 0]);
+        let duty = Duty {
+            shared: Arc::clone(&shared),
+            uid: 1000,
+        };
+        let vault: SharedVault = Arc::new(Mutex::new(None));
+        let summary: SharedSummary = Arc::new(Mutex::new(None));
+        let mut flushes = Flushes::resumed(false);
+        assert_eq!(process_gap_for_status(&shared), "", "nothing seen yet");
+        flushes.look_at_guard(&duty, &vault, &summary);
+        let gap = process_gap_for_status(&shared);
+        assert_eq!(gap, "the mount process has no exec-time record");
+        assert_eq!(flushes.denials.len(), 1, "the loss is one entry");
+        flushes.look_at_guard(&duty, &vault, &summary);
+        assert_eq!(flushes.denials.len(), 1, "told once, not at each look");
+        // The decider was asked about the four processes, the key holder's own last.
+        flushes.look_at_guard(&duty, &vault, &summary);
+        drop(duty);
+        helper.join().expect("helper");
+        drop(shared);
+        let seen: Vec<AdminAsk> = decider
+            .join()
+            .expect("decider")
+            .into_iter()
+            .filter(|ask| matches!(ask, AdminAsk::DaemonRecords { .. }))
+            .collect();
+        assert_eq!(seen.len(), 3, "one check at each look");
+        let AdminAsk::DaemonRecords { pids } = &seen[0] else {
+            panic!("a check of the processes: {seen:?}");
+        };
+        assert_eq!(pids[..3], [10, 11, 12]);
+        assert_eq!(pids[3], std::process::id());
+    }
+
+    #[test]
+    fn a_decider_that_verifies_every_process_leaves_the_guard_whole_and_one_that_is_silent_does_not()
+     {
+        let (socket, helper) = crate::mode::testing::helper_saying("ok", vec![true, true]);
+        let mut s = Arc::try_unwrap(shared_with_helper(false, socket))
+            .unwrap_or_else(|_| panic!("one owner"));
+        s.peers = vec![10, 11, 12];
+        let shared = Arc::new(s);
+        let decider = decider_saying(&shared, [0, 0, 0, 0]);
+        assert!(look_at(&shared).process_gap.is_none());
+        assert_eq!(look_at(&shared).view, GuardView::Whole);
+        helper.join().expect("helper");
+        drop(decider);
+        // No peers (a test of the holder alone) and no channel (the start) check nothing.
+        let (socket, helper) = crate::mode::testing::helper_saying("none", vec![true]);
+        let bare = shared_with_helper(false, socket);
+        assert_eq!(look_at(&bare).view, GuardView::Whole);
+        helper.join().expect("helper");
+        // Peers and a channel that nobody answers: the processes could not be checked.
+        let (socket, helper) = crate::mode::testing::helper_saying("mute", vec![true]);
+        let mut s = Arc::try_unwrap(shared_with_helper(false, socket))
+            .unwrap_or_else(|_| panic!("one owner"));
+        s.peers = vec![10, 11, 12];
+        let mute = Arc::new(s);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(mute.admin.attach(ours));
+        drop(theirs);
+        let look = look_at(&mute);
+        let GuardView::Down(why) = &look.view else {
+            panic!("not whole: {look:?}");
+        };
+        assert!(why.contains("could not be checked"), "{why}");
         helper.join().expect("helper");
     }
 
@@ -3476,6 +3733,8 @@ mod tests {
             admin: AdminLink::default(),
             presence: Mutex::new(PresenceGate::new()),
             started: Instant::now(),
+            peers: Vec::new(),
+            guard_look: Mutex::new(None),
         });
         let _owners = (
             open_slot(&shared, 1000, true),
@@ -3882,6 +4141,8 @@ mod tests {
             admin: AdminLink::default(),
             presence: Mutex::new(PresenceGate::new()),
             started: Instant::now(),
+            peers: Vec::new(),
+            guard_look: Mutex::new(None),
         });
         let start = || {
             let (mine, theirs) = UnixStream::pair().expect("pair");
