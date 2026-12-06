@@ -93,6 +93,11 @@ enum Cmd {
     Review(ApproveCmd),
     // `[[agent]]` tables for the policy: presence, a signed policy change, then the file (U1, A14).
     AgentAdd(ApproveCmd, Vec<u8>),
+    // Lifts a freeze of the response playbook: presence, a signed entry, then the freeze ends
+    // (A8, W29). The scope is a tree's hash, or none for the vault.
+    GuardUnfreeze(ApproveCmd, Option<[u8; 32]>),
+    // A new `guard.toml`: presence, a signed entry with its hash, then the file (A8).
+    GuardConfig(ApproveCmd, Vec<u8>),
     // Takes back a standing approval: a signed policy change that needs no presence (A5, A14).
     Revoke(RevokeCmd),
     Log(Sender<HolderReply>),
@@ -581,7 +586,10 @@ fn owner_thread(
                 }
                 flush_taint(duty, &vault, summary, &mut flushes.taint);
             }
-            change @ (Cmd::Revoke(_) | Cmd::AgentAdd(..)) => {
+            change @ (Cmd::Revoke(_)
+            | Cmd::AgentAdd(..)
+            | Cmd::GuardUnfreeze(..)
+            | Cmd::GuardConfig(..)) => {
                 if !serve_policy_change(duty, &vault, summary, change) {
                     return give_up(summary, &vault);
                 }
@@ -1248,6 +1256,8 @@ fn serve_policy_change(
     match change {
         Cmd::AgentAdd(given, section) => serve_agent_add(duty, vault, summary, given, &section),
         Cmd::Revoke(given) => serve_revoke(duty, vault, summary, given),
+        Cmd::GuardUnfreeze(given, scope) => serve_unfreeze(duty, vault, summary, given, scope),
+        Cmd::GuardConfig(given, text) => serve_guard_config(duty, vault, summary, given, &text),
         _ => true,
     }
 }
@@ -1357,6 +1367,78 @@ fn serve_agent_add(
             &who,
             &offer,
             section,
+        ) {
+            Ok(()) => success(Vec::new()),
+            Err(failure) => fail(failure.code, failure.message),
+        }
+    };
+    drop(credential);
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// Lifts a freeze and replies; false when the vault must be given up. This runs in the key
+/// holder, which sees presence and writes the log; the decider holds the freeze and lifts it only
+/// after the entry is in the log (A8, W29).
+fn serve_unfreeze(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+    scope: Option<[u8; 32]>,
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = {
+        let check = passphrase_check(vault, credential.as_ref());
+        let offer = Offer::proof(polkit, &check);
+        match approve::unfreeze(
+            &duty.shared.admin,
+            &mut ledger,
+            &duty.shared.presence,
+            &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+            &who,
+            &offer,
+            scope,
+        ) {
+            Ok(()) => success(Vec::new()),
+            Err(failure) => fail(failure.code, failure.message),
+        }
+    };
+    drop(credential);
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// Takes a new `guard.toml` and replies; false when the vault must be given up.
+fn serve_guard_config(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+    text: &[u8],
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = {
+        let check = passphrase_check(vault, credential.as_ref());
+        let offer = Offer::proof(polkit, &check);
+        match approve::change_guard_settings(
+            &duty.shared.admin,
+            &mut ledger,
+            &duty.shared.presence,
+            &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+            &who,
+            &offer,
+            text,
         ) {
             Ok(()) => success(Vec::new()),
             Err(failure) => fail(failure.code, failure.message),
@@ -2225,9 +2307,48 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
             ref section,
             polkit,
         } => agent_add_request(shared, &request, section.clone(), polkit, fds.pop()),
+        Request::GuardUnfreeze { scope, polkit } => {
+            let (who, polkit, credential) =
+                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
+                    Ok(parts) => parts,
+                    Err(refusal) => return refusal,
+                };
+            ask(shared, uid, |reply| {
+                Cmd::GuardUnfreeze(
+                    ApproveCmd {
+                        who,
+                        polkit,
+                        credential,
+                        reply,
+                    },
+                    scope,
+                )
+            })
+        }
+        Request::GuardConfig { ref text, polkit } => {
+            let (who, polkit, credential) =
+                match protected_parts(shared, &request, (0, Answer::Always, polkit), fds.pop()) {
+                    Ok(parts) => parts,
+                    Err(refusal) => return refusal,
+                };
+            ask(shared, uid, |reply| {
+                Cmd::GuardConfig(
+                    ApproveCmd {
+                        who,
+                        polkit,
+                        credential,
+                        reply,
+                    },
+                    text.clone().into_bytes(),
+                )
+            })
+        }
         Request::Rules => rules_request(shared, uid),
         Request::GuardStatus => match shared.admin.call(&AdminAsk::GuardStatus { uid }) {
-            Ok(reply) => holder_admin::guard_reply(&reply),
+            Ok(reply) => {
+                let scopes = shared.admin.call(&AdminAsk::PlaybookStatus { uid });
+                holder_admin::guard_reply_with_scopes(&reply, scopes.as_ref().ok())
+            }
             Err(why) => fail(ErrorCode::Failed, why),
         },
         Request::Revoke { rule, policy } => revoke_request(shared, &request, rule, policy),

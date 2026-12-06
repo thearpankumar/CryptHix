@@ -596,7 +596,7 @@ fn guard_status_and_canaries_go_through_the_daemon_and_the_canaries_wait_for_rea
         text(&status),
         format!(
             "canaries watched: {canaries}\nalerts raised: 0\nalerts held back by the rate bound: \
-             0\nprograms with a score: 0\n"
+             0\nprograms with a score: 0\nplaybook: nothing frozen, throttled or in a quiet period\n"
         )
     );
     // Counts only: nothing of a path or a hash is in the answer.

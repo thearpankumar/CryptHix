@@ -196,6 +196,38 @@ pub fn run(
             protected(client, &request, out)
         }
         Command::GuardLearning => guard_learning(client, out),
+        Command::GuardUnfreeze { scope, polkit } => {
+            let request = Request::GuardUnfreeze {
+                scope: *scope,
+                polkit: *polkit,
+            };
+            say(
+                out,
+                &format!(
+                    "lifting the freeze of {}: the playbook will not freeze it again for a while\n",
+                    crypthix_api::request::scope_text(scope.as_ref())
+                ),
+            )?;
+            with_presence(client, &request)?;
+            say(out, "unfrozen: the log holds the entry\n")
+        }
+        Command::GuardConfig { file, polkit } => {
+            let text = crate::agent_add::read_proposal(file)?;
+            say(
+                out,
+                &format!(
+                    "proposed guard.toml:\n{text}\nread all of it before you give your passphrase; it is used only once the log names it\n"
+                ),
+            )?;
+            with_presence(
+                client,
+                &Request::GuardConfig {
+                    text,
+                    polkit: *polkit,
+                },
+            )?;
+            say(out, "changed: guard.toml is in the log and in force now\n")
+        }
         Command::GuardExcept { program, polkit } => {
             let request = Request::GuardExcept {
                 program: *program,
@@ -329,6 +361,18 @@ fn snapshot_restore_all(client: &mut Client, at: At, out: &mut dyn Write) -> Res
 }
 
 /// A delete or an unpin: the presence is the passphrase as a pipe, or polkit (A14).
+/// Sends a protected request with the presence it needs: the passphrase on a pipe, or none for
+/// polkit.
+fn with_presence(client: &mut Client, request: &Request) -> Result<Answer, CliError> {
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, request, &fds)
+}
+
 fn protected(client: &mut Client, request: &Request, out: &mut dyn Write) -> Result<(), CliError> {
     let pipe = if request.descriptors() == 1 {
         Some(credential_pipe("Passphrase: ")?)
@@ -708,6 +752,18 @@ fn guard(client: &mut Client, canaries_only: bool, out: &mut dyn Write) -> Resul
             number(&a, "suppressed"),
             number(&a, "programs"),
         ),
+    )?;
+    // What the playbook holds, by scope: a hash and a level, never a path.
+    let scopes = text(&a, "scopes");
+    if scopes.is_empty() {
+        return say(
+            out,
+            "playbook: nothing frozen, throttled or in a quiet period\n",
+        );
+    }
+    say(
+        out,
+        &format!("playbook (scope, level, seconds left of a cooldown):\n{scopes}"),
     )
 }
 

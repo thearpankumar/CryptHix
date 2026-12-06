@@ -129,14 +129,10 @@ fn check_meaning(
         Request::Rules => assert_eq!(method, "rules"),
         Request::GuardStatus => assert_eq!(method, "guard_status"),
         Request::GuardLearning => assert_eq!(method, "guard_learning"),
-        Request::GuardExcept { program, polkit } => {
-            assert_eq!(method, "guard_except");
-            assert_eq!(*polkit, flag("polkit"));
-            let hex = path("program").expect("program");
-            assert_eq!(
-                crypthix_api::request::hash_hex(program),
-                hex.to_ascii_lowercase()
-            );
+        Request::GuardExcept { .. }
+        | Request::GuardUnfreeze { .. }
+        | Request::GuardConfig { .. } => {
+            check_guard(object, method, request);
         }
         Request::SnapshotPending => assert_eq!(method, "snapshot_pending"),
         Request::SnapshotCancel { .. }
@@ -163,6 +159,56 @@ fn check_meaning(
             );
         }
         _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// The meaning of an accepted request of the guard that asks for presence (A8, A16): an
+/// exception, an unfreeze or a new `guard.toml`, read from the oracle's object.
+fn check_guard(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    request: &Request,
+) {
+    let path = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let flag = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    match request {
+        Request::GuardExcept { program, polkit } => {
+            assert_eq!(method, "guard_except");
+            assert_eq!(*polkit, flag("polkit"));
+            let hex = path("program").expect("program");
+            assert_eq!(
+                crypthix_api::request::hash_hex(program),
+                hex.to_ascii_lowercase()
+            );
+        }
+        Request::GuardUnfreeze { scope, polkit } => {
+            assert_eq!(method, "guard_unfreeze");
+            assert_eq!(*polkit, flag("polkit"));
+            let named = path("scope").expect("scope");
+            match scope {
+                None => assert_eq!(named, "vault"),
+                Some(hash) => assert_eq!(
+                    crypthix_api::request::hash_hex(hash),
+                    named.to_ascii_lowercase()
+                ),
+            }
+        }
+        Request::GuardConfig { text, polkit } => {
+            assert_eq!(method, "guard_config");
+            assert_eq!(*polkit, flag("polkit"));
+            assert_eq!(path("text").as_deref(), Some(text.as_str()));
+        }
+        _ => panic!("not a guard request"),
     }
 }
 
@@ -279,6 +325,8 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::Review { .. } => (&["polkit"], &[]),
         Request::AgentAdd { .. } => (&["section", "polkit"], &["section"]),
         Request::GuardExcept { .. } => (&["program", "polkit"], &["program"]),
+        Request::GuardUnfreeze { .. } => (&["scope", "polkit"], &["scope"]),
+        Request::GuardConfig { .. } => (&["text", "polkit"], &["text"]),
         Request::Unlock { .. } => (&["recovery"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {

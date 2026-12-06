@@ -217,7 +217,7 @@ const CLI_ARGS: [(&str, &str); 27] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 71] = [
+const API_MESSAGES: [(&str, &str); 76] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -320,6 +320,26 @@ const API_MESSAGES: [(&str, &str); 71] = [
     (
         "guard-except-short",
         r#"{"id":49,"method":"guard_except","program":"abab"}"#,
+    ),
+    (
+        "guard-unfreeze-vault",
+        r#"{"id":49,"method":"guard_unfreeze","scope":"vault"}"#,
+    ),
+    (
+        "guard-unfreeze-tree-polkit",
+        r#"{"id":49,"method":"guard_unfreeze","scope":"abababababababababababababababababababababababababababababababab","polkit":true}"#,
+    ),
+    (
+        "guard-unfreeze-bad-scope",
+        r#"{"id":49,"method":"guard_unfreeze","scope":"all"}"#,
+    ),
+    (
+        "guard-config",
+        r#"{"id":49,"method":"guard_config","text":"[playbook]\nfreeze_score = 250\n"}"#,
+    ),
+    (
+        "guard-config-extra-key",
+        r#"{"id":49,"method":"guard_config","text":"x","uid":0}"#,
     ),
     (
         "guard-status-extra-key",

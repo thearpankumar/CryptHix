@@ -328,6 +328,26 @@ pub enum Request {
         /// Whether presence is shown through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Lifts a freeze the response playbook set (A8, W29): of the tree with the hash `scope`, or
+    /// of the vault and every tree when `scope` is none. A protected action: it comes with
+    /// presence, either one descriptor (the read end of a pipe that holds the vault passphrase)
+    /// or `polkit`, and with a sender that is the installed command line on a terminal, outside
+    /// every agent's tree and not frozen itself.
+    GuardUnfreeze {
+        /// The tree's hash, or none for the vault.
+        scope: Option<[u8; 32]>,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Proposes a new `guard.toml`, the levels and budgets of the response playbook (A8). A
+    /// protected action like [`Request::GuardUnfreeze`]; the file takes effect only once the
+    /// log names its hash.
+    GuardConfig {
+        /// The text of the file.
+        text: String,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Takes back one standing approval, named by its number in [`Request::Rules`] and the hash
     /// of the policy that list was made from, so that a policy that changed meanwhile is not
     /// cut at the wrong place. A tightening: it needs no presence, only a sender that is the
@@ -363,6 +383,23 @@ pub fn hash_from_hex(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The scope of an unfreeze as text: `vault`, or the tree's hash as hex.
+#[must_use]
+pub fn scope_text(scope: Option<&[u8; 32]>) -> String {
+    scope.map_or_else(|| "vault".to_owned(), hash_hex)
+}
+
+/// The scope of an unfreeze from [`scope_text`]: `Some(None)` for the vault, `Some(Some(hash))`
+/// for a tree, `None` for anything else.
+#[must_use]
+pub fn scope_from_text(text: &str) -> Option<Option<[u8; 32]>> {
+    if text == "vault" {
+        Some(None)
+    } else {
+        hash_from_hex(text).map(Some)
+    }
+}
+
 impl Request {
     /// How many descriptors the request must come with.
     #[must_use]
@@ -385,6 +422,8 @@ impl Request {
             }
             | Request::Review { polkit: false }
             | Request::GuardExcept { polkit: false, .. }
+            | Request::GuardUnfreeze { polkit: false, .. }
+            | Request::GuardConfig { polkit: false, .. }
             | Request::AgentAdd { polkit: false, .. } => 1,
             Request::Status
             | Request::Lock
@@ -408,6 +447,8 @@ impl Request {
             | Request::GuardStatus
             | Request::GuardLearning
             | Request::GuardExcept { polkit: true, .. }
+            | Request::GuardUnfreeze { polkit: true, .. }
+            | Request::GuardConfig { polkit: true, .. }
             | Request::Revoke { .. }
             | Request::AgentFeed { .. }
             | Request::Review { polkit: true }
@@ -486,6 +527,8 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         | "snapshot_list" | "snapshot_create" | "snapshot_pending" | "guard_status"
         | "guard_learning" => &[],
         "guard_except" => &["program", "polkit"],
+        "guard_unfreeze" => &["scope", "polkit"],
+        "guard_config" => &["text", "polkit"],
         "revoke" => &["rule", "policy"],
         "snapshot_delete" | "snapshot_unpin" => &["seq", "polkit"],
         "retention_set" => &["hourly", "daily", "weekly", "presence"],
@@ -514,6 +557,35 @@ fn revoke_request(value: &Value) -> Result<Request, RequestError> {
     };
     let policy = hash_from_hex(text(value, "policy")?).ok_or(RequestError::Schema)?;
     Ok(Request::Revoke { rule, policy })
+}
+
+/// A request of the guard that asks for presence: an exception, an unfreeze or a new
+/// `guard.toml` (A8, A16): its operand and whether presence is polkit.
+fn guard_request(method: &str, value: &Value) -> Result<Request, RequestError> {
+    let Value::Object(members) = value else {
+        return Err(RequestError::Schema);
+    };
+    let polkit = match members.get("polkit") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RequestError::Schema),
+    };
+    Ok(if method == "guard_except" {
+        Request::GuardExcept {
+            program: hash_from_hex(text(value, "program")?).ok_or(RequestError::Schema)?,
+            polkit,
+        }
+    } else if method == "guard_unfreeze" {
+        Request::GuardUnfreeze {
+            scope: scope_from_text(text(value, "scope")?).ok_or(RequestError::Schema)?,
+            polkit,
+        }
+    } else {
+        Request::GuardConfig {
+            text: text(value, "text")?.to_owned(),
+            polkit,
+        }
+    })
 }
 
 /// The feed of one agent, or of none (the names of the agents that have accesses).
@@ -647,10 +719,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
         "rules" => Request::Rules,
         "guard_status" => Request::GuardStatus,
         "guard_learning" => Request::GuardLearning,
-        "guard_except" => Request::GuardExcept {
-            program: hash_from_hex(text(&value, "program")?).ok_or(RequestError::Schema)?,
-            polkit: flag("polkit")?,
-        },
+        "guard_except" | "guard_unfreeze" | "guard_config" => guard_request(method, &value)?,
         "revoke" => revoke_request(&value)?,
         "approve" => {
             let prompt = match members.get("prompt") {
@@ -804,6 +873,20 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
             "guard_except",
             vec![
                 ("program", Field::Str(hash_hex(program))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::GuardUnfreeze { scope, polkit } => (
+            "guard_unfreeze",
+            vec![
+                ("scope", Field::Str(scope_text(scope.as_ref()))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::GuardConfig { text, polkit } => (
+            "guard_config",
+            vec![
+                ("text", Field::Str(text.clone())),
                 ("polkit", Field::Bool(*polkit)),
             ],
         ),
@@ -1602,8 +1685,100 @@ mod tests {
     }
 
     #[test]
+    fn an_unfreeze_and_a_guard_config_take_their_keys_and_a_scope_that_is_a_hash_or_the_vault() {
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            parse(r#"{"id":1,"method":"guard_unfreeze","scope":"vault"}"#),
+            Ok((
+                1,
+                Request::GuardUnfreeze {
+                    scope: None,
+                    polkit: false
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&format!(
+                r#"{{"id":1,"method":"guard_unfreeze","scope":"{hash}","polkit":true}}"#
+            )),
+            Ok((
+                1,
+                Request::GuardUnfreeze {
+                    scope: Some([0xab; 32]),
+                    polkit: true
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"guard_config","text":"[playbook]\n"}"#),
+            Ok((
+                1,
+                Request::GuardConfig {
+                    text: "[playbook]\n".to_owned(),
+                    polkit: false
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":1,"method":"guard_unfreeze"}"#.to_owned(),
+            r#"{"id":1,"method":"guard_unfreeze","scope":"all"}"#.to_owned(),
+            r#"{"id":1,"method":"guard_unfreeze","scope":"abcd"}"#.to_owned(),
+            r#"{"id":1,"method":"guard_unfreeze","scope":"vault","x":1}"#.to_owned(),
+            r#"{"id":1,"method":"guard_config"}"#.to_owned(),
+            r#"{"id":1,"method":"guard_config","text":5}"#.to_owned(),
+            r#"{"id":1,"method":"guard_config","text":"a","polkit":1}"#.to_owned(),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+        for (request, descriptors) in [
+            (
+                Request::GuardUnfreeze {
+                    scope: None,
+                    polkit: false,
+                },
+                1,
+            ),
+            (
+                Request::GuardUnfreeze {
+                    scope: None,
+                    polkit: true,
+                },
+                0,
+            ),
+            (
+                Request::GuardConfig {
+                    text: String::new(),
+                    polkit: false,
+                },
+                1,
+            ),
+            (
+                Request::GuardConfig {
+                    text: String::new(),
+                    polkit: true,
+                },
+                0,
+            ),
+        ] {
+            assert_eq!(request.descriptors(), descriptors);
+        }
+    }
+
+    #[test]
     fn a_rendered_guard_request_parses_back_to_itself() {
         for request in [
+            Request::GuardUnfreeze {
+                scope: None,
+                polkit: true,
+            },
+            Request::GuardUnfreeze {
+                scope: Some([7; 32]),
+                polkit: false,
+            },
+            Request::GuardConfig {
+                text: "[playbook]\nfreeze_score = 250\n".to_owned(),
+                polkit: false,
+            },
             Request::GuardLearning,
             Request::GuardExcept {
                 program: [7; 32],

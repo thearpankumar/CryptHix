@@ -554,6 +554,8 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
                 | Request::Review { .. }
                 | Request::AgentAdd { .. }
                 | Request::GuardExcept { polkit: true, .. }
+                | Request::GuardUnfreeze { polkit: true, .. }
+                | Request::GuardConfig { polkit: true, .. }
                 | Request::SnapshotRestoreAll { polkit: true, .. }
                 | Request::SnapshotDelete { polkit: true, .. }
                 | Request::SnapshotUnpin { polkit: true, .. }

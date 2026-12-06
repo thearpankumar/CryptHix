@@ -136,6 +136,22 @@ pub enum Command {
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Lift a freeze of the response playbook, of one tree (its hash, as `guard status` shows it)
+    /// or of the vault: a protected action that asks for presence (A8, W29).
+    GuardUnfreeze {
+        /// The tree's hash, or none for the vault.
+        scope: Option<[u8; 32]>,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Propose a new `guard.toml` for the response playbook: shows it, then asks for presence
+    /// (A8).
+    GuardConfig {
+        /// The file with the settings.
+        file: PathBuf,
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Say that the changes of an agent were reviewed, which clears the taint of its writes; it
     /// asks for presence (M-24).
     Review {
@@ -244,6 +260,11 @@ commands:\n\
                                      asked about until then (presence: passphrase or --polkit)\n\
   guard learning                     the guard's learning mode: alert-only for 7 days from the first\n\
                                      unlock, never allowing or changing anything (daemon)\n\
+  guard status                       the guard's counts and what the playbook holds: each scope
+                                     (vault or tree hash), its level and the seconds left
+  guard unfreeze [--polkit] vault|<tree hash>  lift a freeze; asks for presence (passphrase or --polkit)
+  guard config [--polkit] <file>     propose a guard.toml (the playbook's levels and budgets); shows
+                                     it, then asks for presence; used only once the log names it
   guard except [--polkit] <hash|path>  propose an exception for a program, by the hash of its\n\
                                      executable or the path of it: its behaviour signals weigh less, a canary touch\n\
                                      is never excused; asks for presence (passphrase or --polkit)\n\
@@ -673,6 +694,15 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             program: program_hash(hash)?,
             polkit: has("--polkit"),
         },
+        ("guard", [sub, scope]) if sub.as_str() == "unfreeze" => Command::GuardUnfreeze {
+            scope: crypthix_api::request::scope_from_text(scope)
+                .ok_or_else(|| usage("name the scope: vault, or the 64 hex digits of a tree"))?,
+            polkit: has("--polkit"),
+        },
+        ("guard", [sub, file]) if sub.as_str() == "config" => Command::GuardConfig {
+            file: PathBuf::from(file.as_str()),
+            polkit: has("--polkit"),
+        },
         ("retention", [sub]) if sub.as_str() == "set" => retention_command(&flags)?,
         (which @ ("mount" | "unmount"), [dir]) => mount_command(which, dir)?,
         ("secrets", [sub, files @ ..]) if sub.as_str() == "import" && !files.is_empty() => {
@@ -900,6 +930,43 @@ mod tests {
     }
 
     #[test]
+    fn guard_unfreeze_names_the_vault_or_a_tree_and_guard_config_a_file() {
+        let hash = "cd".repeat(32);
+        assert_eq!(
+            parsed(&["guard", "unfreeze", "vault"]).expect("p").1,
+            Command::GuardUnfreeze {
+                scope: None,
+                polkit: false
+            }
+        );
+        assert_eq!(
+            parsed(&["guard", "unfreeze", "--polkit", &hash])
+                .expect("p")
+                .1,
+            Command::GuardUnfreeze {
+                scope: Some([0xcd; 32]),
+                polkit: true
+            }
+        );
+        assert_eq!(
+            parsed(&["guard", "config", "guard.toml"]).expect("p").1,
+            Command::GuardConfig {
+                file: PathBuf::from("guard.toml"),
+                polkit: false
+            }
+        );
+        assert_eq!(
+            parsed(&["guard", "config", "--polkit", "guard.toml"])
+                .expect("p")
+                .1,
+            Command::GuardConfig {
+                file: PathBuf::from("guard.toml"),
+                polkit: true
+            }
+        );
+    }
+
+    #[test]
     fn guard_learning_and_guard_except_take_what_they_need_and_nothing_else() {
         let hash = "ab".repeat(32);
         assert_eq!(
@@ -942,6 +1009,12 @@ mod tests {
             vec!["guard", "except", "abcd"],
             vec!["guard", "except", "/no/such/program"],
             vec!["guard", "except", &hash, &hash],
+            vec!["guard", "unfreeze"],
+            vec!["guard", "unfreeze", "all"],
+            vec!["guard", "unfreeze", "abcd"],
+            vec!["guard", "unfreeze", "vault", "vault"],
+            vec!["guard", "config"],
+            vec!["guard", "config", "a", "b"],
         ] {
             assert!(parsed(&bad).is_err(), "{bad:?}");
         }

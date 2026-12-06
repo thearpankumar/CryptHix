@@ -189,6 +189,21 @@ pub fn push_expected(link: &AdminLink, uid: u32, vault: &SharedVault) {
         .and_then(Result::ok)
         .flatten();
     let _ = link.call(&AdminAsk::Expect { uid, policy });
+    push_guard_settings(link, uid, vault);
+}
+
+/// Tells the decider which `guard.toml` hash the log names for `uid` (A8): the decider uses the
+/// file only if its hash is this one. A log that cannot be read, or that never named one, says
+/// none, so the safe defaults hold and nothing fails open.
+pub fn push_guard_settings(link: &AdminLink, uid: u32, vault: &SharedVault) {
+    let accepted = vault
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(HeldVault::latest_guard_settings))
+        .and_then(Result::ok)
+        .flatten()
+        .flatten();
+    let _ = link.call(&AdminAsk::GuardConfig { uid, accepted });
 }
 
 /// The key holder's polkit check: it starts no process (M-56) and asks the decider, which runs
@@ -278,7 +293,14 @@ pub fn flush_denials(
             .into_iter()
             .partition(|s| (OP_RESPONSE_THROTTLE..=OP_RESPONSE_REVOKE).contains(&s.operation));
         backlog.extend(plain.iter().filter_map(|s| s.encode().ok()));
+        let (revokes, responses): (Vec<_>, Vec<_>) = responses
+            .into_iter()
+            .partition(|s| s.operation == OP_RESPONSE_REVOKE);
         apply_responses(vault, now, &responses, backlog);
+        // After the rotation, the approvals of the program that caused it are withdrawn.
+        for revoke in &revokes {
+            withdraw(link, vault, now, uid, revoke);
+        }
     }
     if backlog.len() > MAX_BACKLOG {
         backlog.drain(..backlog.len() - MAX_BACKLOG);
@@ -305,6 +327,21 @@ pub fn flush_denials(
         changed = true;
     }
     changed
+}
+
+/// Withdraws the approvals of the program an emergency named, through the policy path: the log
+/// gets the tightening and the revocation in one commit and only then does the decider change
+/// the file. A failure is told on standard error without any program or path, and never kept as
+/// an entry: no entry may say a revocation that did not happen.
+fn withdraw(link: &AdminLink, vault: &SharedVault, now: u64, uid: u32, summary: &DenySummary) {
+    let mut ledger = VaultLedger { vault, now };
+    if let Err(failure) = crate::approve::withdraw_on_emergency(link, &mut ledger, uid, summary) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "crypthixd: a revocation could not be applied for user {uid}: {}",
+            failure.message
+        );
+    }
 }
 
 /// The playbook's responses the decider counted (A8): the key holder applies the part that is
@@ -771,6 +808,66 @@ pub fn guard_reply(reply: &AdminReply) -> HolderReply {
             ("programs".to_owned(), Field::Int(programs)),
         ],
     }
+}
+
+/// The scopes the playbook holds, as one text of lines: `vault <level> <seconds>` or
+/// `tree <hash> <level> <seconds>`, and never a path. A decider that sends anything else gets
+/// nothing in the text (A8).
+#[must_use]
+pub fn scopes_text(reply: &AdminReply) -> String {
+    use std::fmt::Write as _;
+    let AdminReply::Summaries(list) = reply else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for line in list.iter().take(MAX_SCOPE_LINES) {
+        let [code, rest @ ..] = line.as_slice() else {
+            continue;
+        };
+        let (Some((key, tail)), true) = (rest.split_first_chunk::<32>(), rest.len() == 41) else {
+            continue;
+        };
+        let [level, secs @ ..] = tail else {
+            continue;
+        };
+        let name = match level {
+            1 => "alert",
+            2 => "throttle",
+            3 => "freeze",
+            4 => "emergency",
+            _ => continue,
+        };
+        let Ok(secs) = <[u8; 8]>::try_from(secs) else {
+            continue;
+        };
+        let secs = u64::from_be_bytes(secs);
+        let _ = match code {
+            0 => writeln!(text, "vault {name} {secs}"),
+            1 => writeln!(
+                text,
+                "tree {} {name} {secs}",
+                crypthix_api::request::hash_hex(key)
+            ),
+            _ => continue,
+        };
+    }
+    text
+}
+
+/// The most scopes a status shows.
+const MAX_SCOPE_LINES: usize = 40;
+
+/// [`guard_reply`] with the playbook's scopes in a `scopes` field (A8).
+#[must_use]
+pub fn guard_reply_with_scopes(reply: &AdminReply, scopes: Option<&AdminReply>) -> HolderReply {
+    let mut out = guard_reply(reply);
+    if out.ok {
+        out.fields.push((
+            "scopes".to_owned(),
+            Field::Str(scopes.map_or_else(String::new, scopes_text)),
+        ));
+    }
+    out
 }
 
 /// The reply to an `agent_feed` request: the names of the agents (`names`) or one line for each
@@ -1574,5 +1671,153 @@ mod tests {
             "the oldest is the one dropped"
         );
         assert!(text.contains(&format!("{long}127")));
+    }
+
+    #[test]
+    fn a_vault_that_cannot_be_read_tells_the_decider_no_guard_settings_hash() {
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("ask");
+                asked.push(AdminAsk::decode(&body).expect("an ask"));
+                send_frame(&theirs, &AdminReply::Done.encode().expect("reply"), &[]).expect("sent");
+            }
+            asked
+        });
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        push_expected(&link, 7, &vault);
+        assert_eq!(
+            decider.join().expect("decider"),
+            vec![
+                AdminAsk::Expect {
+                    uid: 7,
+                    policy: None
+                },
+                AdminAsk::GuardConfig {
+                    uid: 7,
+                    accepted: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn the_scopes_of_the_playbook_read_as_lines_of_level_and_seconds_and_nothing_else_gets_in() {
+        let line = |code: u8, key: u8, level: u8, secs: u64| {
+            let mut bytes = vec![code];
+            bytes.extend_from_slice(&[key; 32]);
+            bytes.push(level);
+            bytes.extend_from_slice(&secs.to_be_bytes());
+            bytes
+        };
+        let reply = AdminReply::Summaries(vec![
+            line(0, 0, 3, 0),
+            line(1, 0xab, 2, 90),
+            line(1, 1, 9, 0),
+            line(7, 1, 3, 0),
+            vec![1, 2, 3],
+            Vec::new(),
+        ]);
+        let text = scopes_text(&reply);
+        assert_eq!(
+            text,
+            format!("vault freeze 0\ntree {} throttle 90\n", "ab".repeat(32))
+        );
+        assert_eq!(scopes_text(&AdminReply::Done), "");
+        let many = AdminReply::Summaries(vec![line(1, 5, 3, 0); 63]);
+        assert_eq!(scopes_text(&many).lines().count(), MAX_SCOPE_LINES);
+    }
+
+    #[test]
+    fn a_status_carries_the_scopes_only_when_the_counts_were_good() {
+        let counts = AdminReply::Summaries(vec![vec![0; 32]]);
+        let with = guard_reply_with_scopes(&counts, Some(&AdminReply::Summaries(Vec::new())));
+        assert!(with.ok);
+        assert!(with.fields.iter().any(|(k, _)| k == "scopes"));
+        let bad = guard_reply_with_scopes(&AdminReply::Done, None);
+        assert!(!bad.ok);
+    }
+
+    fn revoke_summary() -> Vec<u8> {
+        DenySummary {
+            program: [4; 32],
+            path: [6; 32],
+            operation: OP_RESPONSE_REVOKE,
+            count: 1,
+            since: 1,
+            until: 2,
+            tree: Vec::new(),
+        }
+        .encode()
+        .expect("encodes")
+    }
+
+    /// A decider that answers the flush's questions in turn and says what it was asked.
+    fn flush_with(
+        revoke_answer: AdminReply,
+        vault: &SharedVault,
+    ) -> (Vec<AdminAsk>, Vec<Vec<u8>>, bool) {
+        let link = quick_link(500);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(link.attach(ours));
+        let decider = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for round in 0..4 {
+                let Ok((body, _)) = recv_frame(&theirs, MAX_ADMIN, 0) else {
+                    break;
+                };
+                asked.push(AdminAsk::decode(&body).expect("an ask"));
+                let reply = match round {
+                    0 => AdminReply::Summaries(vec![revoke_summary()]),
+                    1 => revoke_answer.clone(),
+                    _ => AdminReply::Done,
+                };
+                send_frame(&theirs, &reply.encode().expect("reply"), &[]).expect("sent");
+            }
+            asked
+        });
+        let mut backlog = Vec::new();
+        let changed = flush_denials(&link, 1, vault, 5, &mut backlog);
+        drop(link);
+        (decider.join().expect("decider"), backlog, changed)
+    }
+
+    #[test]
+    fn a_revocation_the_decider_has_nothing_to_withdraw_for_is_asked_once_and_never_logged() {
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let (asked, backlog, _) = flush_with(
+            AdminReply::Refused("nothing to withdraw".to_owned()),
+            &vault,
+        );
+        assert_eq!(
+            asked,
+            vec![
+                AdminAsk::Summaries { uid: 1 },
+                AdminAsk::PrepareWithdraw {
+                    uid: 1,
+                    program: [4; 32]
+                }
+            ]
+        );
+        assert_eq!(backlog.len(), 0, "no entry says what did not happen");
+    }
+
+    #[test]
+    fn a_revocation_the_log_cannot_take_changes_no_file_and_is_not_kept_as_a_plain_entry() {
+        let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
+        let prepared = AdminReply::Prepared(crypthix_api::admin_channel::Prepared {
+            approver_program: [0; 32],
+            subject_program: [0; 32],
+            subject_path: [0; 32],
+            operation: 0,
+            old_policy: [1; 32],
+            new_policy: [2; 32],
+        });
+        let (asked, backlog, _) = flush_with(prepared, &vault);
+        assert_eq!(asked.len(), 2, "no expect and no commit without the log");
+        assert_eq!(backlog.len(), 0);
     }
 }

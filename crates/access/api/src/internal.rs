@@ -104,6 +104,7 @@ impl HolderRequest {
             _ => String::new(),
         };
         let windows;
+        let scope_text;
         let (op, flag, path, decision, id) = match &self.request {
             Request::Status => (1_u8, false, "", 0, 0),
             Request::Unlock { recovery } => (2, *recovery, "", 0, 0),
@@ -159,6 +160,11 @@ impl HolderRequest {
             Request::GuardStatus => (28, false, "", 0, 0),
             Request::GuardLearning => (29, false, "", 0, 0),
             Request::GuardExcept { polkit, .. } => (30, *polkit, revoke_text.as_str(), 0, 0),
+            Request::GuardUnfreeze { scope, polkit } => {
+                scope_text = crate::request::scope_text(scope.as_ref());
+                (31, *polkit, scope_text.as_str(), 0, 0)
+            }
+            Request::GuardConfig { text, polkit } => (32, *polkit, text.as_str(), 0, 0),
             Request::Revoke { rule, .. } => (18, false, revoke_text.as_str(), 0, u64::from(*rule)),
         };
         if path.len() > MAX_PATH {
@@ -266,6 +272,11 @@ impl HolderRequest {
                 program: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
                 polkit,
             },
+            (31, polkit, false) => Request::GuardUnfreeze {
+                scope: crate::request::scope_from_text(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (32, polkit, _) => Request::GuardConfig { text: path, polkit },
             (18, false, false) => Request::Revoke {
                 rule: u32::try_from(id).map_err(|_| InternalError)?,
                 policy: crate::request::hash_from_hex(&path).ok_or(InternalError)?,
@@ -492,6 +503,18 @@ mod tests {
     fn guard_requests() -> Vec<Request> {
         vec![
             Request::GuardLearning,
+            Request::GuardUnfreeze {
+                scope: None,
+                polkit: true,
+            },
+            Request::GuardUnfreeze {
+                scope: Some([0x12; 32]),
+                polkit: false,
+            },
+            Request::GuardConfig {
+                text: "[playbook]\nfreeze_score = 250\n".to_owned(),
+                polkit: false,
+            },
             Request::GuardExcept {
                 program: [0xcd; 32],
                 polkit: true,
