@@ -6,6 +6,10 @@
 //! -2 scope, -3 presence, -4 changes, -5 collisions, -6 kept, -7 flagged, -8 [flagged path
 //! hashes], [-9 offender], [-10 pinned]}`.
 //!
+//! The fourth group is the details of a kind 11 (`Incident`) entry (A15): an open record
+//! `{-1 1, -2 trigger, -3 offender, -4 first anomaly, -5 alerts, [-6 clean], [-7 pinned]}` or a
+//! close record `{-1 2, -2 incident, -3 presence, -4 actions, -5 [action entries]}`.
+//!
 //! Written from the spec with this crate's own CBOR writer, never the code of `crypthix-log`.
 //! A `CanarySet` test is the details' CBOR and what a read answers: `Ok` with the number of
 //! hashes, or the first error of the rules in the order of FS-93.
@@ -503,6 +507,238 @@ fn restore_tests() -> Vec<TestCase> {
     ]
 }
 
+/// A kind 11 open record from the spec: keys -1 to -7, any of which a case replaces or leaves out.
+fn incident_open(replace: &[(i64, Vec<u8>)], leave_out: &[i64]) -> Vec<u8> {
+    let mut fields: Vec<(i64, Vec<u8>)> = vec![
+        (-1, uint(1)),
+        (-2, uint(1)),
+        (-3, hash(9)),
+        (-4, uint(1_700_000_000)),
+        (-5, uint(4)),
+        (-6, uint(3)),
+        (-7, uint(5)),
+    ];
+    for (key, value) in replace {
+        match fields.iter_mut().find(|(k, _)| k == key) {
+            Some(field) => field.1.clone_from(value),
+            None => fields.push((*key, value.clone())),
+        }
+    }
+    fields.retain(|(k, _)| !leave_out.contains(k));
+    map(&fields)
+}
+
+/// A kind 11 close record from the spec: incident 40, passphrase, rollback and unfreeze (1 and 8)
+/// and the entries 41 and 43.
+fn incident_close(replace: &[(i64, Vec<u8>)], leave_out: &[i64]) -> Vec<u8> {
+    let mut fields: Vec<(i64, Vec<u8>)> = vec![
+        (-1, uint(2)),
+        (-2, uint(40)),
+        (-3, uint(1)),
+        (-4, uint(9)),
+        (-5, array(&[uint(41), uint(43)])),
+    ];
+    for (key, value) in replace {
+        match fields.iter_mut().find(|(k, _)| k == key) {
+            Some(field) => field.1.clone_from(value),
+            None => fields.push((*key, value.clone())),
+        }
+    }
+    fields.retain(|(k, _)| !leave_out.contains(k));
+    map(&fields)
+}
+
+fn incident_reads(comment: &'static str, details: Vec<u8>, record: i64, number: i64) -> TestCase {
+    case(comment, "Valid", "Ok", details)
+        .with_extra_output("record", Input::Int(record))
+        .with_extra_output("number", Input::Int(number))
+}
+
+fn seqs(first: u64, count: u64) -> Vec<u8> {
+    array(&(first..first + count).map(uint).collect::<Vec<_>>())
+}
+
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn incident_tests() -> Vec<TestCase> {
+    let mut non_minimal = incident_close(&[], &[]);
+    // The presence 1 written as 0x18 0x01 instead of 0x01.
+    let at = non_minimal
+        .windows(2)
+        .position(|w| w == [0x22, 0x01])
+        .map_or(0, |i| i + 1);
+    non_minimal.splice(at..=at, [0x18, 0x01]);
+    let mut critical = incident_close(&[], &[]);
+    critical[0] += 1;
+    critical.extend_from_slice(&[0x2a, 0x01]);
+    let mut ordinary = incident_close(&[], &[]);
+    ordinary[0] += 1;
+    ordinary.splice(1..1, [0x05, 0x01]);
+    let mut indefinite = incident_close(&[], &[-5]);
+    indefinite[0] += 1;
+    indefinite.extend_from_slice(&[0x24, 0x9f, 0x18, 0x29, 0xff]);
+    vec![
+        incident_reads(
+            "opened by a freeze, with a clean snapshot and a pin",
+            incident_open(&[], &[]),
+            1,
+            1_700_000_000,
+        ),
+        incident_reads(
+            "opened by alerts, with no clean snapshot and no pin",
+            incident_open(&[(-2, uint(2))], &[-6, -7]),
+            1,
+            1_700_000_000,
+        ),
+        incident_reads(
+            "closed with two entries, rollback and unfreeze",
+            incident_close(&[], &[]),
+            2,
+            40,
+        ),
+        incident_reads(
+            "closed with no action and no entry",
+            incident_close(&[(-4, uint(0)), (-5, array(&[]))], &[]),
+            2,
+            40,
+        ),
+        incident_reads(
+            "closed with all four actions",
+            incident_close(&[(-4, uint(15))], &[]),
+            2,
+            40,
+        ),
+        incident_reads(
+            "closed with 16 entries (the cap)",
+            incident_close(&[(-5, seqs(41, 16))], &[]),
+            2,
+            40,
+        ),
+        case(
+            "closed with 17 entries",
+            "Cap",
+            "Limit",
+            incident_close(&[(-5, seqs(41, 17))], &[]),
+        ),
+        case(
+            "entries out of order",
+            "Order",
+            "Schema",
+            incident_close(&[(-5, array(&[uint(43), uint(41)]))], &[]),
+        ),
+        case(
+            "an entry repeated",
+            "Order",
+            "Schema",
+            incident_close(&[(-5, array(&[uint(41), uint(41)]))], &[]),
+        ),
+        case(
+            "the first entry is not after the incident",
+            "Order",
+            "Schema",
+            incident_close(&[(-5, array(&[uint(40)]))], &[]),
+        ),
+        case(
+            "an incident of 0",
+            "Shape",
+            "Schema",
+            incident_close(&[(-2, uint(0))], &[]),
+        ),
+        case(
+            "presence none",
+            "Shape",
+            "Schema",
+            incident_close(&[(-3, uint(0))], &[]),
+        ),
+        case(
+            "presence 3",
+            "Shape",
+            "Schema",
+            incident_close(&[(-3, uint(3))], &[]),
+        ),
+        case(
+            "an action set of 16",
+            "Shape",
+            "Schema",
+            incident_close(&[(-4, uint(16))], &[]),
+        ),
+        case(
+            "a record kind of 3",
+            "Shape",
+            "Schema",
+            incident_open(&[(-1, uint(3))], &[]),
+        ),
+        case(
+            "a trigger of 0",
+            "Shape",
+            "Schema",
+            incident_open(&[(-2, uint(0))], &[]),
+        ),
+        case(
+            "a trigger of 3",
+            "Shape",
+            "Schema",
+            incident_open(&[(-2, uint(3))], &[]),
+        ),
+        case(
+            "a first anomaly of 0",
+            "Shape",
+            "Schema",
+            incident_open(&[(-4, uint(0))], &[]),
+        ),
+        case(
+            "a clean snapshot of 0",
+            "Shape",
+            "Schema",
+            incident_open(&[(-6, uint(0))], &[]),
+        ),
+        case(
+            "an offender of 31 bytes",
+            "Shape",
+            "Schema",
+            incident_open(&[(-3, bstr(&[9; 31]))], &[]),
+        ),
+        case("no offender", "Shape", "Schema", incident_open(&[], &[-3])),
+        case(
+            "an unknown critical key",
+            "Canonical",
+            "UnknownCritical",
+            critical,
+        ),
+        case(
+            "an unknown ordinary key is ignored",
+            "Canonical",
+            "Ok",
+            ordinary,
+        )
+        .with_extra_output("record", Input::Int(2))
+        .with_extra_output("number", Input::Int(40)),
+        case(
+            "keys out of order",
+            "Canonical",
+            "NonCanonical",
+            map_in_order(&[(-2, uint(1)), (-1, uint(2))]),
+        ),
+        case(
+            "presence in two bytes",
+            "Canonical",
+            "NonCanonical",
+            non_minimal,
+        ),
+        case(
+            "a list of indefinite length",
+            "Canonical",
+            "NonCanonical",
+            indefinite,
+        ),
+        case(
+            "a byte after the map",
+            "Canonical",
+            "TrailingBytes",
+            [incident_close(&[], &[]), vec![0]].concat(),
+        ),
+    ]
+}
+
 pub(crate) fn set() -> VectorSet {
     VectorSet {
         file: "tv-25-canary-set.json",
@@ -511,7 +747,7 @@ pub(crate) fn set() -> VectorSet {
         seed: None,
         extra: vec![(
             "limits",
-            "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
+            "at most 32 hashes of 32 bytes, strictly increasing; the details of a kind 8 entry of subtype 2 (canaries) or 3 (learning start and exceptions, a start of at least 1), and of a kind 11 entry (an incident opened: a trigger 1 or 2, the offender, a first anomaly and alerts from 1, a clean snapshot and a pin from 1 when named; or closed: the incident, presence 1 or 2, at most 15 as the set of actions, at most 16 entries strictly increasing and after the incident) and of a kind 12 entry (a rollback: the snapshot from 1, the scope 1 or 2, presence 1 or 2, the counts, at most 32 flagged path hashes no more than the count, the offender and the pinned snapshot)",
         )],
         notes: vec![
             (
@@ -549,6 +785,7 @@ pub(crate) fn set() -> VectorSet {
             ("CanarySet", tests()),
             ("GuardState", state_tests()),
             ("RestoreRecord", restore_tests()),
+            ("IncidentRecord", incident_tests()),
         ],
     }
 }

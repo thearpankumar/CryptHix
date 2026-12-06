@@ -1093,6 +1093,33 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         }
         b
     };
+    // {-1 1, -2 trigger, -3 offender, -4 first anomaly, -5 alerts, [-6 clean 3], [-7 pinned 5]}
+    // and {-1 2, -2 incident 40, -3 presence, -4 actions, -5 [entries]}: an incident entry
+    // (kind 11, A15), opened or closed.
+    let incident_open = |trigger: u8, with_snapshots: bool| {
+        let mut b = vec![0xa0 | (5 + 2 * u8::from(with_snapshots))];
+        b.extend_from_slice(&[0x20, 1, 0x21, trigger]);
+        hash(&mut b, 0x22, 9);
+        b.extend_from_slice(&[0x23, 0x1a, 0x65, 0x53, 0xf1, 0x00, 0x24, 4]);
+        if with_snapshots {
+            b.extend_from_slice(&[0x25, 3, 0x26, 5]);
+        }
+        b
+    };
+    let incident_close = |presence: u8, actions: u8, entries: &[u8]| {
+        let mut b = vec![
+            0xa5, 0x20, 2, 0x21, 0x18, 40, 0x22, presence, 0x23, actions, 0x24,
+        ];
+        match u8::try_from(entries.len()) {
+            Ok(n) if n < 24 => b.push(0x80 | n),
+            Ok(n) => b.extend_from_slice(&[0x98, n]),
+            Err(_) => unreachable!("a short list"),
+        }
+        for entry in entries {
+            b.extend_from_slice(&[0x18, *entry]);
+        }
+        b
+    };
     let full = record(3, 1, true);
     let tree = summary(16);
     for (name, bytes) in [
@@ -1171,6 +1198,22 @@ fn admin_seeds(out: &mut Vec<Seed>) {
         ("snapshot-text", lock(6, 1, 1, &[0x2c, 0x41, 3])),
         // The restore entry of a rollback, kind 12: none flagged, one, 32 (the cap), 33, out of
         // order, fewer hashes than the count, a scope or presence not named, the whole vault.
+        // The incident entry, kind 11: opened by a freeze with snapshots and by alerts without,
+        // closed with entries, with 16 (the cap) and 17, out of order, with no presence.
+        ("incident-open-freeze", incident_open(1, true)),
+        ("incident-open-alerts", incident_open(2, false)),
+        ("incident-open-trigger-3", incident_open(3, true)),
+        ("incident-close", incident_close(1, 9, &[41, 43])),
+        (
+            "incident-close-16-entries",
+            incident_close(2, 15, &(41..=56).collect::<Vec<u8>>()),
+        ),
+        (
+            "incident-close-17-entries",
+            incident_close(2, 15, &(41..=57).collect::<Vec<u8>>()),
+        ),
+        ("incident-close-unsorted", incident_close(1, 1, &[43, 41])),
+        ("incident-close-no-presence", incident_close(0, 1, &[41])),
         ("restore-none-flagged", restore(1, 1, 0, &[], false)),
         ("restore-one-flagged", restore(1, 2, 1, &[1], false)),
         (
