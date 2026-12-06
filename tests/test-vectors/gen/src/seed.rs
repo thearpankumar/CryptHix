@@ -18,6 +18,15 @@ pub enum SeedTarget {
     IdText,
     /// The arguments of the `crypthix` program, split at NUL bytes.
     CliArgs,
+    /// A request of the daemon's socket API.
+    ApiMessage,
+    /// A script of requests of the kernel's file-system protocol (an operation byte, a caller byte,
+    /// two selectors, then the fields of the operation).
+    FuseRequest,
+    /// A mode byte, then a request of the root helper or a mount table.
+    HelperRequest,
+    /// The details of an approval, a policy change or a deny summary of the genome log (CBOR).
+    AdminDetails,
     /// A CX-AEAD sealed field.
     Sealed,
     /// An Ed25519 public key, signature and message.
@@ -79,6 +88,10 @@ pub enum SeedTarget {
     QueueJob,
     /// The `recovery_decode` target's input: the 16-byte vault ID and the recovery text.
     RecoveryText,
+    /// The `log_segment` target's input: a mode byte, then a whole segment file (mode 0), the signed
+    /// body of an entry (mode 1) or the plaintext of its sealed body (mode 2), which the target signs
+    /// and seals itself.
+    LogSegment,
     /// The `trust_open` target's input: a mode byte, then a vault ID and a config, or a master
     /// key, a vault ID and a certificate or a device set.
     TrustFile,
@@ -94,6 +107,10 @@ impl SeedTarget {
             SeedTarget::StoreKey => &["store_key"],
             SeedTarget::IdText => &["id_text"],
             SeedTarget::CliArgs => &["cli_args"],
+            SeedTarget::ApiMessage => &["api_message"],
+            SeedTarget::FuseRequest => &["fuse_request"],
+            SeedTarget::HelperRequest => &["helper_request"],
+            SeedTarget::AdminDetails => &["admin_details"],
             SeedTarget::Config => &["config_toml"],
             SeedTarget::Sealed => &["cx_open", "data_blob_open"],
             SeedTarget::Signed => &["verifying_key"],
@@ -120,6 +137,7 @@ impl SeedTarget {
             SeedTarget::QueueJob => &["job_open"],
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
+            SeedTarget::LogSegment => &["log_segment"],
         }
     }
 }
@@ -151,7 +169,7 @@ const CONFIGS: [(&str, &str); 5] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 12] = [
+const CLI_ARGS: [(&str, &str); 15] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -167,6 +185,160 @@ const CLI_ARGS: [(&str, &str); 12] = [
     ("unknown-option", "status\x00--x"),
     ("missing-value", "--store"),
     ("wrong-count", "put\x00a"),
+    ("unlock", "--socket\x00/run/s\x00--recovery\x00unlock"),
+    ("lock", "lock"),
+    ("direct", "--direct\x00status"),
+];
+
+/// API requests: every method, flags, and the mistakes the parser must refuse.
+const API_MESSAGES: [(&str, &str); 51] = [
+    ("status", r#"{"id":1,"method":"status"}"#),
+    ("lock", r#"{"id":2,"method":"lock"}"#),
+    ("verify", r#"{"id":3,"method":"verify"}"#),
+    ("rotate", r#"{"id":4,"method":"rotate"}"#),
+    ("unlock", r#"{"id":5,"method":"unlock","recovery":true}"#),
+    (
+        "put",
+        r#"{"id":6,"method":"put","path":"a/b.txt","secret":true}"#,
+    ),
+    ("get", r#"{"id":7,"method":"get","path":"a/b\u00e9.txt"}"#),
+    ("unknown-method", r#"{"id":8,"method":"mounts"}"#),
+    (
+        "mount",
+        r#"{"id":20,"method":"mount","path":"/home/u/vault"}"#,
+    ),
+    (
+        "unmount",
+        r#"{"id":21,"method":"unmount","path":"/home/u/vault"}"#,
+    ),
+    ("mount-status", r#"{"id":22,"method":"mount_status"}"#),
+    ("mount-without-path", r#"{"id":23,"method":"mount"}"#),
+    ("log", r#"{"id":24,"method":"log"}"#),
+    ("prompts", r#"{"id":25,"method":"prompts"}"#),
+    (
+        "approve-once",
+        r#"{"id":26,"method":"approve","prompt":3,"answer":"once"}"#,
+    ),
+    (
+        "approve-always-polkit",
+        r#"{"id":27,"method":"approve","prompt":3,"answer":"always","polkit":true}"#,
+    ),
+    (
+        "approve-unknown-answer",
+        r#"{"id":28,"method":"approve","prompt":3,"answer":"sometimes"}"#,
+    ),
+    (
+        "approve-without-prompt",
+        r#"{"id":29,"method":"approve","answer":"deny"}"#,
+    ),
+    (
+        "approve-names-its-origin",
+        r#"{"id":30,"method":"approve","prompt":3,"answer":"once","from":"extension"}"#,
+    ),
+    (
+        "agent-feed",
+        r#"{"id":31,"method":"agent_feed","agent":"claude-code"}"#,
+    ),
+    (
+        "agent-feed-without-agent",
+        r#"{"id":32,"method":"agent_feed"}"#,
+    ),
+    (
+        "agent-feed-wrong-type",
+        r#"{"id":33,"method":"agent_feed","agent":3}"#,
+    ),
+    ("review", r#"{"id":34,"method":"review"}"#),
+    (
+        "review-polkit",
+        r#"{"id":35,"method":"review","polkit":true}"#,
+    ),
+    (
+        "review-wrong-type",
+        r#"{"id":36,"method":"review","polkit":1}"#,
+    ),
+    (
+        "review-wrong-key",
+        r#"{"id":37,"method":"review","agent":"x"}"#,
+    ),
+    (
+        "agent-add",
+        r#"{"id":38,"method":"agent_add","section":"[[agent]]\nname = \"mine\"\n"}"#,
+    ),
+    (
+        "agent-add-polkit",
+        r#"{"id":39,"method":"agent_add","section":"x","polkit":true}"#,
+    ),
+    (
+        "agent-add-without-section",
+        r#"{"id":40,"method":"agent_add"}"#,
+    ),
+    (
+        "agent-add-wrong-type",
+        r#"{"id":41,"method":"agent_add","section":3}"#,
+    ),
+    (
+        "agent-add-names-approver",
+        r#"{"id":42,"method":"agent_add","section":"x","uid":0}"#,
+    ),
+    ("rules", r#"{"id":43,"method":"rules"}"#),
+    ("rules-extra-key", r#"{"id":44,"method":"rules","rule":1}"#),
+    (
+        "revoke",
+        r#"{"id":45,"method":"revoke","rule":3,"policy":"abababababababababababababababababababababababababababababababab"}"#,
+    ),
+    (
+        "revoke-short-hash",
+        r#"{"id":46,"method":"revoke","rule":3,"policy":"abab"}"#,
+    ),
+    (
+        "revoke-negative-rule",
+        r#"{"id":47,"method":"revoke","rule":-1,"policy":"abababababababababababababababababababababababababababababababab"}"#,
+    ),
+    (
+        "revoke-names-approver",
+        r#"{"id":48,"method":"revoke","rule":3,"policy":"abababababababababababababababababababababababababababababababab","uid":0}"#,
+    ),
+    (
+        "agent-scope",
+        r#"{"id":49,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":5}"#,
+    ),
+    (
+        "agent-scope-id-at-max",
+        r#"{"id":50,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":9223372036854775807}"#,
+    ),
+    (
+        "agent-scope-id-over-max",
+        r#"{"id":51,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":9223372036854775808}"#,
+    ),
+    (
+        "agent-scope-negative-id",
+        r#"{"id":52,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":-1}"#,
+    ),
+    (
+        "agent-scope-no-id",
+        r#"{"id":53,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope"}"#,
+    ),
+    (
+        "agent-scope-names-approver",
+        r#"{"id":54,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":5,"uid":0}"#,
+    ),
+    ("extra-key", r#"{"id":9,"method":"status","x":1}"#),
+    ("duplicate-key", r#"{"id":1,"id":2,"method":"status"}"#),
+    ("float-id", r#"{"id":1.5,"method":"status"}"#),
+    (
+        "deep",
+        r#"{"id":1,"method":"status","a":{"b":{"c":{"d":{}}}}}"#,
+    ),
+    (
+        "surrogate",
+        r#"{"id":1,"method":"get","path":"\ud83d\ude00"}"#,
+    ),
+    (
+        "bad-surrogate",
+        r#"{"id":1,"method":"get","path":"\ud83d"}"#,
+    ),
+    ("array", "[1,2]"),
+    ("truncated", r#"{"id":1,"meth"#),
 ];
 
 const ID_TEXTS: [(&str, &str); 9] = [
@@ -393,6 +565,546 @@ const INDEX_READS: [(&str, &[u8]); 10] = [
     ("children-edit-twice", &[2, 0, 0, 1, 0, 9, 1, 1, 0, 9, 1]),
 ];
 
+/// One request of a script: the operation, the caller (0 mod 6 is another user, 0 mod 11 has no
+/// process), two selectors, then the fields. A name or a payload is a 2-byte length and the bytes.
+fn script_request(op: u8, who: u8, ino: u8, other: u8, fields: &[u8]) -> Vec<u8> {
+    let mut out = vec![op, who, ino, other];
+    out.extend_from_slice(fields);
+    out
+}
+
+fn counted(bytes: &[u8]) -> Vec<u8> {
+    let mut out = u16::try_from(bytes.len())
+        .expect("short")
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Scripts of the kernel's requests: every limit of a name, a path, a size and an offset at its
+/// value and one above, the foreign and the processless caller, and the operations in the orders
+/// that matter (a write, a flush, a rename, a removal while open).
+#[allow(clippy::too_many_lines, reason = "one table of seeds")]
+fn fuse_seeds(out: &mut Vec<Seed>) {
+    let ok = 1; // a caller that is the owner
+    let name = |text: &[u8]| counted(text);
+    let mut seeds: Vec<(&str, Vec<u8>)> = vec![
+        ("lookup", script_request(0, ok, 1, 0, &name(b"docs"))),
+        ("lookup-slash", script_request(0, ok, 1, 0, &name(b"a/b"))),
+        ("lookup-dotdot", script_request(0, ok, 1, 0, &name(b".."))),
+        ("lookup-empty", script_request(0, ok, 1, 0, &name(b""))),
+        ("lookup-nul", script_request(0, ok, 1, 0, &name(b"a\0b"))),
+        ("name-255", script_request(0, ok, 1, 0, &name(&[b'n'; 255]))),
+        ("name-256", script_request(0, ok, 1, 0, &name(&[b'n'; 256]))),
+        ("foreign-user", script_request(0, 6, 1, 0, &name(b"docs"))),
+        ("no-process", script_request(0, 11, 1, 0, &name(b"docs"))),
+        (
+            "getxattr",
+            script_request(15, ok, 1, 0, &name(b"security.selinux")),
+        ),
+        (
+            "getxattr-long",
+            script_request(15, ok, 1, 0, &name(&[b'x'; 256])),
+        ),
+        ("listxattr", script_request(16, ok, 1, 0, &[])),
+        (
+            "symlink",
+            script_request(14, ok, 1, 0, &[name(b"l"), name(b"../x")].concat()),
+        ),
+        (
+            "mkdir-rmdir",
+            [
+                script_request(3, ok, 1, 0, &name(b"d")),
+                script_request(5, ok, 1, 0, &name(b"d")),
+            ]
+            .concat(),
+        ),
+    ];
+    // A file made, written in two places, flushed, renamed and removed while it is open.
+    let mut life = script_request(2, ok, 1, 0, &name(b"f"));
+    life.extend(script_request(
+        9,
+        ok,
+        0,
+        1,
+        &[&0u64.to_be_bytes()[..], &name(b"hello")].concat(),
+    ));
+    life.extend(script_request(
+        9,
+        ok,
+        0,
+        1,
+        &[&5000u64.to_be_bytes()[..], &name(b"world")].concat(),
+    ));
+    life.extend(script_request(10, ok, 0, 1, &[]));
+    life.extend(script_request(
+        6,
+        ok,
+        1,
+        1,
+        &[name(b"f"), name(b"g"), vec![0]].concat(),
+    ));
+    life.extend(script_request(
+        8,
+        ok,
+        0,
+        1,
+        &[&0u64.to_be_bytes()[..], &[0, 0, 4, 0]].concat(),
+    ));
+    life.extend(script_request(4, ok, 1, 0, &name(b"g")));
+    life.extend(script_request(11, ok, 0, 1, &[]));
+    seeds.push(("life-of-a-file", life));
+    // Offsets and sizes at their limits.
+    let mut limits = script_request(2, ok, 1, 0, &name(b"big"));
+    for offset in [
+        u64::MAX,
+        i64::MAX as u64,
+        i64::MAX as u64 - 1,
+        1 << 20,
+        (1 << 20) - 1,
+    ] {
+        limits.extend(script_request(
+            9,
+            ok,
+            0,
+            1,
+            &[&offset.to_be_bytes()[..], &name(b"x")].concat(),
+        ));
+    }
+    for size in [u32::MAX, (1 << 20) + 1, 1 << 20] {
+        limits.extend(script_request(
+            8,
+            ok,
+            0,
+            1,
+            &[&0u64.to_be_bytes()[..], &size.to_be_bytes()[..]].concat(),
+        ));
+    }
+    limits.extend(script_request(12, ok, 1, 3, &u64::MAX.to_be_bytes()));
+    seeds.push(("offsets-and-sizes", limits));
+    // A listing.
+    let mut listing = script_request(2, ok, 1, 0, &name(b"a"));
+    listing.extend(script_request(3, ok, 1, 0, &name(b"b")));
+    listing.extend(script_request(13, ok, 1, 0, &[]));
+    seeds.push(("listing", listing));
+    for (label, bytes) in seeds {
+        out.push(Seed {
+            target: SeedTarget::FuseRequest,
+            name: format!("fuse-{label}"),
+            bytes,
+        });
+    }
+}
+
+/// A request of the root helper as the protocol of format spec text and the threat model gives it
+/// (version 1, operation, user, group, path length, path), written here, and mount tables.
+fn helper_request_bytes(
+    version: u8,
+    op: u8,
+    user: u32,
+    group: u32,
+    path: &[u8],
+    length: u16,
+) -> Vec<u8> {
+    let mut out = vec![0, version, op];
+    out.extend_from_slice(&user.to_be_bytes());
+    out.extend_from_slice(&group.to_be_bytes());
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(path);
+    out
+}
+
+fn helper_seeds(out: &mut Vec<Seed>) {
+    let exact = |path: &[u8]| u16::try_from(path.len()).expect("short");
+    let long_ok = [b"/".to_vec(), vec![b'a'; 4095]].concat();
+    let long_bad = [b"/".to_vec(), vec![b'a'; 4096]].concat();
+    let table = b"\x01\
+97 24 0:50 / /home/u/vault rw,nosuid,nodev,relatime shared:55 - fuse.crypthix crypthix rw,user_id=1000,group_id=100,default_permissions\n\
+98 24 0:51 / /home/u/my\\040vault rw,nosuid - fuse.crypthix crypthix rw,user_id=10000,group_id=100\n\
+99 24 0:52 / /home/v/s rw - fuse.sshfs u@h:/ rw,user_id=1000\n\
+garbage\n";
+    let mut seeds: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "mount",
+            helper_request_bytes(1, 1, 1000, 100, b"/home/u/vault", 13),
+        ),
+        (
+            "unmount",
+            helper_request_bytes(1, 2, 1000, 100, b"/home/u/vault", 13),
+        ),
+        (
+            "path-4096",
+            helper_request_bytes(1, 1, 1000, 100, &long_ok, exact(&long_ok)),
+        ),
+        (
+            "path-4097",
+            helper_request_bytes(1, 1, 1000, 100, &long_bad, exact(&long_bad)),
+        ),
+        ("user-0", helper_request_bytes(1, 1, 0, 100, b"/a", 2)),
+        ("group-0", helper_request_bytes(1, 1, 1000, 0, b"/a", 2)),
+        ("version-2", helper_request_bytes(2, 1, 1000, 100, b"/a", 2)),
+        (
+            "operation-3",
+            helper_request_bytes(1, 3, 1000, 100, b"/a", 2),
+        ),
+        ("relative", helper_request_bytes(1, 1, 1000, 100, b"a/b", 3)),
+        (
+            "dotdot",
+            helper_request_bytes(1, 1, 1000, 100, b"/a/../b", 7),
+        ),
+        (
+            "double-slash",
+            helper_request_bytes(1, 1, 1000, 100, b"/a//b", 5),
+        ),
+        ("nul", helper_request_bytes(1, 1, 1000, 100, b"/a\0b", 4)),
+        (
+            "short-length",
+            helper_request_bytes(1, 1, 1000, 100, b"/home/u/vault", 12),
+        ),
+        (
+            "long-length",
+            helper_request_bytes(1, 1, 1000, 100, b"/home/u/vault", 14),
+        ),
+        ("empty", vec![0]),
+        ("mount-table", table.to_vec()),
+    ];
+    for (label, bytes) in seeds.drain(..) {
+        out.push(Seed {
+            target: SeedTarget::HelperRequest,
+            name: format!("helper-{label}"),
+            bytes,
+        });
+    }
+}
+
+/// The seeds of the `admin_details` target: the details of an approval, of a refused attempt and
+/// of a deny summary, written by hand as canonical CBOR, each limit at its value and one over,
+/// and the unknown keys that must be refused or ignored.
+fn admin_seeds(out: &mut Vec<Seed>) {
+    // A byte string of 32 bytes: head 0x58 0x20, then the bytes.
+    let hash = |b: &mut Vec<u8>, key: u8, fill: u8| {
+        b.extend_from_slice(&[key, 0x58, 0x20]);
+        b.extend_from_slice(&[fill; 32]);
+    };
+    // {-1 action, -2 presence, -3 uid 1000, -4 program, [-5 answer, -6 program, -7 path,
+    // -8 operation, -9 policy]}
+    let record = |action: u8, presence: u8, full: bool| {
+        let mut b = vec![
+            0xa0 | if full { 9 } else { 4 },
+            0x20,
+            action,
+            0x21,
+            presence,
+        ];
+        b.extend_from_slice(&[0x22, 0x19, 0x03, 0xe8]);
+        hash(&mut b, 0x23, 1);
+        if full {
+            b.extend_from_slice(&[0x24, 2]);
+            hash(&mut b, 0x25, 2);
+            hash(&mut b, 0x26, 3);
+            b.extend_from_slice(&[0x27, 5]);
+            hash(&mut b, 0x28, 4);
+        }
+        b
+    };
+    // {-1 1, -2 program, -3 path, -4 operation, -5 count, -6 since, -7 until, -8 [tree]}
+    let summary = |members: u8| {
+        let mut b = vec![0xa8, 0x20, 1];
+        hash(&mut b, 0x21, 5);
+        hash(&mut b, 0x22, 6);
+        b.extend_from_slice(&[0x23, 3, 0x24, 4, 0x25, 1, 0x26, 2, 0x27, 0x80 | members]);
+        for _ in 0..members {
+            b.extend_from_slice(&[0x58, 0x20]);
+            b.extend_from_slice(&[7; 32]);
+        }
+        b
+    };
+    // The same maps with one pair more: -13 (critical) at the end, or 11 (ordinary) at the front.
+    // (-11 and -12 are the tainted projects of an agent taint or review.)
+    let with = |bytes: &[u8], front: bool| {
+        let mut b = vec![bytes[0] + 1];
+        if front {
+            b.extend_from_slice(&[0x0b, 1]);
+            b.extend_from_slice(&bytes[1..]);
+        } else {
+            b.extend_from_slice(&bytes[1..]);
+            b.extend_from_slice(&[0x2c, 1]);
+        }
+        b
+    };
+    // {-1 action 10 or 11, -2 presence, -3 uid 1000, -4 program, -11 [chains of `hashes` hashes,
+    // one per entry of `chains`], [-12 1]}: an agent taint or review (M-24).
+    let taint = |action: u8, presence: u8, chains: &[usize], whole: bool| {
+        let mut b = vec![0xa0 | (5 + u8::from(whole)), 0x20, action, 0x21, presence];
+        b.extend_from_slice(&[0x22, 0x19, 0x03, 0xe8]);
+        hash(&mut b, 0x23, 1);
+        b.push(0x2a);
+        // Heads of 0 to 23 items are one byte; 24 and up would need two, which no limit here does.
+        b.push(0x80 | u8::try_from(chains.len()).expect("a short array"));
+        for (n, hashes) in chains.iter().enumerate() {
+            b.push(0x80 | u8::try_from(*hashes).expect("a short array"));
+            for _ in 0..*hashes {
+                b.extend_from_slice(&[0x58, 0x20]);
+                b.extend_from_slice(&[8 + u8::try_from(n).expect("a short list"); 32]);
+            }
+        }
+        if whole {
+            b.extend_from_slice(&[0x2b, 1]);
+        }
+        b
+    };
+    let full = record(3, 1, true);
+    let tree = summary(16);
+    for (name, bytes) in [
+        ("approval", full.clone()),
+        ("once-no-presence", record(9, 0, false)),
+        ("unknown-action", record(12, 1, false)),
+        ("taint-set", taint(10, 0, &[1, 2], false)),
+        ("taint-review-empty", taint(11, 1, &[], false)),
+        ("taint-whole-vault", taint(10, 0, &[], true)),
+        ("taint-16-projects", taint(10, 0, &[1; 16], false)),
+        ("taint-17-projects", taint(10, 0, &[1; 17], false)),
+        ("taint-4-hashes", taint(10, 0, &[4], false)),
+        ("taint-5-hashes", taint(10, 0, &[5], false)),
+        ("taint-on-an-approval", {
+            let mut b = taint(10, 0, &[1], false);
+            b[2] = 3;
+            b
+        }),
+        ("taint-action-without-a-set", record(10, 0, false)),
+        ("unknown-presence", record(3, 3, false)),
+        ("record-unknown-critical", with(&full, false)),
+        ("record-unknown-ordinary", with(&full, true)),
+        ("summary", summary(0)),
+        ("summary-tree-16", tree.clone()),
+        ("summary-tree-17", summary(17)),
+        ("summary-unknown-critical", with(&tree, false)),
+        ("summary-unknown-ordinary", with(&tree, true)),
+        ("empty-map", vec![0xa0]),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::AdminDetails,
+            name: format!("admin-{name}"),
+            bytes,
+        });
+    }
+}
+
+/// The binary messages of the admin channel between the daemon's two processes, each valid and
+/// cut or padded by a byte.
+fn admin_channel_seeds(out: &mut Vec<Seed>) {
+    // The messages of the admin channel between the daemon's two processes are binary: the four
+    // that carry an agent's taint, a review and the feed, each valid and cut or padded by a byte.
+    let be32 = |n: u32| n.to_be_bytes().to_vec();
+    let mut feed = vec![11];
+    feed.extend(be32(1000));
+    feed.extend_from_slice(&[0, 11]);
+    feed.extend_from_slice(b"claude-code");
+    let mut review = vec![10];
+    review.extend(be32(1000));
+    review.extend(be32(4242));
+    review.push(1);
+    review.extend_from_slice(&7u64.to_be_bytes());
+    let mut prepare_policy = vec![12];
+    prepare_policy.extend(be32(1000));
+    prepare_policy.extend(be32(4242));
+    prepare_policy.extend_from_slice(&[0, 9]);
+    prepare_policy.extend_from_slice(b"[[agent]]");
+    let mut commit_policy = vec![13];
+    commit_policy.extend(be32(1000));
+    let mut rules = vec![14];
+    rules.extend(be32(1000));
+    let mut prepare_revoke = vec![15];
+    prepare_revoke.extend(be32(1000));
+    prepare_revoke.extend(be32(4242));
+    prepare_revoke.extend(be32(3));
+    prepare_revoke.extend_from_slice(&[0xab; 32]);
+    let mut register_scope = vec![16];
+    register_scope.extend(be32(1000));
+    register_scope.extend(be32(4242));
+    register_scope.extend_from_slice(&5u64.to_be_bytes());
+    register_scope.extend_from_slice(&[0, 31]);
+    register_scope.extend_from_slice(b"/a/crypthix-agent-codex-1.scope");
+    let mut restore = vec![9];
+    restore.extend(be32(1000));
+    restore.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
+    let mut taint = vec![8];
+    taint.extend(be32(1000));
+    for (name, bytes) in [
+        ("feed", feed),
+        ("review", review),
+        ("prepare-policy", prepare_policy),
+        ("commit-policy", commit_policy),
+        ("rules", rules),
+        ("prepare-revoke", prepare_revoke),
+        ("register-scope", register_scope),
+        ("restore", restore),
+        ("taint", taint),
+    ] {
+        let mut long = bytes.clone();
+        long.push(0);
+        let cut = bytes[..bytes.len() - 1].to_vec();
+        for (kind, bytes) in [("", bytes), ("-long", long), ("-cut", cut)] {
+            out.push(Seed {
+                target: SeedTarget::ApiMessage,
+                name: format!("api-admin-{name}{kind}"),
+                bytes,
+            });
+        }
+    }
+}
+
+/// The seeds of the API target: the requests, the answers a caller reads and the messages between
+/// the daemon's two processes.
+fn api_seeds(out: &mut Vec<Seed>) {
+    for (name, text) in API_MESSAGES {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    admin_channel_seeds(out);
+    // Each limit of the API reader at its value and one above (depth 4 and 5, 16 and 17 members,
+    // strings of 4,096 and 4,097 bytes): random fuzzing rarely lands on an exact length.
+    let path = |n: usize| format!(r#"{{"id":1,"method":"get","path":"{}"}}"#, "a".repeat(n));
+    let section = |n: usize| {
+        format!(
+            r#"{{"id":1,"method":"agent_add","section":"{}"}}"#,
+            "a".repeat(n)
+        )
+    };
+    let members = |n: usize| {
+        let extra: Vec<String> = (0..n - 2).map(|i| format!(r#""k{i}":1"#)).collect();
+        format!(r#"{{"id":1,"method":"status",{}}}"#, extra.join(","))
+    };
+    for (name, text) in [
+        (
+            "depth-4",
+            r#"{"id":1,"method":"status","a":{"b":{"c":{}}}}"#.to_owned(),
+        ),
+        ("members-16", members(16)),
+        ("members-17", members(17)),
+        ("string-4096", path(4096)),
+        ("string-4097", path(4097)),
+        ("section-4096", section(4096)),
+        ("section-4097", section(4097)),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.into_bytes(),
+        });
+    }
+    // The answers a caller reads: a success, a failure, and what is not an answer.
+    for (name, text) in [
+        (
+            "answer-ok",
+            r#"{"id":1,"ok":true,"result":{"a":1,"b":"x","c":true}}"#,
+        ),
+        (
+            "answer-failure",
+            r#"{"id":2,"ok":false,"error":{"code":"locked","message":"m"}}"#,
+        ),
+        ("answer-no-result", r#"{"id":3,"ok":true}"#),
+        (
+            "answer-wrong-type",
+            r#"{"id":4,"ok":false,"error":{"code":1,"message":"m"}}"#,
+        ),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+    internal_seeds(out);
+}
+
+/// The messages between the daemon's two processes, as seeds of the API target.
+fn internal_seeds(out: &mut Vec<Seed>) {
+    // The messages between the daemon's two processes (version 2, big-endian lengths): a request
+    // is version, user (4), group (4), process (4), its start time (8), operation, flag, answer
+    // (1), prompt (8), path length (2) and path; a reply is ok, code and
+    // message (each a 2-byte length and text), the number of fields and each field as key length,
+    // key, kind (0 text with a 2-byte length, 1 number of 8 bytes, 2 flag of 1 byte).
+    let request = |op: u8, flag: u8, path: &str| {
+        let mut b = vec![2_u8];
+        b.extend_from_slice(&1000_u32.to_be_bytes());
+        b.extend_from_slice(&1000_u32.to_be_bytes());
+        b.extend_from_slice(&4242_u32.to_be_bytes());
+        b.extend_from_slice(&987_654_u64.to_be_bytes());
+        b.push(op);
+        b.push(flag);
+        b.push(0);
+        b.extend_from_slice(&0_u64.to_be_bytes());
+        b.extend_from_slice(&u16::try_from(path.len()).expect("short").to_be_bytes());
+        b.extend_from_slice(path.as_bytes());
+        b
+    };
+    let text = |b: &mut Vec<u8>, t: &str| {
+        b.extend_from_slice(&u16::try_from(t.len()).expect("short").to_be_bytes());
+        b.extend_from_slice(t.as_bytes());
+    };
+    // An answer to a prompt: operation 13, polkit flag, the answer's code and the prompt's number.
+    let approve = |answer: u8, id: u64| {
+        let mut b = request(13, 1, "");
+        let at = b.len() - 2 - 8 - 1;
+        b[at] = answer;
+        b[at + 1..at + 9].copy_from_slice(&id.to_be_bytes());
+        b
+    };
+    let mut success = vec![1_u8];
+    text(&mut success, "");
+    text(&mut success, "");
+    success.push(3);
+    success.extend_from_slice(&[1, b'a', 0]);
+    text(&mut success, "x");
+    success.extend_from_slice(&[1, b'b', 1]);
+    success.extend_from_slice(&u64::MAX.to_be_bytes());
+    success.extend_from_slice(&[1, b'c', 2, 1]);
+    let mut failure = vec![0_u8];
+    text(&mut failure, "damage");
+    text(&mut failure, "a check failed");
+    failure.push(0);
+    // An agent scope: operation 19, the scope's path and the inode in the number field.
+    let scope = |id: u64| {
+        let path = "/a/crypthix-agent-codex-1.scope";
+        let mut b = request(19, 0, path);
+        let at = b.len() - path.len() - 2 - 8;
+        b[at..at + 8].copy_from_slice(&id.to_be_bytes());
+        b
+    };
+    for (name, bytes) in [
+        ("internal-agent-scope", scope(12)),
+        ("internal-agent-scope-id-at-max", scope(i64::MAX as u64)),
+        (
+            "internal-agent-scope-id-over-max",
+            scope(i64::MAX as u64 + 1),
+        ),
+        ("internal-put", request(4, 1, "a/b")),
+        ("internal-status", request(1, 0, "")),
+        ("internal-approve-always", approve(2, 7)),
+        ("internal-approve-unknown-answer", approve(4, 7)),
+        ("internal-agent-add", request(16, 1, "[[agent]]")),
+        ("internal-agent-add-no-section", request(16, 0, "")),
+        ("internal-rules", request(17, 0, "")),
+        ("internal-revoke", request(18, 0, &"ab".repeat(32))),
+        ("internal-revoke-short-hash", request(18, 0, "abab")),
+        ("internal-path-4096", request(5, 0, &"p".repeat(4096))),
+        ("internal-path-4097", request(5, 0, &"p".repeat(4097))),
+        ("internal-reply-ok", success),
+        ("internal-reply-failure", failure),
+    ] {
+        out.push(Seed {
+            target: SeedTarget::ApiMessage,
+            name: format!("api-{name}"),
+            bytes,
+        });
+    }
+}
+
 /// The seeds that no vector gives: edits of sealed trees, configs, signed messages and ID texts.
 fn fixed_seeds() -> Vec<Seed> {
     let mut out = Vec::new();
@@ -438,6 +1150,10 @@ fn fixed_seeds() -> Vec<Seed> {
             bytes: text.as_bytes().to_vec(),
         });
     }
+    api_seeds(&mut out);
+    fuse_seeds(&mut out);
+    helper_seeds(&mut out);
+    admin_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,
@@ -495,9 +1211,18 @@ pub fn seeds() -> Vec<Seed> {
                         }
                     }
                     ("path", Input::Text(path)) => (SeedTarget::StoreKey, path.as_bytes().to_vec()),
+                    // TV-20's store names, the `log/` segment names among them.
+                    ("name", Input::Text(name)) if set.set == "TV-20" => {
+                        (SeedTarget::StoreKey, name.as_bytes().to_vec())
+                    }
                     ("sealed", Input::Bytes(bytes)) => (SeedTarget::Sealed, bytes.clone()),
                     ("inner", Input::Bytes(bytes)) => (SeedTarget::Inner, bytes.clone()),
                     ("chunk", Input::Bytes(bytes)) => (SeedTarget::Chunk, bytes.clone()),
+                    (name, Input::Bytes(bytes))
+                        if set.set == "TV-19" && name.starts_with("segment") =>
+                    {
+                        (SeedTarget::LogSegment, [&[0u8][..], bytes].concat())
+                    }
                     ("frame", Input::Bytes(bytes)) => match int_input(test, "plainLen") {
                         Some(plain_len) => (SeedTarget::Frame, framed(plain_len, bytes)),
                         None => continue,
@@ -542,7 +1267,7 @@ fn key_file_seeds() -> Vec<Seed> {
         Option<u8>,
         &'static [&'static str],
     );
-    const LAYOUTS: [Layout; 10] = [
+    const LAYOUTS: [Layout; 12] = [
         (
             "TV-06",
             "KeyringFile",
@@ -571,10 +1296,25 @@ fn key_file_seeds() -> Vec<Seed> {
             Some(3),
             &["rootKey", "vaultId", "file"],
         ),
+        (
+            "TV-06",
+            "LogKeyFile",
+            SeedTarget::KeyFile,
+            Some(4),
+            &["rootKey", "vaultId", "file"],
+        ),
         ("TV-08", "SlotParse", SeedTarget::SlotParse, None, &["file"]),
         (
             "TV-15",
             "StateFile",
+            SeedTarget::DeviceState,
+            Some(0),
+            &["file"],
+        ),
+        // The states with a `last_log` head (key -4).
+        (
+            "TV-15",
+            "LastLog",
             SeedTarget::DeviceState,
             Some(0),
             &["file"],
@@ -656,6 +1396,13 @@ fn key_file_seeds() -> Vec<Seed> {
             target: SeedTarget::QueueJob,
             name: format!("tv-18-covered-map-{name}"),
             bytes: [&[1u8][..], &map].concat(),
+        });
+    }
+    for (name, mode, data) in crate::tv19::fuzz_inputs() {
+        out.push(Seed {
+            target: SeedTarget::LogSegment,
+            name: format!("tv-19-fuzz-{name}"),
+            bytes: [&[mode][..], &data].concat(),
         });
     }
     for (name, map) in crate::tv15::state_maps() {

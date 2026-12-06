@@ -11,3 +11,9 @@ extend-ignore-re = [
     # STRIDE initials in bold: **I**nformation disclosure.
     '\*\*[A-Z]\*\*[a-z]+',
 ]
+
+[default.extend-words]
+# The inheritable-capabilities set: the kernel's `CapInh` field of /proc/<pid>/status and
+# setpriv's --inh-caps.
+inh = "inh"
+Inh = "Inh"

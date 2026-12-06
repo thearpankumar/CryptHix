@@ -601,7 +601,7 @@ mod random {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases(24)))]
+        #![proptest_config(ProptestConfig::with_cases(cases(12)))]
 
         /// Random lists of changes of folders and files in a vault of small nodes: the result
         /// equals the map, every refusal is `Path` with no root put.

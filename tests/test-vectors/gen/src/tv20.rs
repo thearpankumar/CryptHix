@@ -183,6 +183,109 @@ fn name_tests() -> Vec<TestCase> {
     ]
 }
 
+/// The names under `log/` and the log key file (FS-92, format spec 15): a segment is named by the
+/// number of its last entry in 20 digits and that entry's hash in lowercase hex.
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn log_name_tests() -> Vec<TestCase> {
+    let ok = ["LogName"];
+    let hash = hex_of(0xcd, 32);
+    let segment = |number: &str, hash: &str| format!("log/{number}-{hash}.chx");
+    vec![
+        name_case(
+            "a segment",
+            &ok,
+            "Ok",
+            &segment("00000000000000000007", &hash),
+            "log-segment",
+        ),
+        name_case(
+            "the largest sequence number, 2^64 - 1, in 20 digits",
+            &ok,
+            "Ok",
+            &segment("18446744073709551615", &hash),
+            "log-segment",
+        ),
+        name_case("the log key file", &ok, "Ok", "keys/log-key.chx", "log-key"),
+        name_case(
+            "a segment of 19 digits",
+            &ok,
+            "NameMismatch",
+            &segment("0000000000000000007", &hash),
+            "",
+        ),
+        name_case(
+            "a segment of 21 digits",
+            &ok,
+            "NameMismatch",
+            &segment("000000000000000000007", &hash),
+            "",
+        ),
+        name_case(
+            "a segment of sequence number 0",
+            &ok,
+            "NameMismatch",
+            &segment("00000000000000000000", &hash),
+            "",
+        ),
+        name_case(
+            "a sequence number above 2^64 - 1",
+            &ok,
+            "NameMismatch",
+            &segment("99999999999999999999", &hash),
+            "",
+        ),
+        name_case(
+            "a segment with its hash in uppercase hex",
+            &ok,
+            "NameMismatch",
+            &segment("00000000000000000007", &hex_of(0xcd, 32).to_uppercase()),
+            "",
+        ),
+        name_case(
+            "a segment with a hash of 31 bytes",
+            &ok,
+            "NameMismatch",
+            &segment("00000000000000000007", &hex_of(0xcd, 31)),
+            "",
+        ),
+        name_case(
+            "a segment with a hash of zeros",
+            &ok,
+            "NameMismatch",
+            &segment("00000000000000000007", &hex_of(0, 32)),
+            "",
+        ),
+        name_case(
+            "a segment with no hash is ignored",
+            &ok,
+            "Ok",
+            "log/00000000000000000007.chx",
+            "ignored",
+        ),
+        name_case(
+            "a segment with a letter among the digits is ignored",
+            &ok,
+            "Ok",
+            &segment("0000000000000000000a", &hash),
+            "ignored",
+        ),
+        name_case(
+            "a name under log/ that fits no pattern is ignored",
+            &ok,
+            "Ok",
+            "log/notes.txt",
+            "ignored",
+        ),
+        name_case(
+            "a second log key file name is ignored",
+            &ok,
+            "Ok",
+            "keys/log-key-2.chx",
+            "ignored",
+        ),
+    ]
+}
+
 /// A reference reading of FS-91: which of `roots` (seq, `issued_at`) are kept at `now`.
 fn kept(roots: &[(u64, u64)], now: u64, min_age: u64, min_count: usize, max_age: u64) -> Vec<u64> {
     let mut order: Vec<(u64, u64)> = roots.to_vec();
@@ -568,6 +671,11 @@ pub(crate) fn set() -> VectorSet {
                 "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters.",
             ),
             (
+                "LogName",
+                &["FS-92", "FS-85", "M-63", "T-86"],
+                "A log segment is named by its last entry's number (20 digits) and hash (lowercase hex); a name of that shape that is not canonical is a mismatch, another name is ignored.",
+            ),
+            (
                 "Golden",
                 &["FS-92", "FS-87", "FS-79", "M-44"],
                 "A whole store directory that a reader opens end to end: every name canonical and every file the one its name says.",
@@ -639,6 +747,7 @@ pub(crate) fn set() -> VectorSet {
             ("Sweep", sweep_tests()),
             // Last, so that no earlier case changes its number.
             ("VaultFile", crate::tv20_file::file_tests()),
+            ("LogNames", log_name_tests()),
         ],
     }
 }

@@ -1,0 +1,654 @@
+//! The commands through the daemon's socket (T-19, M-29).
+//!
+//! The passphrase, the file to store and the file to write travel as descriptors, so the
+//! daemon's front process never reads them and the key holder gets them directly. A daemon that
+//! answers is used for every command but `init`; a daemon that refuses the user is an error that
+//! names `--direct`, never a silent open of the vault in this process.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use crypthix_api::client::Client;
+use crypthix_api::json::Value;
+use crypthix_api::request::{Answer, Decision, ErrorCode, Request};
+use crypthix_crypto::wipe::wipe_string;
+
+use crate::args::{Command, Global};
+use crate::commands::{TemporaryFile, io_failed, place_file, say, temporary_path};
+use crate::error::CliError;
+use crate::secret_input;
+use crypthix_vault::read;
+
+/// The socket when neither `--socket` nor `CRYPTHIX_SOCKET` says otherwise.
+pub const DEFAULT_SOCKET: &str = "/run/crypthix/api.sock";
+
+/// The socket this run would use.
+#[must_use]
+pub fn socket_path(global: &Global) -> PathBuf {
+    global.socket.clone().unwrap_or_else(|| {
+        std::env::var_os("CRYPTHIX_SOCKET")
+            .map_or_else(|| PathBuf::from(DEFAULT_SOCKET), PathBuf::from)
+    })
+}
+
+/// Connects to the daemon, if one answers: `Ok(None)` when there is none (no socket, or nobody
+/// behind it), an error for any other failure.
+///
+/// # Errors
+///
+/// [`CliError::Failed`] when the socket is there and cannot be used.
+pub fn connect(global: &Global) -> Result<Option<Client>, CliError> {
+    if global.direct {
+        return Ok(None);
+    }
+    match Client::connect(&socket_path(global)) {
+        Ok(client) => Ok(Some(client)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(io_failed("the daemon's socket", &e)),
+    }
+}
+
+fn answer_error(answer: &Answer) -> CliError {
+    let text = format!("{}: {}", answer.code, answer.message);
+    match answer.code.parse::<ErrorCode>() {
+        Ok(ErrorCode::Locked) => CliError::Failed(format!("{text}; run `crypthix unlock`")),
+        Ok(ErrorCode::Refused) => CliError::Failed(format!(
+            "the daemon refused this user ({}); use --direct to open a vault you own yourself",
+            answer.message
+        )),
+        Ok(ErrorCode::Damage) => CliError::Damage(text),
+        Ok(ErrorCode::Usage) => CliError::Usage(text),
+        _ => CliError::Failed(text),
+    }
+}
+
+fn call(
+    client: &mut Client,
+    request: &Request,
+    fds: &[std::os::fd::BorrowedFd<'_>],
+) -> Result<Answer, CliError> {
+    let answer = client
+        .call(request, fds)
+        .map_err(|e| io_failed("the daemon", &e))?;
+    if answer.ok {
+        Ok(answer)
+    } else {
+        Err(answer_error(&answer))
+    }
+}
+
+fn text<'a>(answer: &'a Answer, key: &str) -> &'a str {
+    match answer.fields.get(key) {
+        Some(Value::Str(s)) => s,
+        _ => "?",
+    }
+}
+
+fn number(answer: &Answer, key: &str) -> u64 {
+    match answer.fields.get(key) {
+        Some(Value::Int(n)) => u64::try_from(*n).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn flag(answer: &Answer, key: &str) -> bool {
+    matches!(answer.fields.get(key), Some(Value::Bool(true)))
+}
+
+/// Runs `command` through the daemon.
+///
+/// # Errors
+///
+/// [`CliError`].
+pub fn run(
+    client: &mut Client,
+    global: &Global,
+    command: &Command,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    match command {
+        Command::Status => status(client, out),
+        Command::Unlock => unlock(client, global, out),
+        Command::Lock => {
+            call(client, &Request::Lock, &[])?;
+            say(out, "locked: the daemon dropped the vault's keys\n")
+        }
+        Command::Mount { path } => mount(client, path, out),
+        Command::Prompts => prompts(client, out),
+        Command::AgentFeed { agent } => agent_feed(client, agent.as_deref(), out),
+        Command::AgentAdd { file, polkit } => agent_add(client, file, *polkit, out),
+        Command::Review { polkit } => review(client, *polkit, out),
+        Command::Revoke { rule } => revoke(client, *rule, out),
+        Command::AgentRun { .. } => Err(CliError::Failed(
+            "agent run starts a program here and does not go through the daemon".to_owned(),
+        )),
+        Command::Approve {
+            id,
+            decision,
+            polkit,
+        } => approve(client, *id, *decision, *polkit, out),
+        Command::Unmount { path } => {
+            call(
+                client,
+                &Request::Unmount {
+                    path: mount_text(path)?,
+                },
+                &[],
+            )?;
+            say(out, "unmounted\n")
+        }
+        Command::Put {
+            source,
+            path,
+            secret,
+        } => put(client, source, path, *secret, out),
+        Command::Get {
+            path,
+            out: target,
+            force,
+        } => get(client, path, target, *force, out),
+        Command::Verify => {
+            let answer = call(client, &Request::Verify, &[])?;
+            say(out, &format!("{}\n", text(&answer, "summary")))
+        }
+        Command::Log { verify, all } => {
+            if *all {
+                return Err(CliError::Usage(
+                    "--all lists every entry and only a command that opens the vault itself can: \
+                     give --direct"
+                        .to_owned(),
+                ));
+            }
+            let answer = call(client, &Request::Log, &[])?;
+            if !verify {
+                let lines = text(&answer, "lines");
+                if !lines.is_empty() {
+                    say(out, &format!("{lines}\n"))?;
+                }
+            }
+            say(out, &format!("{}\n", text(&answer, "summary")))
+        }
+        Command::Rotate { root } => {
+            if *root {
+                return Err(CliError::Usage(read::ROOT_ROTATION_REFUSAL.to_owned()));
+            }
+            let answer = call(client, &Request::Rotate, &[])?;
+            say(
+                out,
+                &format!(
+                    "rotated to epoch {} (root {}): {} nodes\n",
+                    number(&answer, "epoch"),
+                    number(&answer, "root"),
+                    number(&answer, "nodes")
+                ),
+            )
+        }
+        Command::Init { .. } | Command::SecretsImport { .. } | Command::Help => Err(
+            CliError::Failed("this command does not go through the daemon".to_owned()),
+        ),
+    }
+}
+
+fn mount_text(path: &std::path::Path) -> Result<String, CliError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| CliError::Usage("the mount point is not text".to_owned()))
+}
+
+fn mount(client: &mut Client, path: &std::path::Path, out: &mut dyn Write) -> Result<(), CliError> {
+    let text = mount_text(path)?;
+    call(client, &Request::Mount { path: text.clone() }, &[])?;
+    say(out, &format!("mounted at {text}\n"))
+}
+
+fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::Status, &[])?;
+    let unlocked = flag(&a, "unlocked");
+    say(
+        out,
+        "access: daemon (this command went through the daemon's socket)\n",
+    )?;
+    say(
+        out,
+        &format!("unlocked: {}\n", if unlocked { "yes" } else { "no" }),
+    )?;
+    if unlocked {
+        say(out, &format!("vault: {}\n", text(&a, "vault")))?;
+        say(
+            out,
+            &format!(
+                "root: {} (hash {})\n",
+                number(&a, "root"),
+                text(&a, "root_hash")
+            ),
+        )?;
+        say(
+            out,
+            &format!(
+                "active epoch: {} (keyring generation {})\n",
+                number(&a, "epoch"),
+                number(&a, "keyring_gen")
+            ),
+        )?;
+        say(out, &format!("epochs listed: {}\n", number(&a, "epochs")))?;
+        say(
+            out,
+            &format!("files and folders: {}\n", number(&a, "entries")),
+        )?;
+        say(
+            out,
+            &format!(
+                "keys: {}  locations: {}  packs: {}\n",
+                number(&a, "keys"),
+                number(&a, "locations"),
+                number(&a, "packs")
+            ),
+        )?;
+    }
+    say(
+        out,
+        &format!(
+            "hardening mode: {} ({}; BPF-LSM {})\n",
+            text(&a, "mode"),
+            text(&a, "mode_why"),
+            if flag(&a, "bpf_lsm") {
+                "active"
+            } else {
+                "not active"
+            }
+        ),
+    )?;
+    say(
+        out,
+        &format!(
+            "secure memory: keys {}, buffers {}, minimum {}\n",
+            text(&a, "keys_level"),
+            text(&a, "buffers_level"),
+            text(&a, "minimum_level")
+        ),
+    )?;
+    let dumps = flag(&a, "core_dumps") || flag(&a, "front_core_dumps");
+    say(
+        out,
+        &format!(
+            "core dumps: {}\n",
+            if dumps { "possible" } else { "disabled" }
+        ),
+    )
+}
+
+/// Reads a passphrase or recovery text and puts it in a pipe the daemon reads, wiping it here at
+/// once; the read end is what travels.
+fn credential_pipe(prompt: &str) -> Result<std::os::fd::OwnedFd, CliError> {
+    let secret =
+        secret_input::prompt(prompt).map_err(|e| CliError::Failed(format!("no input: {e:?}")))?;
+    let (read_end, write_end) =
+        rustix::pipe::pipe().map_err(|e| CliError::Failed(format!("pipe: {e}")))?;
+    let mut writer = File::from(write_end);
+    let written = writer.write_all(secret.as_bytes());
+    wipe_string(secret);
+    written.map_err(|e| io_failed("the credential pipe", &e))?;
+    Ok(read_end)
+}
+
+fn prompts(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
+    let a = call(client, &Request::Prompts, &[])?;
+    let (count, shown) = (number(&a, "count"), number(&a, "shown"));
+    let notice = text(&a, "notice");
+    if !notice.is_empty() && notice != "?" {
+        say(out, &format!("notice: {notice}\n"))?;
+    }
+    if count == 0 {
+        return say(out, "no program is waiting for an answer\n");
+    }
+    say(out, text(&a, "lines"))?;
+    if shown < count {
+        say(out, &format!("{} more are not shown\n", count - shown))?;
+    }
+    Ok(())
+}
+
+fn agent_feed(
+    client: &mut Client,
+    agent: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let a = call(
+        client,
+        &Request::AgentFeed {
+            agent: agent.unwrap_or_default().to_owned(),
+        },
+        &[],
+    )?;
+    let (count, shown) = (number(&a, "count"), number(&a, "shown"));
+    if count == 0 {
+        return say(
+            out,
+            if agent.is_some() {
+                "that agent has asked for nothing\n"
+            } else {
+                "no agent has asked for anything yet\n"
+            },
+        );
+    }
+    say(out, text(&a, "lines"))?;
+    if shown < count {
+        say(out, &format!("{} older are not shown\n", count - shown))?;
+    }
+    Ok(())
+}
+
+/// Shows the proposed tables, then sends them with presence: the daemon checks that this process
+/// is the installed command line on a terminal, and the passphrase or polkit is asked for after
+/// the user has seen exactly what is proposed (A14, M-26).
+fn agent_add(
+    client: &mut Client,
+    file: &Path,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let section = crate::agent_add::read_proposal(file)?;
+    // The count comes after the text, so that nothing above it can say otherwise.
+    let tables = section
+        .lines()
+        .filter(|line| line.trim_start().starts_with("[[agent]]"))
+        .count();
+    say(
+        out,
+        &format!(
+            "proposed for your policy (agent profiles give a tree the paths in allow):\n{section}\n{tables} agent table(s) in {} line(s): read all of them before you give your passphrase\n",
+            section.lines().count()
+        ),
+    )?;
+    let request = Request::AgentAdd { section, polkit };
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, &request, &fds)?;
+    say(
+        out,
+        "added: the profiles are in the policy and the log, and in force now\n",
+    )
+}
+
+fn review(client: &mut Client, polkit: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let request = Request::Review { polkit };
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, &request, &fds)?;
+    say(
+        out,
+        "reviewed: secret reads in projects an agent wrote in are no longer asked about until it writes again\n",
+    )
+}
+
+fn approve(
+    client: &mut Client,
+    id: u64,
+    decision: Decision,
+    polkit: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    // The user sees what is being answered, from the daemon, before anything is sent: the ID is
+    // all the typed command holds, and the line is the program, the operation and the path
+    // (T-11, T-141, M-91).
+    let waiting = call(client, &Request::Prompts, &[])?;
+    let wanted = format!("{id}: ");
+    let Some(line) = text(&waiting, "lines")
+        .lines()
+        .find(|line| line.starts_with(&wanted))
+    else {
+        return Err(CliError::Failed(
+            "no such prompt: it may have ended, see `crypthix prompts`".to_owned(),
+        ));
+    };
+    say(out, &format!("{line}\n"))?;
+    if decision != Decision::Deny && !confirmed(out, decision)? {
+        return Err(CliError::Usage(
+            "not confirmed: nothing was answered".to_owned(),
+        ));
+    }
+    let request = Request::Approve {
+        id,
+        decision,
+        polkit,
+    };
+    // Only an always answer without polkit brings the passphrase, as a pipe.
+    let pipe = if request.descriptors() == 1 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let fds: Vec<_> = pipe.iter().map(AsFd::as_fd).collect();
+    call(client, &request, &fds)?;
+    say(
+        out,
+        match decision {
+            Decision::Once => "allowed once\n",
+            Decision::Always => "allowed always: the rule is in the policy and the log\n",
+            _ => "denied\n",
+        },
+    )
+}
+
+/// Asks whether to give `decision` to the prompt that was just shown, and reads one line from
+/// standard input; only `y` or `yes` is a yes.
+fn confirmed(out: &mut dyn Write, decision: Decision) -> Result<bool, CliError> {
+    confirm_from(&mut std::io::stdin().lock(), out, decision)
+}
+
+fn confirm_from(
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn Write,
+    decision: Decision,
+) -> Result<bool, CliError> {
+    use std::io::{BufRead, Read};
+    say(
+        out,
+        &format!(
+            "answer {} for the line above? Type y to confirm: ",
+            decision.as_str()
+        ),
+    )?;
+    let mut line = String::new();
+    input
+        .take(16)
+        .read_line(&mut line)
+        .map_err(|e| io_failed("the confirmation", &e))?;
+    Ok(matches!(line.trim(), "y" | "yes"))
+}
+
+/// Lists the standing approvals, or takes back the one with number `rule` (A5, A14): a
+/// tightening, so no presence is asked; the daemon takes it only from the installed command line
+/// on a terminal. The approval is shown before it is taken back.
+fn revoke(client: &mut Client, rule: Option<u32>, out: &mut dyn Write) -> Result<(), CliError> {
+    let listed = call(client, &Request::Rules, &[])?;
+    let (count, shown) = (number(&listed, "count"), number(&listed, "shown"));
+    let Some(rule) = rule else {
+        if count == 0 {
+            return say(out, "no standing approval is in the policy\n");
+        }
+        say(out, text(&listed, "lines"))?;
+        if shown < count {
+            say(out, &format!("{} more are not shown\n", count - shown))?;
+        }
+        return say(out, "take one back with `crypthix revoke <number>`\n");
+    };
+    let wanted = format!("{rule}: ");
+    let Some(line) = text(&listed, "lines")
+        .lines()
+        .find(|line| line.starts_with(&wanted))
+    else {
+        return Err(CliError::Usage(
+            "no standing approval of that number: see `crypthix revoke`".to_owned(),
+        ));
+    };
+    let policy = crypthix_api::request::hash_from_hex(text(&listed, "policy"))
+        .ok_or_else(|| CliError::Failed("the daemon sent no policy hash".to_owned()))?;
+    say(out, &format!("taking back {line}\n"))?;
+    call(client, &Request::Revoke { rule, policy }, &[])?;
+    say(
+        out,
+        "revoked: the rule is out of the policy and the log, and out of force now\n",
+    )
+}
+
+fn unlock(client: &mut Client, global: &Global, out: &mut dyn Write) -> Result<(), CliError> {
+    let prompt = if global.recovery {
+        "Recovery text: "
+    } else {
+        "Passphrase: "
+    };
+    let read_end = credential_pipe(prompt)?;
+    let answer = call(
+        client,
+        &Request::Unlock {
+            recovery: global.recovery,
+        },
+        &[read_end.as_fd()],
+    )?;
+    say(
+        out,
+        &format!(
+            "unlocked vault {} at root {}\n",
+            text(&answer, "vault"),
+            number(&answer, "root")
+        ),
+    )
+}
+
+fn put(
+    client: &mut Client,
+    source: &Path,
+    path: &str,
+    secret: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    // `O_NONBLOCK` so that a FIFO or a device is looked at and refused rather than waited for.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0))
+        .open(source)
+        .map_err(|e| io_failed("opening the source file", &e))?;
+    if !file
+        .metadata()
+        .map_err(|e| io_failed("the source file", &e))?
+        .is_file()
+    {
+        return Err(CliError::Usage(
+            "the source is not a regular file".to_owned(),
+        ));
+    }
+    let answer = call(
+        client,
+        &Request::Put {
+            path: path.to_owned(),
+            secret,
+        },
+        &[file.as_fd()],
+    )?;
+    say(
+        out,
+        &format!(
+            "committed root {} (with {} file{} in the commit)\n",
+            number(&answer, "root"),
+            number(&answer, "group"),
+            if number(&answer, "group") == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+    )
+}
+
+fn get(
+    client: &mut Client,
+    path: &str,
+    target: &Path,
+    force: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if target.exists() && !force {
+        return Err(CliError::Failed(
+            "the target exists; use --force to replace it".to_owned(),
+        ));
+    }
+    let (parent, tmp) = temporary_path(target)?;
+    // The daemon writes the plaintext here before the plaintext MAC is checked: whatever ends the
+    // command before the file is placed removes it.
+    let mut temporary = TemporaryFile {
+        path: &tmp,
+        placed: false,
+    };
+    let result = (|| {
+        let sink = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| io_failed("creating the temporary file", &e))?;
+        let answer = call(
+            client,
+            &Request::Get {
+                path: path.to_owned(),
+            },
+            &[sink.as_fd()],
+        )?;
+        sink.sync_all()
+            .map_err(|e| io_failed("syncing the file", &e))?;
+        drop(sink);
+        place_file(&tmp, target, &parent, force)?;
+        Ok::<u64, CliError>(number(&answer, "bytes"))
+    })();
+    temporary.placed = result.is_ok();
+    drop(temporary);
+    say(out, &format!("wrote {} bytes\n", result?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(input: &[u8]) -> (bool, String) {
+        let mut out = Vec::new();
+        let yes = confirm_from(&mut &input[..], &mut out, Decision::Always).expect("read");
+        (yes, String::from_utf8(out).expect("text"))
+    }
+
+    #[test]
+    fn only_y_or_yes_confirms_an_answer_and_anything_else_or_nothing_does_not() {
+        for yes in [&b"y\n"[..], b"yes\n", b"  y \n", b"y"] {
+            assert!(asked(yes).0, "{yes:?}");
+        }
+        for no in [
+            &b"\n"[..],
+            b"",
+            b"n\n",
+            b"Y\n",
+            b"yess\n",
+            b"yes please\n",
+            &[b'y'; 64][..],
+        ] {
+            assert!(!asked(no).0, "{no:?}");
+        }
+        assert!(asked(b"y\n").1.contains("answer always for the line above"));
+    }
+}

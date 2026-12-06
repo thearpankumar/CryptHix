@@ -48,6 +48,16 @@ pub struct ObjectSealer<'k> {
     taken: u64,
     /// The object's last chunk has been taken.
     complete: bool,
+    compression: Compression,
+}
+
+/// Whether a chunk of an ordinary object is tried for compression.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Compression {
+    /// By the rule of FS-53.
+    Try,
+    /// Never: every chunk is stored raw.
+    Never,
 }
 
 impl<'k> ObjectSealer<'k> {
@@ -63,7 +73,21 @@ impl<'k> ObjectSealer<'k> {
             blob_id_kind: BlobIdKind::for_object(shape.class(), shape.kind_count()),
             taken: 0,
             complete: false,
+            compression: Compression::Try,
         }
+    }
+
+    /// The sealer of an ordinary object whose chunks are never compressed, not even tried: each
+    /// is stored with `comp = 0` (FS-53), whatever it would have saved. It is for paths of mixed
+    /// trust that a per-path policy keeps out of a compression context with their secrets (T-40,
+    /// T-85). The object stays ordinary in every other way: its chunks are cut by the keyed
+    /// chunker, its blob IDs are keyed or random as [`ObjectSealer::new`] makes them, and a
+    /// reader opens it like any ordinary object, since a raw chunk is a valid encoding.
+    #[must_use]
+    pub const fn without_compression(keys: &'k ChunkKeys, shape: ObjectShape) -> Self {
+        let mut sealer = Self::new(keys, shape);
+        sealer.compression = Compression::Never;
+        sealer
     }
 
     /// The object's class.
@@ -150,7 +174,13 @@ impl<'k> ObjectSealer<'k> {
     ) -> Result<SealedChunk, WriteError> {
         let (keys, chunk, keyed_id) = identified.into_parts();
         self.check_next(keys, chunk)?;
-        let inner = compressor.encode_chunk(chunk.bytes(), self.class())?;
+        // The compressor tries a chunk only for the ordinary class; the secret class stores it raw
+        // (FS-53), which is the encoding a sealer without compression wants for an ordinary chunk.
+        let encoding = match self.compression {
+            Compression::Try => self.class(),
+            Compression::Never => ObjectClass::Secret,
+        };
+        let inner = compressor.encode_chunk(chunk.bytes(), encoding)?;
         let blob_id = match keyed_id {
             Some(keyed) => keyed,
             None => BlobId::try_from_bytes(random::bytes::<32>()?)?,
@@ -458,5 +488,55 @@ mod tests {
             ));
         }
         seal(&mut sealer, class, 0, 2).expect("the failure did not move the sealer on");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into libzstd")]
+    fn a_sealer_without_compression_stores_every_chunk_raw_and_readers_open_it() {
+        use crate::blob::ObjectOpener;
+        use crate::compress::Decompressor;
+        use crate::pad::padme;
+
+        let keys = keys(2);
+        let plain = b"the quick brown fox jumps over the lazy dog. ".repeat(4_000);
+        let ordinary = ObjectClass::Ordinary;
+        let seal_with = |raw: bool| {
+            let chunk = ChunkRef::new(&plain, 0, false, ordinary);
+            let mut sealer = if raw {
+                ObjectSealer::without_compression(&keys, chunk.object_shape())
+            } else {
+                ObjectSealer::new(&keys, chunk.object_shape())
+            };
+            let mut compressor = Compressor::new().expect("context");
+            let blob = sealer.seal(&mut compressor, chunk).expect("seals");
+            (*blob.entry(), blob.into_sealed())
+        };
+        let (raw_entry, raw_blob) = seal_with(true);
+        let (_, tried_blob) = seal_with(false);
+        // 72 bytes of seal and the padded inner plaintext of 6 header bytes and the whole chunk.
+        let padded = padme(6 + plain.len() as u64).expect("padme");
+        assert_eq!(raw_blob.len() as u64, 72 + padded);
+        assert!(
+            tried_blob.len() < raw_blob.len() / 10,
+            "text compresses well"
+        );
+        assert_eq!(raw_entry.plain_len(), plain.len() as u64);
+        let mut decompressor = Decompressor::new();
+        let opened = ObjectOpener::new(&keys, ordinary, 2)
+            .open(&mut decompressor, &raw_entry, &raw_blob)
+            .expect("a reader opens a raw chunk of an ordinary object");
+        assert_eq!(opened.as_slice(), plain.as_slice());
+    }
+
+    #[test]
+    fn without_compression_changes_nothing_but_the_encoding() {
+        let keys = keys(2);
+        let ordinary = ObjectClass::Ordinary;
+        for count in [ChunkCount::Zero, ChunkCount::One, ChunkCount::Many] {
+            let plain = ObjectSealer::new(&keys, shape(ordinary, count));
+            let raw = ObjectSealer::without_compression(&keys, shape(ordinary, count));
+            assert_eq!(raw.blob_id_kind(), plain.blob_id_kind(), "{count:?}");
+            assert_eq!(raw.class(), ordinary);
+        }
     }
 }

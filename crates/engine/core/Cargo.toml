@@ -85,3 +85,7 @@ harness = false
 name = "scale"
 harness = false
 required-features = ["vectors"]
+
+[[bench]]
+name = "stale_leaves"
+harness = false

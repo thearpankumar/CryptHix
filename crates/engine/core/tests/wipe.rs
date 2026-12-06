@@ -70,6 +70,7 @@ fn nothing_of_an_object_stays_in_zstds_memory_when_a_write_or_read_ends() {
         &backend,
         Base::After(&root),
         vec![Change::PutFile {
+            fs_attrs: None,
             path: path("b"),
             class: ObjectClass::Ordinary,
             source: Box::new(Failing { left: 700_000 }),

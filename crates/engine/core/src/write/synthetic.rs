@@ -175,6 +175,7 @@ impl Writer<'_> {
             location,
             pack_table,
         };
-        self.seal_and_put(Base::Empty, roots, params, None)
+        let facts = crate::write::commit::Facts::new(&[], 0, None);
+        self.seal_and_put(Base::Empty, roots, params, None, &facts)
     }
 }

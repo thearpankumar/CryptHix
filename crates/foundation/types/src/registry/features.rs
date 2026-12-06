@@ -19,6 +19,11 @@ impl Features {
         incompat: 0,
     };
 
+    /// The bits this build writes and understands: `ro_compat` bit 0, the genome log. A root or
+    /// config with another `ro_compat` bit is read but never written to, and with another
+    /// `incompat` bit is refused (FS-21).
+    pub const KNOWN: Self = Self::new(0, 1 << Self::RO_COMPAT_LOG, 0);
+
     /// `ro_compat` bit 0: the genome log is present. Reserved for Phase 3.
     pub const RO_COMPAT_LOG: u32 = 0;
     /// `ro_compat` bit 1: snapshots are present. Reserved for Phase 3.
@@ -109,7 +114,29 @@ const fn unknown(set: u64, known: u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// Nothing known, so the mechanism is tested with any bit unknown.
     const KNOWN: Features = Features::EMPTY;
+
+    #[test]
+    fn this_build_knows_the_log_bit_and_no_other() {
+        // FS-21, format spec 15: bit 0 is the genome log; bits 1 to 3 are for later items.
+        assert_eq!(
+            Features::KNOWN,
+            Features::new(0, 1 << Features::RO_COMPAT_LOG, 0)
+        );
+        let log = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
+        assert_eq!(log.check_write(Features::KNOWN), Ok(()));
+        for later in [
+            Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0),
+            Features::new(0, 1 << Features::RO_COMPAT_ERASURE, 0),
+            Features::new(0, 0, 1 << Features::INCOMPAT_MULTI_WRITER),
+        ] {
+            assert_eq!(
+                later.check_write(Features::KNOWN),
+                Err(FormatError::Feature)
+            );
+        }
+    }
 
     #[test]
     fn unknown_compat_bit_is_ignored() {

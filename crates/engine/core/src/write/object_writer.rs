@@ -19,7 +19,7 @@ use crate::compress::{Compressor, Decompressor};
 use crate::error::{ReadError, WriteError};
 use crate::index::FileEntry;
 use crate::manifest::{
-    Manifest, ManifestChunk, ManifestKeys, ManifestSigner, check_chain, seal_manifest,
+    FsAttrs, Manifest, ManifestChunk, ManifestKeys, ManifestSigner, check_chain, seal_manifest,
 };
 use crate::pack::LocKey;
 use crate::read::{MANIFEST_LOC_KIND, VaultReader, check_chunk_lengths};
@@ -406,6 +406,7 @@ pub(crate) fn put_object(
     state: &mut State<'_>,
     existing: Option<&FileEntry>,
     class: ObjectClass,
+    fs_attrs: Option<FsAttrs>,
     source: &mut dyn Read,
 ) -> Result<(FileEntry, Option<KeyEntry>), WriteError> {
     let id = identity(ctx, existing)?;
@@ -437,6 +438,7 @@ pub(crate) fn put_object(
         chunks: written.chunks,
         author_device_id: ctx.device_id,
         created_at: ctx.created_at,
+        fs_attrs,
     };
     check_chain(
         id.prev_hash.as_ref().map(|hash| (id.version - 1, hash)),
@@ -540,6 +542,7 @@ mod tests {
             }],
             author_device_id: DeviceId::try_from_bytes([8; 16]).expect("non-zero"),
             created_at: 1,
+            fs_attrs: None,
         }
     }
 

@@ -61,6 +61,7 @@ fn the_second_reader_of_a_commit_sees_only_zeros_in_its_first_buffer() {
     let reads = Arc::new(AtomicUsize::new(0));
     let changes = vec![
         Change::PutFile {
+            fs_attrs: None,
             path: path("a"),
             class: ObjectClass::Ordinary,
             source: Box::new(Scribbler {
@@ -69,6 +70,7 @@ fn the_second_reader_of_a_commit_sees_only_zeros_in_its_first_buffer() {
             }),
         },
         Change::PutFile {
+            fs_attrs: None,
             path: path("b"),
             class: ObjectClass::Ordinary,
             source: Box::new(Observer {

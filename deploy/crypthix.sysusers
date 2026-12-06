@@ -1,0 +1,4 @@
+# The one system user of the daemon (OQ-7). It owns the store and the config, has no login and
+# no home but the state folder.
+g crypthix -
+u crypthix - "CryptHix daemon" /var/lib/crypthix -

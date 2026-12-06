@@ -316,6 +316,27 @@ jobs:
       contents: read
     uses: ./.github/workflows/kernel-test.yml
 
+  vscode:
+    name: VS Code extension
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # The same three steps as `cargo xtask ci vscode`; the Rust toolchain is not needed here.
+      - run: npm ci --ignore-scripts
+        working-directory: extensions/vscode
+      - run: npx tsc --noEmit -p .
+        working-directory: extensions/vscode
+      - run: npm test
+        working-directory: extensions/vscode
+
   ci-ok:
     name: CI OK
     if: always()
@@ -331,6 +352,7 @@ jobs:
       - windows-clippy
       - windows-test
       - kernel-test
+      - vscode
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

@@ -1,0 +1,221 @@
+//! The helper as a program, as the user that runs the test: it starts, makes a private socket,
+//! answers the daemon, refuses a second copy, and never reaches a real mount (every request
+//! here fails its checks first, so nothing is mounted on this machine).
+#![cfg(target_os = "linux")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::assert_is_empty,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "tests"
+)]
+
+use std::fs::{self, File};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crypthix_fs::helper_client::{ClientError, request_mount, request_unmount};
+use crypthix_fs::helper_proto::Status;
+
+fn me() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    // A socket path is limited to about 107 bytes.
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("h-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(store: &Path, socket: &Path) -> Running {
+    let child = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
+        .args([
+            "--store",
+            store.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < until, "the helper made no socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Running(child)
+}
+
+#[test]
+fn the_helper_serves_only_its_socket_refuses_what_is_not_the_users_and_runs_once() {
+    let root = scratch("start");
+    let store = root.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let human = me() + 1;
+    fs::create_dir(store.join(human.to_string())).unwrap();
+    fs::set_permissions(
+        store.join(human.to_string()),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let socket = root.join("h.sock");
+    let helper = start(&store, &socket);
+    let meta = fs::metadata(&socket).unwrap();
+    assert_eq!(meta.mode() & 0o7777, 0o600);
+    assert_eq!(meta.uid(), me());
+    // A mount point the human does not own (it belongs to this user) is refused, with the reason;
+    // the daemon here is this user, which owns the store.
+    let point = root.join("vault");
+    fs::create_dir(&point).unwrap();
+    let path = point.to_str().unwrap().as_bytes();
+    let refused = request_mount(&socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::BadMountpoint)),
+        "{refused:?}"
+    );
+    // A user with no folder.
+    let refused = request_mount(&socket, human + 1, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::NoVault)),
+        "{refused:?}"
+    );
+    // Nothing of the helper's is mounted there.
+    let refused = request_unmount(&socket, human, 100, path).unwrap_err();
+    assert!(
+        matches!(refused, ClientError::Refused(Status::NotMounted)),
+        "{refused:?}"
+    );
+    // A second helper on the same socket refuses to start and leaves the first alone.
+    let second = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
+        .args([
+            "--store",
+            store.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already listening"));
+    assert!(UnixStream::connect(&socket).is_ok());
+    drop(helper);
+    // Bad arguments.
+    for args in [
+        &["--store"][..],
+        &["--bogus", "x"],
+        &[],
+        &["--store", "/nonexistent", "--socket", "/tmp/x"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+    }
+    // A store with a mode that lets others in is no store.
+    let loose = root.join("loose");
+    fs::create_dir(&loose).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
+        .args([
+            "--store",
+            loose.to_str().unwrap(),
+            "--socket",
+            root.join("l.sock").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let _ = File::open(&socket);
+}
+
+/// Starts the helper and expects it to stop at once, refusing; returns what it said.
+fn refused_start(store: &Path, socket: &Path) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crypthix-helper"))
+        .args([
+            "--store",
+            store.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the helper started with its socket at {}", socket.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+    said
+}
+
+#[test]
+fn the_socket_goes_only_in_a_folder_that_nobody_else_can_change() {
+    let root = scratch("folder");
+    let store = root.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    // A folder others can write: they could put a link where the socket is and have the helper
+    // change the owner of what it points to.
+    for mode in [0o777, 0o1777, 0o770, 0o757] {
+        let open = root.join(format!("open{mode:o}"));
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(mode)).unwrap();
+        let said = refused_start(&store, &open.join("h.sock"));
+        assert!(said.contains("socket's folder"), "{mode:o}: {said}");
+        assert!(!open.join("h.sock").exists());
+    }
+    // A folder above it that others can write is as bad.
+    let above = root.join("above");
+    fs::create_dir(&above).unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o777)).unwrap();
+    let inner = above.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).unwrap();
+    let said = refused_start(&store, &inner.join("h.sock"));
+    assert!(said.contains("socket's folder"), "{said}");
+    // A link on the way.
+    let real = root.join("real");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = root.join("link");
+    symlink(&real, &link).unwrap();
+    let said = refused_start(&store, &link.join("h.sock"));
+    assert!(said.contains("socket's folder"), "{said}");
+    assert!(!real.join("h.sock").exists());
+    // A relative path, or one that climbs.
+    let said = refused_start(&store, Path::new("h.sock"));
+    assert!(said.contains("socket"), "{said}");
+    let said = refused_start(&store, &real.join("../real/h.sock"));
+    assert!(said.contains("socket"), "{said}");
+}

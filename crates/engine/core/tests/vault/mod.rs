@@ -52,6 +52,7 @@ pub(crate) fn path(text: &str) -> IndexPath {
 
 pub(crate) fn put<'a>(text: &str, class: ObjectClass, bytes: &'a [u8]) -> Change<'a> {
     Change::PutFile {
+        fs_attrs: None,
         path: path(text),
         class,
         source: Box::new(Cursor::new(bytes)),
@@ -60,6 +61,7 @@ pub(crate) fn put<'a>(text: &str, class: ObjectClass, bytes: &'a [u8]) -> Change
 
 pub(crate) fn put_owned(text: &str, class: ObjectClass, bytes: Vec<u8>) -> Change<'static> {
     Change::PutFile {
+        fs_attrs: None,
         path: path(text),
         class,
         source: Box::new(Cursor::new(bytes)),
@@ -172,6 +174,7 @@ impl TestVault {
             min_format_version: 0,
             features: Features::EMPTY,
             now,
+            log: None,
         };
         let params = RotateParams {
             commit: &commit,
@@ -210,6 +213,7 @@ impl TestVault {
             min_format_version: 0,
             features: Features::EMPTY,
             now: 1_700_000_000,
+            log: None,
         };
         Writer::new(backend, &self.ring, &self.gear, self.limits)
             .synthetic_first_root(&params, objects, per_pack)
@@ -296,6 +300,7 @@ impl TestVault {
                     device_id,
                     cert_hash: hash(9),
                     status: DeviceStatus::Active,
+                    revoked_at: None,
                 }],
             },
             gear: GearTable::derive(&KdfKey::from_bytes([7; 32]).expect("non-zero"), &vault_id)
@@ -328,6 +333,7 @@ impl TestVault {
             gc_candidates: None,
             device_names: Vec::new(),
             superseded_share_sets: Vec::new(),
+            log_head: None,
         }
     }
 
@@ -386,6 +392,7 @@ impl TestVault {
             min_format_version: 0,
             features: Features::EMPTY,
             now: 1_700_000_000,
+            log: None,
         };
         Writer::new(backend, &self.ring, &self.gear, self.limits)
             .commit_with_candidates(base, changes, &params, entries)
@@ -421,8 +428,88 @@ impl TestVault {
             min_format_version: 0,
             features: Features::EMPTY,
             now: 1_700_000_000,
+            log: None,
         };
         Writer::new(backend, &self.ring, &self.gear, self.limits).commit(base, changes, &params)
+    }
+
+    /// A commit of a vault whose config sets `features`, with `log` to append to.
+    pub(crate) fn commit_logged(
+        &self,
+        backend: &dyn Backend,
+        base: Base<'_>,
+        changes: Vec<Change<'_>>,
+        features: Features,
+        log: Option<&dyn crypthix_core::write::CommitLog>,
+    ) -> Result<CommitOutcome, WriteError> {
+        let mut config = self.config;
+        config.features = features;
+        let config = VerifiedConfig::from_verified(config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let active = ActiveEpoch::from_verified(self.epoch, self.epoch_hash, &self.kek);
+        let extras = match base {
+            Base::After(root) => RootExtras::of(root),
+            Base::Empty => Self::extras(),
+        };
+        let params = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras,
+            min_format_version: 0,
+            features,
+            now: 1_700_000_000,
+            log,
+        };
+        Writer::new(backend, &self.ring, &self.gear, self.limits).commit(base, changes, &params)
+    }
+
+    /// A rotation of a vault whose config sets `features`, with `log` to append to.
+    pub(crate) fn rotate_logged(
+        &self,
+        backend: &dyn Backend,
+        base: &OpenedRoot,
+        epoch: u32,
+        byte: u8,
+        features: Features,
+        log: Option<&dyn crypthix_core::write::CommitLog>,
+    ) -> Result<CommitOutcome, WriteError> {
+        let kek = KdfKey::from_bytes([byte; 32]).expect("non-zero");
+        let active =
+            ActiveEpoch::from_verified(Epoch::try_new(epoch).expect("non-zero"), hash(byte), &kek);
+        let mut config = self.config;
+        config.features = features;
+        let config = VerifiedConfig::from_verified(config);
+        let set = VerifiedDeviceSet::from_verified(self.set.clone());
+        let commit = CommitParams {
+            inputs: RootInputs {
+                config: &config,
+                device_set: &set,
+                certificates: &self.certificates,
+                active_epoch: &active,
+            },
+            signer: &self.signer,
+            device_id: self.device_id,
+            other_signers: &[],
+            extras: RootExtras::of(base),
+            min_format_version: 0,
+            features,
+            now: 1_700_000_100,
+            log,
+        };
+        let params = RotateParams {
+            commit: &commit,
+            replaced_at: &[],
+            needed: &[],
+            policy: crypthix_core::root::RotationPolicy::default(),
+        };
+        Writer::new(backend, &self.ring, &self.gear, self.limits).rotate(base, &params)
     }
 
     pub(crate) fn open_root(&self, file: &[u8], last: &LastAccepted) -> OpenedRoot {

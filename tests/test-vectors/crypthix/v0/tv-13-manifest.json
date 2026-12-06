@@ -30,6 +30,15 @@
       ],
       "description": "unknown non-critical keys and the reserved keys of later phases are ignored, not rewritten"
     },
+    "FsAttrs": {
+      "cites": [
+        "FS-65",
+        "FS-20",
+        "FS-09",
+        "T-83"
+      ],
+      "description": "fs_attrs is the map {-1: mode, -2: mtime_ns}: both keys, a mode of at most 0o7777, no critical key besides them"
+    },
     "Cbor": {
       "cites": [
         "FS-65",
@@ -637,12 +646,12 @@
         },
         {
           "tcId": 24,
-          "comment": "the reserved keys 1 and 4096 are not read in Phase 1",
+          "comment": "the reserved key 4096 is not read in Phase 1",
           "flags": [
             "UnknownKeys"
           ],
           "inputs": {
-            "body": "af01a0191000815820070707070707070707070707070707070707070707070707070707070707070720509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+            "body": "ae191000815820070707070707070707070707070707070707070707070707070707070707070720509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
           },
           "expect": "Ok",
           "objectVersion": "1",
@@ -651,6 +660,218 @@
         },
         {
           "tcId": 25,
+          "comment": "a file with mode 0640 and a time in nanoseconds",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a2201901a0211b18d75ba0e28c1a1420509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Ok",
+          "objectVersion": "1",
+          "chunkCount": 4,
+          "reencodes": 1,
+          "fsMode": 416,
+          "fsMtimeNs": 1790000123456789012
+        },
+        {
+          "tcId": 26,
+          "comment": "mode 0 and time 0",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a22000210020509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Ok",
+          "objectVersion": "1",
+          "chunkCount": 4,
+          "reencodes": 1,
+          "fsMode": 0,
+          "fsMtimeNs": 0
+        },
+        {
+          "tcId": 27,
+          "comment": "the largest mode, with the set-user-ID, set-group-ID and sticky bits",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a220190fff210120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Ok",
+          "objectVersion": "1",
+          "chunkCount": 4,
+          "reencodes": 1,
+          "fsMode": 4095,
+          "fsMtimeNs": 1
+        },
+        {
+          "tcId": 28,
+          "comment": "the largest time of a signed 64-bit count",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a2201901ed211b7fffffffffffffff20509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Ok",
+          "objectVersion": "1",
+          "chunkCount": 4,
+          "reencodes": 1,
+          "fsMode": 493,
+          "fsMtimeNs": 9223372036854775807
+        },
+        {
+          "tcId": 29,
+          "comment": "an unknown non-critical key inside fs_attrs is ignored",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a3050120190180210920509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Ok",
+          "objectVersion": "1",
+          "chunkCount": 4,
+          "reencodes": 0,
+          "fsMode": 384,
+          "fsMtimeNs": 9
+        },
+        {
+          "tcId": 30,
+          "comment": "a mode above 0o7777",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a220191000210120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 31,
+          "comment": "a mode that does not fit 16 bits",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a2201b0000010000000000210120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 32,
+          "comment": "an empty map",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a020509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 33,
+          "comment": "the time missing",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a12019018020509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 34,
+          "comment": "the mode missing",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a1210120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 35,
+          "comment": "the mode a byte string",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a2204106210120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 36,
+          "comment": "the time a byte string",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a22019018021410120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 37,
+          "comment": "fs_attrs an integer",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae0119018020509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 38,
+          "comment": "fs_attrs a byte string",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae0142010220509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "Schema"
+        },
+        {
+          "tcId": 39,
+          "comment": "an unknown critical key inside fs_attrs (a place for extended attributes, which are not stored)",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a3201901802101228020509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "UnknownCritical"
+        },
+        {
+          "tcId": 40,
+          "comment": "the two keys out of order",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a221012019018020509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "NonCanonical"
+        },
+        {
+          "tcId": 41,
+          "comment": "a mode not in its shortest form",
+          "flags": [
+            "FsAttrs"
+          ],
+          "inputs": {
+            "body": "ae01a2201805210120509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
+          },
+          "expect": "NonCanonical"
+        },
+        {
+          "tcId": 42,
           "comment": "keys out of order",
           "flags": [
             "Cbor"
@@ -661,7 +882,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 26,
+          "tcId": 43,
           "comment": "a key twice",
           "flags": [
             "Cbor"
@@ -672,7 +893,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 27,
+          "tcId": 44,
           "comment": "a non-minimal version number",
           "flags": [
             "Cbor"
@@ -683,7 +904,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 28,
+          "tcId": 45,
           "comment": "an indefinite-length chunk list",
           "flags": [
             "Cbor"
@@ -694,7 +915,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 29,
+          "tcId": 46,
           "comment": "an unknown critical key",
           "flags": [
             "Schema"
@@ -705,7 +926,7 @@
           "expect": "UnknownCritical"
         },
         {
-          "tcId": 30,
+          "tcId": 47,
           "comment": "a missing key",
           "flags": [
             "Schema"
@@ -716,7 +937,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 31,
+          "tcId": 48,
           "comment": "a vault ID of 15 bytes",
           "flags": [
             "Schema"
@@ -727,7 +948,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 32,
+          "tcId": 49,
           "comment": "an object ID that is not a byte string",
           "flags": [
             "Schema"
@@ -738,7 +959,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 33,
+          "tcId": 50,
           "comment": "a class of 2",
           "flags": [
             "Schema"
@@ -749,7 +970,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 34,
+          "tcId": 51,
           "comment": "a null plaintext MAC",
           "flags": [
             "Schema"
@@ -760,7 +981,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 35,
+          "tcId": 52,
           "comment": "a previous hash of 31 bytes",
           "flags": [
             "Schema"
@@ -771,7 +992,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 36,
+          "tcId": 53,
           "comment": "a chunk count that does not fit 32 bits",
           "flags": [
             "Schema"
@@ -782,7 +1003,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 37,
+          "tcId": 54,
           "comment": "a chunk of three items",
           "flags": [
             "Schema"
@@ -793,7 +1014,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 38,
+          "tcId": 55,
           "comment": "a chunk with a blob ID of 31 bytes",
           "flags": [
             "Schema"
@@ -804,7 +1025,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 39,
+          "tcId": 56,
           "comment": "a vault ID of zeros",
           "flags": [
             "ZeroValue"
@@ -815,7 +1036,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 40,
+          "tcId": 57,
           "comment": "an object ID of zeros",
           "flags": [
             "ZeroValue"
@@ -826,7 +1047,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 41,
+          "tcId": 58,
           "comment": "a version of 0",
           "flags": [
             "ZeroValue"
@@ -837,7 +1058,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 42,
+          "tcId": 59,
           "comment": "a DEK ID of zeros",
           "flags": [
             "ZeroValue"
@@ -848,7 +1069,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 43,
+          "tcId": 60,
           "comment": "a plaintext MAC of zeros",
           "flags": [
             "ZeroValue"
@@ -859,7 +1080,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 44,
+          "tcId": 61,
           "comment": "an author ID of zeros",
           "flags": [
             "ZeroValue"
@@ -870,7 +1091,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 45,
+          "tcId": 62,
           "comment": "a Merkle root of zeros",
           "flags": [
             "ZeroValue"
@@ -881,7 +1102,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 46,
+          "tcId": 63,
           "comment": "a chunk with a blob ID of zeros",
           "flags": [
             "ZeroValue"
@@ -892,7 +1113,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 47,
+          "tcId": 64,
           "comment": "a chunk with a ct_hash of zeros",
           "flags": [
             "ZeroValue"
@@ -903,7 +1124,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 48,
+          "tcId": 65,
           "comment": "a previous hash of zeros",
           "flags": [
             "ZeroValue"
@@ -914,7 +1135,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 49,
+          "tcId": 66,
           "comment": "version 1 with a previous hash",
           "flags": [
             "ChainFields"
@@ -925,7 +1146,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 50,
+          "tcId": 67,
           "comment": "version 2 with no previous hash",
           "flags": [
             "ChainFields"
@@ -936,7 +1157,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 51,
+          "tcId": 68,
           "comment": "a chunk count of 3 for 4 chunks",
           "flags": [
             "ChunkList"
@@ -947,7 +1168,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 52,
+          "tcId": 69,
           "comment": "a chunk count of 5 for 4 chunks",
           "flags": [
             "ChunkList"
@@ -958,7 +1179,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 53,
+          "tcId": 70,
           "comment": "a chunk count of 0 for 4 chunks",
           "flags": [
             "ChunkList"
@@ -969,7 +1190,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 54,
+          "tcId": 71,
           "comment": "a plaintext length one too long",
           "flags": [
             "ChunkList"
@@ -980,7 +1201,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 55,
+          "tcId": 72,
           "comment": "a plaintext length one too short",
           "flags": [
             "ChunkList"
@@ -991,7 +1212,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 56,
+          "tcId": 73,
           "comment": "a plaintext length of 0 for 4 chunks",
           "flags": [
             "ChunkList"
@@ -1002,7 +1223,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 57,
+          "tcId": 74,
           "comment": "a chunk length of 2^32, which the tree cannot commit to",
           "flags": [
             "ChunkLenLimit"
@@ -1013,7 +1234,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 58,
+          "tcId": 75,
           "comment": "two chunk lengths of 2^63 whose sum wraps to the plaintext length",
           "flags": [
             "ChunkLenLimit"
@@ -1024,7 +1245,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 59,
+          "tcId": 76,
           "comment": "a chunk length of 2^32 − 1, the most the tree commits to",
           "flags": [
             "ChunkLenLimit"
@@ -1038,7 +1259,7 @@
           "reencodes": 1
         },
         {
-          "tcId": 60,
+          "tcId": 77,
           "comment": "a root that differs in one bit",
           "flags": [
             "Merkle"
@@ -1049,7 +1270,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 61,
+          "tcId": 78,
           "comment": "a chunk dropped from the middle, count and length fixed",
           "flags": [
             "Merkle"
@@ -1060,7 +1281,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 62,
+          "tcId": 79,
           "comment": "the final chunk missing, count and length fixed",
           "flags": [
             "Merkle"
@@ -1071,7 +1292,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 63,
+          "tcId": 80,
           "comment": "a chunk duplicated, count and length fixed",
           "flags": [
             "Merkle"
@@ -1082,7 +1303,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 64,
+          "tcId": 81,
           "comment": "two chunks reordered",
           "flags": [
             "Merkle"
@@ -1093,7 +1314,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 65,
+          "tcId": 82,
           "comment": "a chunk dropped, nothing else changed",
           "flags": [
             "ChunkList"
@@ -1104,7 +1325,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 66,
+          "tcId": 83,
           "comment": "a chunk length changed, sum fixed",
           "flags": [
             "Merkle"
@@ -1115,7 +1336,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 67,
+          "tcId": 84,
           "comment": "a ct_hash changed",
           "flags": [
             "Merkle"
@@ -1126,7 +1347,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 68,
+          "tcId": 85,
           "comment": "the tree root without the count wrapped around it",
           "flags": [
             "Merkle"
@@ -1137,7 +1358,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 69,
+          "tcId": 86,
           "comment": "a root that commits to a count of 5",
           "flags": [
             "Merkle"
@@ -1148,7 +1369,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 70,
+          "tcId": 87,
           "comment": "leaves that do not commit to their position",
           "flags": [
             "Merkle"
@@ -1159,7 +1380,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 71,
+          "tcId": 88,
           "comment": "leaves hashed with the node prefix",
           "flags": [
             "Merkle"
@@ -1170,7 +1391,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 72,
+          "tcId": 89,
           "comment": "three chunks with the odd leaf repeated",
           "flags": [
             "Merkle"
@@ -1181,7 +1402,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 73,
+          "tcId": 90,
           "comment": "a single chunk whose root is its bare leaf hash",
           "flags": [
             "Merkle"
@@ -1192,7 +1413,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 74,
+          "tcId": 91,
           "comment": "an empty object with another root",
           "flags": [
             "Merkle"
@@ -1203,7 +1424,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 75,
+          "tcId": 92,
           "comment": "a broken chain, count and root together: the chain first",
           "flags": [
             "Order"
@@ -1214,7 +1435,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 76,
+          "tcId": 93,
           "comment": "a wrong count and root together: the count first",
           "flags": [
             "Order"
@@ -1230,7 +1451,7 @@
       "type": "ChainCheck",
       "tests": [
         {
-          "tcId": 77,
+          "tcId": 94,
           "comment": "the first version, nothing before it",
           "flags": [
             "Chain"
@@ -1243,7 +1464,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 78,
+          "tcId": 95,
           "comment": "version 2 on version 1 with its hash",
           "flags": [
             "Chain"
@@ -1256,7 +1477,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 79,
+          "tcId": 96,
           "comment": "the largest version on the one before",
           "flags": [
             "Chain"
@@ -1269,7 +1490,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 80,
+          "tcId": 97,
           "comment": "version 1 with a version before it",
           "flags": [
             "Chain"
@@ -1282,7 +1503,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 81,
+          "tcId": 98,
           "comment": "a gap: version 3 on version 1",
           "flags": [
             "Chain"
@@ -1295,7 +1516,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 82,
+          "tcId": 99,
           "comment": "a repeat: version 2 on version 2",
           "flags": [
             "Chain"
@@ -1308,7 +1529,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 83,
+          "tcId": 100,
           "comment": "a step back: version 2 on version 3",
           "flags": [
             "Chain"
@@ -1321,7 +1542,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 84,
+          "tcId": 101,
           "comment": "version 2 on version 1 with another hash",
           "flags": [
             "Chain"
@@ -1334,7 +1555,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 85,
+          "tcId": 102,
           "comment": "version 2 with nothing before it",
           "flags": [
             "Chain"
@@ -1347,7 +1568,7 @@
           "expect": "Rollback"
         },
         {
-          "tcId": 86,
+          "tcId": 103,
           "comment": "the largest version on itself",
           "flags": [
             "Chain"
@@ -1365,7 +1586,7 @@
       "type": "ManifestSeal",
       "tests": [
         {
-          "tcId": 87,
+          "tcId": 104,
           "comment": "a first version of four chunks",
           "flags": [
             "Seal"
@@ -1391,7 +1612,7 @@
           "sealed": "5247c4523173884c1d7cd5242bdf07cb746c70149431bc21ff8b209d9757a8446b0908d7074e6d2f18207f254727742dfb54ca5f99f7f9db0eca17cfa65606e2d96b15549a02b4c7cc17dc4dbc848166a4b4e705d69447f5244ae9ae9d893865663f272b4d0a60d33a12242fed7fbe5ad1f04e979077678fc5158d68e780b98f43ac0c0714064da58ff700e3a7bd6a843542ffb55ed00eddbc0d46dd724454fc2135110923f464d75c31eba0547abf79318da2b91ee5171c50877cd3171de9064b349e3af78fbb6ce3657cdb84adb0cefdd9bc72795ffdeed01f7f44310ae60b09ab59457c685909c66d004af12cdccbd63ecf5018a0a726e50225819d318a29560c64294f81438117f5a92f56aa4bfd96cd82b221f1e2e815b357e840e990b1e5c73397792772f30bf828451d06b7f29691c5d8dadbf4b029cd39658931f9f81cb46c095ffcc5a2e18db4831c8dcc62a240b053d6e5b1d450fbd766e117e214cbcad30bad87027e9eb96072a468d0c96debfe24dfdf9f43f2c37bbc06f88c28212b0a2f75cd7b8380cddd8e2307aff8d90daf6d9338c8a59a111678fdcd80f5399d453411d209e0c925b4d11afe51a32933c664778dd6862aeb852f49426662ad64529735bfc579c086f44ec5bc3b6057a840a08f96b2e2bfe731686a1c4989bc97cbc4b0831c13d51c4ca46255f86371481bc7f3a5cea42f5f8b0abb7ff548da7f0e9fefd9d40a184ed73ef8bf56752d8b0afea5b767e62c57bca0281cc146d0e1cd4d65e475a09c2e53d21b213d2c8416c6b8696ed2991910c67aaba6299c385a3a34885f0322c36459c86e0f53ada4d5aa0db08f1a58d59d5205dce5e7883934a3df9dbcfcb4defd3a6d015ae3eb4adec9b4177514758feb2211d1a15f22a5fe0a9a187d2cffc4f21a46f6"
         },
         {
-          "tcId": 88,
+          "tcId": 105,
           "comment": "a second version of the secret class",
           "flags": [
             "Seal"
@@ -1417,7 +1638,7 @@
           "sealed": "c0995c06fcdfc6f850821bea9196a331d67b0a763ae453a3bf95abf231a5b8c772b65d833aba144271074991c7512c61111c97ac97192c32979dc2cbfef7881569582cd132637da5e9d332e7584e531bc328bce78fae44718a651ac7e3354e2ca95c0b24358a19d536d1d48378f5879207dd6d55cd4e5a7c833461d6a4384c08a2be641a017e4ff81549da94322638009df6ec450b1c38ef67a2496a4419b3a0725cd04ec3e3eafc1767fbc919dc197a4c3818843f2265dfb3a549975d8f8f5a44c6b6016f7b985245d820ca4d78d7c336aa21ebeafb499cea68d5599de3f057cffb127dfa49722bf2e77bbfe7fda7012bcdb73f343908aafcec6fc9bdca8173ddc541fdf01fea5eb9f04de9c1994291eb64286c8c2f04a2c6996f49437ef8605b3d7435f7bf24429dd26789fad92615b703fd867b14f0b8841781ae416fc948f830a104306545c3c3edd9ea7225fd001b66cbd2755cdb52cb2c3ea1d2a4066b39745302bd048078162f42dad88b25b288401eacb6211c1534b75305b916515b664ea1b55cba25dab1dcf59656ddc509ac5b48b955e942d9d52a6862f566d360d15b2e3fb93d9184728a556a1c330a259e57ea51267f387f6294537209a1a3718b1fe2dbbc61899f3627872b22831026637939ebc46fccd8c2806c7f0dbd644e80099a2c531fd7e0517f4d0c511c4cb5a6dd1a76b7ef0797e73f17fbf1b0f2684df7ff00229d5d4ea57a2f25fd6e52690bb7b7ef45beafe1978707d2cbaa310629ca6aa3617d7c27f5044fae78f69074bb7e2c84a82c8c5bbaea620c569f41ed552a478b5d811a736c1fa80aeafe53c73581c263248544ddff8bbf31912a05237f72c06e1f4ee1d1ce12e69895dfca1f9ae3a4793e9acbe96d8d0116896b2b9c30fe42b105dbd1d75fd3e8435066ace7445cedf359dc8aac2073fef56a09df48994858aad61eb2696b2aa611f08b"
         },
         {
-          "tcId": 89,
+          "tcId": 106,
           "comment": "an empty object",
           "flags": [
             "Seal"
@@ -1448,7 +1669,7 @@
       "type": "ManifestOpen",
       "tests": [
         {
-          "tcId": 90,
+          "tcId": 107,
           "comment": "a manifest that opens",
           "flags": [
             "Opens"
@@ -1469,7 +1690,7 @@
           "body": "ad20509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a220123f62400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
         },
         {
-          "tcId": 91,
+          "tcId": 108,
           "comment": "a second version that opens",
           "flags": [
             "Opens"
@@ -1490,7 +1711,7 @@
           "body": "ad20509119a04552253cfbe1ccbf91cf1b83fd21507a57441157c9131a6b060da9124e8a3a2202235820f85d00e33c8c60bb2839137db4fdde916ac8693dac5c354972fbceb884906cd52400255062f7bc7696325cf78ff15cf01d61edb1261a0006d589275820507e851040a4584b55e8ba41b69b7ba3b811d39b9e6bc260c398420d79b21ed7288484582052dc548f2ffa671a513c8a2ba174aed24331d29040856421593273295d0a9c621a0001204e1a00010000582077ff5b61d4d318649cdcde65b2c839f4513a8ac2026c798a457ddc94cc51db218458208f42ece9eebd35ff0b5c911ab9828b0e39d6247d4a76d76bbd22206eb2d600ae1a000526aa1a000493e0582005d94f126c1d6ab16501ec6923d7e0864b4ec8bf77160a549b82bc7a2b3997ed845820cac3e2682cda49a73df75f2987453f28c47dab908c5ef455674e966bc68e30051a000133ec1a000111705820b5857353baae74ecfa3cabc4b56c45cdc3babe6aac1f55d6fc95516a26b4f5aa845820b2638f00c042a139de9a228ccc7e60dd72487466f9dafb9d51b3a6084eb83e6619368e1930395820d79a046f24b28b5800472910322d2050c9e81cb22862f9a3cd430c21d9c372b129042a5820448605543140674fcdae2d3996ff0aec3b8f5779691c152119ada3641ca39f8f2b50b88597a183ba02c9463d8746e8eddd1a2c1a6ab13b80"
         },
         {
-          "tcId": 92,
+          "tcId": 109,
           "comment": "read as version 2 though sealed as 1",
           "flags": [
             "Seal"
@@ -1510,7 +1731,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 93,
+          "tcId": 110,
           "comment": "read under another blob ID",
           "flags": [
             "Seal"
@@ -1530,7 +1751,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 94,
+          "tcId": 111,
           "comment": "read in another vault",
           "flags": [
             "Seal"
@@ -1550,7 +1771,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 95,
+          "tcId": 112,
           "comment": "read as another object",
           "flags": [
             "Seal"
@@ -1570,7 +1791,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 96,
+          "tcId": 113,
           "comment": "read under another DEK ID",
           "flags": [
             "Seal"
@@ -1590,7 +1811,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 97,
+          "tcId": 114,
           "comment": "read under another DEK",
           "flags": [
             "Seal"
@@ -1610,7 +1831,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 98,
+          "tcId": 115,
           "comment": "read under another DEK salt",
           "flags": [
             "Seal"
@@ -1630,7 +1851,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 99,
+          "tcId": 116,
           "comment": "a nonce byte changed",
           "flags": [
             "Seal"
@@ -1650,7 +1871,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 100,
+          "tcId": 117,
           "comment": "a commitment byte changed",
           "flags": [
             "Seal"
@@ -1670,7 +1891,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 101,
+          "tcId": 118,
           "comment": "a ciphertext byte changed",
           "flags": [
             "Seal"
@@ -1690,7 +1911,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 102,
+          "tcId": 119,
           "comment": "the last tag byte changed",
           "flags": [
             "Seal"
@@ -1710,7 +1931,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 103,
+          "tcId": 120,
           "comment": "an all-zero nonce",
           "flags": [
             "Seal"
@@ -1730,7 +1951,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 104,
+          "tcId": 121,
           "comment": "71 bytes, one short of a seal",
           "flags": [
             "Seal"
@@ -1750,7 +1971,7 @@
           "expect": "Truncated"
         },
         {
-          "tcId": 105,
+          "tcId": 122,
           "comment": "an envelope of two items",
           "flags": [
             "Envelope"
@@ -1770,7 +1991,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 106,
+          "tcId": 123,
           "comment": "an envelope of four items",
           "flags": [
             "Envelope"
@@ -1790,7 +2011,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 107,
+          "tcId": 124,
           "comment": "a signer field of 31 bytes",
           "flags": [
             "Envelope"
@@ -1810,7 +2031,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 108,
+          "tcId": 125,
           "comment": "a signature of 63 bytes",
           "flags": [
             "Envelope"
@@ -1830,7 +2051,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 109,
+          "tcId": 126,
           "comment": "a signer field of 32 zero bytes",
           "flags": [
             "Envelope"
@@ -1850,7 +2071,7 @@
           "expect": "ZeroValue"
         },
         {
-          "tcId": 110,
+          "tcId": 127,
           "comment": "a signature of 64 zero bytes under the certified key ID",
           "flags": [
             "Envelope"
@@ -1870,7 +2091,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 111,
+          "tcId": 128,
           "comment": "a body that is a map, not bytes",
           "flags": [
             "Envelope"
@@ -1890,7 +2111,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 112,
+          "tcId": 129,
           "comment": "an indefinite-length envelope",
           "flags": [
             "Envelope"
@@ -1910,7 +2131,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 113,
+          "tcId": 130,
           "comment": "a byte after the envelope",
           "flags": [
             "Envelope"
@@ -1930,7 +2151,7 @@
           "expect": "TrailingBytes"
         },
         {
-          "tcId": 114,
+          "tcId": 131,
           "comment": "signed by another device than the certified one: its key ID in the envelope",
           "flags": [
             "Signer"
@@ -1950,7 +2171,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 115,
+          "tcId": 132,
           "comment": "the certified key ID over another device's signature",
           "flags": [
             "Signer"
@@ -1970,7 +2191,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 116,
+          "tcId": 133,
           "comment": "a signature that differs in one bit",
           "flags": [
             "Signer"
@@ -1990,7 +2211,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 117,
+          "tcId": 134,
           "comment": "a body changed after it was signed",
           "flags": [
             "Signer"
@@ -2010,7 +2231,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 118,
+          "tcId": 135,
           "comment": "a manifest signature made under the root's label",
           "flags": [
             "Signer"
@@ -2030,7 +2251,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 119,
+          "tcId": 136,
           "comment": "a signature made under the context of a log entry",
           "flags": [
             "Signer"
@@ -2050,7 +2271,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 120,
+          "tcId": 137,
           "comment": "a signature made under the context of a shard file",
           "flags": [
             "Signer"
@@ -2070,7 +2291,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 121,
+          "tcId": 138,
           "comment": "a bad signature on a body that is not valid CBOR: the signature first",
           "flags": [
             "Order"
@@ -2090,7 +2311,7 @@
           "expect": "Signature"
         },
         {
-          "tcId": 122,
+          "tcId": 139,
           "comment": "a body of another vault",
           "flags": [
             "Binding"
@@ -2110,7 +2331,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 123,
+          "tcId": 140,
           "comment": "a body of another object",
           "flags": [
             "Binding"
@@ -2130,7 +2351,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 124,
+          "tcId": 141,
           "comment": "a body of another DEK ID",
           "flags": [
             "Binding"
@@ -2150,7 +2371,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 125,
+          "tcId": 142,
           "comment": "a body that says version 2 in a blob sealed as 1",
           "flags": [
             "Binding"
@@ -2170,7 +2391,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 126,
+          "tcId": 143,
           "comment": "a body whose author is not the certified device",
           "flags": [
             "Binding"
@@ -2190,7 +2411,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 127,
+          "tcId": 144,
           "comment": "a signed body with its keys out of order",
           "flags": [
             "Body"
@@ -2210,7 +2431,7 @@
           "expect": "NonCanonical"
         },
         {
-          "tcId": 128,
+          "tcId": 145,
           "comment": "a signed body with a key missing",
           "flags": [
             "Body"
@@ -2230,7 +2451,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 129,
+          "tcId": 146,
           "comment": "a signed body with a chunk count of 3",
           "flags": [
             "Body"
@@ -2250,7 +2471,7 @@
           "expect": "ChunkList"
         },
         {
-          "tcId": 130,
+          "tcId": 147,
           "comment": "a signed body with a wrong Merkle root",
           "flags": [
             "Body"
@@ -2270,7 +2491,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 131,
+          "tcId": 148,
           "comment": "a signed body of version 1 with a previous hash",
           "flags": [
             "Body"
@@ -2295,7 +2516,7 @@
       "type": "ManifestLimit",
       "tests": [
         {
-          "tcId": 132,
+          "tcId": 149,
           "comment": "212,313 chunks, the most a manifest holds",
           "flags": [
             "Limit"
@@ -2319,7 +2540,7 @@
           "sealedLen": 16773082
         },
         {
-          "tcId": 133,
+          "tcId": 150,
           "comment": "212,314 chunks, one more",
           "flags": [
             "Limit"
@@ -2344,5 +2565,5 @@
       ]
     }
   ],
-  "numberOfTests": 133
+  "numberOfTests": 150
 }

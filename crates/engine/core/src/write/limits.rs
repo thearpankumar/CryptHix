@@ -272,6 +272,7 @@ mod tests {
             chunks: Vec::new(),
             author_device_id: DeviceId::try_from_bytes(id(5)).expect("non-zero"),
             created_at: 0,
+            fs_attrs: None,
         };
         // The array head of no chunks is one byte.
         let fixed = smallest.encode().expect("encodes").len() - 1;

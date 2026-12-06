@@ -13,7 +13,9 @@ use crypthix_store::{
     state_key, unauthenticated_slot_params, write_state,
 };
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, RootSeq, SlotId, VaultId};
+use crypthix_types::id::{
+    ConfigSeq, DeviceId, DeviceSetSeq, LogEntryId, LogHead, LogSeq, RootSeq, SlotId, VaultId,
+};
 use crypthix_types::registry::Features;
 
 fn key(n: u8) -> MacKey {
@@ -330,4 +332,72 @@ fn a_damaged_state_file_gives_no_hint_and_no_panic() {
     fs.create_synced(Path::new("device/state.chx"), &junk)
         .expect("writes");
     assert_eq!(unauthenticated_slot_params(&fs), Vec::<SlotParams>::new());
+}
+
+fn log_head(seq: u64, hash: u8) -> LogHead {
+    LogHead {
+        seq: LogSeq::try_new(seq).expect("non-zero"),
+        hash: LogEntryId::try_from_bytes([hash; 32]).expect("non-zero"),
+    }
+}
+
+fn with_log(seq: u64, hash: u8, log: Option<LogHead>) -> DeviceState {
+    state(seq, hash).with_last_log(log)
+}
+
+#[test]
+fn last_log_is_key_minus_four_of_the_map_and_round_trips_under_the_mac() {
+    // Format spec 14.2: `-4 last_log {seq, hash}`, reserved for the genome log.
+    let head = log_head(7, 3);
+    let one = with_log(5, 9, Some(head));
+    assert_eq!(one.last_log, Some(head));
+    let file = one.to_file(&key(1)).expect("seals");
+    assert_eq!(DeviceState::from_file(&file, &key(1)), Ok(one.clone()));
+    // The bytes of a state without it are those of before: the key is left out, never null.
+    let without = state(5, 9).to_file(&key(1)).expect("seals");
+    assert!(file.len() > without.len());
+    assert_eq!(state(5, 9).last_log, None);
+    assert_eq!(
+        DeviceState::from_file(&without, &key(1)).map(|s| s.last_log),
+        Ok(None)
+    );
+    // The MAC covers it: any changed byte of the file is refused.
+    for at in 20..file.len() {
+        let mut bad = file.clone();
+        bad[at] ^= 1;
+        assert!(DeviceState::from_file(&bad, &key(1)).is_err(), "byte {at}");
+    }
+}
+
+#[test]
+fn an_update_never_moves_last_log_back_or_to_another_entry_or_drops_it() {
+    // FS-85, FS-81: a head that goes backwards is `Rollback`, another hash at the same sequence
+    // number is `Fork`, and a state that forgets the head is a rollback of it.
+    let fs = fs_with_enrolment();
+    write_state(&fs, &key(1), &with_log(5, 9, Some(log_head(7, 3)))).expect("first");
+    let refused = |next: DeviceState| match write_state(&fs, &key(1), &next) {
+        Err(StateError::Format(error)) => error,
+        other => panic!("accepted or not a format error: {other:?}"),
+    };
+    assert_eq!(
+        refused(with_log(6, 10, Some(log_head(6, 3)))),
+        FormatError::Rollback
+    );
+    assert_eq!(refused(with_log(6, 10, None)), FormatError::Rollback);
+    assert_eq!(
+        refused(with_log(6, 10, Some(log_head(7, 4)))),
+        FormatError::Fork
+    );
+    // The same head and a higher one are accepted, and the old state is what stays after a
+    // refusal.
+    assert!(matches!(
+        read_state(&fs, &key(1), true),
+        Ok(StateRead::Known(s)) if s == with_log(5, 9, Some(log_head(7, 3)))
+    ));
+    write_state(&fs, &key(1), &with_log(6, 10, Some(log_head(7, 3)))).expect("same head");
+    write_state(&fs, &key(1), &with_log(7, 11, Some(log_head(9, 8)))).expect("a higher head");
+    // A state that never had a log may start one.
+    let fresh = fs_with_enrolment();
+    write_state(&fresh, &key(1), &state(5, 9)).expect("no log");
+    write_state(&fresh, &key(1), &with_log(6, 10, Some(log_head(1, 1)))).expect("the first head");
 }

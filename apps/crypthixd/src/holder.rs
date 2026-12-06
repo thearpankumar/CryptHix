@@ -1,0 +1,2533 @@
+//! The key-holder process (M-29, T-74).
+//!
+//! It is the only process that holds a key. It never reads a caller's bytes: its input is the
+//! fixed binary messages of [`crypthix_api::internal`], from a front process that parsed and
+//! admitted the caller, and descriptors the front checked; and, for a mounted vault, the fixed
+//! binary messages of [`crypthix_api::vault_channel`] from the mount process, which parses the
+//! kernel's file-system protocol (this process has no code path that does). It holds no
+//! capability, never forks (so no key can reach a child without `exec`), and exits when its
+//! control channel closes, so keys do not outlive the daemon.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crypthix_api::admin_channel::AdminAsk;
+use crypthix_api::admin_channel::Answer;
+use crypthix_api::fds::{recv_frame, send_frame};
+use crypthix_api::frame::FrameError;
+use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
+use crypthix_api::presence::{PolkitSubject, PresenceGate};
+use crypthix_api::request::{ErrorCode, Field, Request};
+use crypthix_core::blob::ObjectClass;
+use crypthix_core::index::IndexPath;
+use crypthix_crypto::key::Passphrase;
+use crypthix_crypto::secure_mem;
+use crypthix_crypto::wipe::{wipe, wipe_string};
+use crypthix_keys::Credential;
+use crypthix_log::TaintSet;
+use crypthix_types::id::VaultId;
+use crypthix_vault::error::VaultError;
+use crypthix_vault::held::{HeldVault, PutJob, Rotated, Summary};
+use crypthix_vault::session::parse_hex16;
+
+use crate::layout::{LayoutError, StoreRoot};
+use crypthix_fs::vault_backend::SharedVault;
+
+use crate::approve::{self, Decider, Offer, Who};
+use crate::holder_admin::{self, AdminLink, VaultLedger};
+use crate::mount::{self, Mounted, Mounter};
+use crate::startup;
+
+/// The most puts one commit takes (the memory of a commit grows with its files).
+pub const MAX_GROUP: usize = 64;
+
+/// How long an open waits for the vault's writer lock.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The newest entries of the genome log that an answer lists (a line is about 130 bytes and an
+/// answer string holds 4,096); the whole chain is checked whatever this is.
+const LOG_LINES: usize = 20;
+
+/// What the front sends on the control channel with a session's socket.
+pub const SESSION_MARKER: &[u8] = b"s";
+/// What the front sends on the control channel, once, with the channel to the mount process.
+pub const MOUNT_MARKER: &[u8] = b"m";
+
+/// The longest credential, in bytes, without the line ends a script adds after it.
+pub const MAX_SECRET: usize = 1024;
+/// The most bytes read from a credential pipe, line ends included.
+const MAX_READ: usize = 4096;
+
+enum Cmd {
+    Put {
+        path: String,
+        job: PutJob,
+        reply: Sender<HolderReply>,
+    },
+    Get {
+        path: String,
+        sink: File,
+        reply: Sender<HolderReply>,
+    },
+    Verify(Sender<HolderReply>),
+    // An answer to a prompt: a protected action the owner thread takes, since it holds the vault
+    // that the passphrase is checked against and the log is written to (A3, A14).
+    Approve(ApproveCmd),
+    // A review of an agent's changes: presence, then a signed entry, then the taint is cleared
+    // (M-24).
+    Review(ApproveCmd),
+    // `[[agent]]` tables for the policy: presence, a signed policy change, then the file (U1, A14).
+    AgentAdd(ApproveCmd, Vec<u8>),
+    // Takes back a standing approval: a signed policy change that needs no presence (A5, A14).
+    Revoke(RevokeCmd),
+    Log(Sender<HolderReply>),
+    Rotate(Sender<HolderReply>),
+    Lock(Sender<HolderReply>),
+    // The vault itself, for the thread that serves a mount: the owner thread and that thread
+    // take turns on it through the lock.
+    Vault(Sender<SharedVault>),
+}
+
+type SharedSummary = Arc<Mutex<Option<Summary>>>;
+
+struct Handle {
+    // Tells one unlock from the next, so a stopped owner removes only its own entry.
+    id: u64,
+    tx: Sender<Cmd>,
+    summary: Arc<Mutex<Option<Summary>>>,
+}
+
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+enum Slot {
+    Unlocking,
+    Open(Handle),
+}
+
+struct Shared {
+    root: StoreRoot,
+    vaults: Mutex<HashMap<u32, Slot>>,
+    guesses: Mutex<Backoff>,
+    sessions: Mutex<HashMap<u32, usize>>,
+    // The mount process, and where the root helper listens (A1).
+    mounter: Mounter,
+    helper: PathBuf,
+    mounts: Mutex<HashMap<u32, MountSlot>>,
+    // The decider's channel for prompts and protected changes, and the check of presence (A14).
+    admin: AdminLink,
+    presence: Mutex<PresenceGate>,
+    started: Instant,
+}
+
+/// How often the owner thread hands the decider's denial summaries to the log.
+const DENIAL_EVERY: Duration = Duration::from_secs(60);
+/// How often the tainted projects an agent's writes made go to the log (M-24).
+const TAINT_EVERY: Duration = Duration::from_secs(2);
+
+/// A user's entry in the mounts table. An entry of either kind counts as mounted: a lock, a
+/// second mount and another unmount are refused while it is there.
+enum MountSlot {
+    /// A mount or an unmount at this path is under way, outside the table's lock.
+    Busy(String),
+    /// Mounted and served.
+    Ready(Mounted),
+}
+
+impl MountSlot {
+    fn path(&self) -> &str {
+        match self {
+            Self::Busy(path) => path,
+            Self::Ready(mounted) => &mounted.path,
+        }
+    }
+}
+
+/// Failed unlocks that cost nothing before the waiting starts.
+const FREE_FAILURES: u32 = 3;
+/// The longest wait after failed unlocks.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// What a user's failed unlocks cost (T-19, R-33): any process of the vault owner's user may ask
+/// to unlock, and each wrong passphrase costs one Argon2id derivation, so after
+/// [`FREE_FAILURES`] failures in a row the next try waits twice as long as the one before, up to
+/// [`MAX_BACKOFF`]. A success clears it. The count is a number, never a passphrase.
+#[derive(Default)]
+struct Backoff {
+    users: HashMap<u32, (u32, Instant)>,
+}
+
+impl Backoff {
+    /// `Ok` when `uid` may try now, else how long it must wait.
+    fn allow(&self, uid: u32, now: Instant) -> Result<(), Duration> {
+        match self.users.get(&uid) {
+            Some(&(_, until)) if until > now => Err(until - now),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records a failed unlock and returns the user's count of failures in a row.
+    fn failed(&mut self, uid: u32, now: Instant) -> u32 {
+        let entry = self.users.entry(uid).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let over = entry.0.saturating_sub(FREE_FAILURES);
+        let wait = if over == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(1_u64 << (over - 1).min(6)).min(MAX_BACKOFF)
+        };
+        entry.1 = now + wait;
+        entry.0
+    }
+
+    fn succeeded(&mut self, uid: u32) {
+        self.users.remove(&uid);
+    }
+}
+
+fn fail(code: ErrorCode, message: impl AsRef<str>) -> HolderReply {
+    HolderReply::failure(code, message.as_ref())
+}
+
+fn success(fields: Vec<(String, Field)>) -> HolderReply {
+    HolderReply {
+        ok: true,
+        code: None,
+        message: String::new(),
+        fields,
+    }
+}
+
+/// Sends a reply. One that is over a limit is replaced by a short failure: the caller always
+/// gets an answer that decodes, and nothing is written with a length that does not match.
+fn send_reply(stream: &UnixStream, reply: &HolderReply) -> std::io::Result<()> {
+    let body = reply
+        .encode()
+        .or_else(|_| fail(ErrorCode::Internal, "the reply was over a limit").encode());
+    match body {
+        Ok(body) => send_frame(stream, &body, &[]),
+        Err(_) => Err(std::io::ErrorKind::InvalidData.into()),
+    }
+}
+
+fn field(name: &str, value: Field) -> (String, Field) {
+    (name.to_owned(), value)
+}
+
+fn from_vault_error(error: &VaultError) -> HolderReply {
+    let code = match error {
+        VaultError::Usage(_) => ErrorCode::Usage,
+        VaultError::Damage(_) => ErrorCode::Damage,
+        // `Failed` and `Behind`, and any kind a later version adds, are a failure of the work.
+        _ => ErrorCode::Failed,
+    };
+    fail(code, error.to_string())
+}
+
+fn eprintln_note(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn summary_fields(summary: &Summary) -> Vec<(String, Field)> {
+    vec![
+        field("vault", Field::Str(summary.vault.clone())),
+        field("root", Field::Int(summary.root_seq)),
+        field("root_hash", Field::Str(summary.root_hash.clone())),
+        field("epoch", Field::Int(u64::from(summary.epoch))),
+        field("keyring_gen", Field::Int(u64::from(summary.keyring_gen))),
+        field("epochs", Field::Int(summary.epochs as u64)),
+        field("entries", Field::Int(summary.entries)),
+        field("keys", Field::Int(summary.keys)),
+        field("locations", Field::Int(summary.locations)),
+        field("packs", Field::Int(summary.packs)),
+    ]
+}
+
+/// The owner of one open vault: it opens it, then does what the sessions ask, one thing at a
+/// time. Puts that wait together are one commit (FS-59): the files share packs, and the commit
+/// is read back and checked whole (FS-88) as any commit is.
+fn owner_thread(
+    duty: &Duty,
+    path: &Path,
+    vault_id: VaultId,
+    credential: Secret,
+    rx: &Receiver<Cmd>,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    opened: &Sender<Result<Summary, VaultError>>,
+) {
+    let opened_vault = match HeldVault::open(path, &vault_id, &credential.credential(), LOCK_WAIT) {
+        Ok(vault) => vault,
+        Err(error) => {
+            let _ = opened.send(Err(error));
+            return;
+        }
+    };
+    drop(credential);
+    set_summary(summary, Some(opened_vault.summary()));
+    let _ = opened.send(Ok(opened_vault.summary()));
+    let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
+    tell_decider(duty, &vault);
+    let mut pending: VecDeque<Cmd> = VecDeque::new();
+    let mut flushes = Flushes::new();
+    loop {
+        flushes.when_due(duty, &vault, summary);
+        let wake = flushes.wake();
+        let next = match pending.pop_front() {
+            Some(cmd) => Ok(cmd),
+            None => rx.recv_timeout(wake),
+        };
+        let cmd = match next {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            // Every session and the map let go of this vault: the lock goes with `vault`.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // What is still counted gets one last try, and so do the projects an agent
+                // wrote in since the last flush.
+                flush_denials(duty, &vault, summary, &mut flushes.denials);
+                flush_taint(duty, &vault, summary, &mut flushes.taint);
+                set_summary(summary, None);
+                return;
+            }
+        };
+        match cmd {
+            Cmd::Put { path, job, reply } => {
+                let group = collect_group((path, job, reply), &mut pending, rx);
+                if !serve_puts(&vault, summary, group) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Get {
+                path,
+                mut sink,
+                reply,
+            } => {
+                let Some(result) = with_vault(&vault, |v| v.get_into(&path, &mut sink)) else {
+                    let _ = reply.send(unusable());
+                    return give_up(summary, &vault);
+                };
+                let _ = reply.send(match result {
+                    Ok(bytes) => success(vec![field("bytes", Field::Int(bytes))]),
+                    Err(error) => from_vault_error(&error),
+                });
+            }
+            Cmd::Verify(reply) => {
+                let Some(result) = with_vault(&vault, |v| v.verify()) else {
+                    let _ = reply.send(unusable());
+                    return give_up(summary, &vault);
+                };
+                let _ = reply.send(match result {
+                    Ok(text) => success(vec![field("summary", Field::Str(text))]),
+                    Err(error) => from_vault_error(&error),
+                });
+            }
+            Cmd::Approve(given) => {
+                if !serve_approve(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Review(given) => {
+                if !serve_review(duty, &vault, summary, given) {
+                    return give_up(summary, &vault);
+                }
+                flush_taint(duty, &vault, summary, &mut flushes.taint);
+            }
+            change @ (Cmd::Revoke(_) | Cmd::AgentAdd(..)) => {
+                if !serve_policy_change(duty, &vault, summary, change) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Log(reply) => {
+                if !serve_log(&vault, &reply) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Rotate(reply) => {
+                if !serve_rotate(&vault, summary, &reply) {
+                    return give_up(summary, &vault);
+                }
+            }
+            Cmd::Vault(reply) => {
+                let _ = reply.send(Arc::clone(&vault));
+            }
+            Cmd::Lock(reply) => {
+                flush_taint(duty, &vault, summary, &mut flushes.taint);
+                give_up(summary, &vault);
+                let _ = reply.send(success(Vec::new()));
+                return;
+            }
+        }
+    }
+}
+
+/// One commit of grouped puts, with a reply to each; false when the vault must be given up.
+fn serve_puts(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    group: Vec<(PutJob, Sender<HolderReply>)>,
+) -> bool {
+    let size = group.len() as u64;
+    let (jobs, replies): (Vec<PutJob>, Vec<Sender<HolderReply>>) = group.into_iter().unzip();
+    let Some((result, summed, behind)) = with_vault(vault, |v| {
+        let result = v.commit_group(jobs, now());
+        (result, v.summary(), v.is_behind())
+    }) else {
+        // The vault is gone or its lock was poisoned: nothing can be trusted.
+        for reply in replies {
+            let _ = reply.send(unusable());
+        }
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    for reply in replies {
+        let _ = reply.send(match &result {
+            Ok(seq) => success(vec![
+                field("root", Field::Int(*seq)),
+                field("group", Field::Int(size)),
+            ]),
+            Err(error) => from_vault_error(error),
+        });
+    }
+    !behind
+}
+
+/// A rotation, with its reply; false when the vault must be given up.
+fn serve_rotate(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    reply: &Sender<HolderReply>,
+) -> bool {
+    let Some((result, summed, behind)) = with_vault(vault, |v| {
+        let result = v.rotate(now());
+        (result, v.summary(), v.is_behind())
+    }) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(rotate_reply(&result));
+    !behind
+}
+
+/// The denial summaries of the last minutes, written to the log (A4).
+fn flush_denials(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    backlog: &mut Vec<Vec<u8>>,
+) {
+    if !holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now(), backlog) {
+        return;
+    }
+    if let Some(summed) = with_vault(vault, |v| v.summary()) {
+        set_summary(summary, Some(summed));
+    }
+}
+
+/// What the owner thread hands the log on a schedule: the denial summaries of the last minutes
+/// (A4) and the tainted projects of an agent's writes (M-24), each with what the log refused.
+struct Flushes {
+    denials: Vec<Vec<u8>>,
+    taint: Vec<Vec<u8>>,
+    denials_at: Instant,
+    taint_at: Instant,
+}
+
+impl Flushes {
+    fn new() -> Self {
+        Self {
+            denials: Vec::new(),
+            taint: Vec::new(),
+            denials_at: Instant::now() + DENIAL_EVERY,
+            taint_at: Instant::now() + TAINT_EVERY,
+        }
+    }
+
+    /// Runs what is due, whatever else arrives: a vault that is never idle must not hide denials,
+    /// and a new tainted project goes to the log within seconds, since a crash must not forget
+    /// what an agent wrote.
+    fn when_due(&mut self, duty: &Duty, vault: &SharedVault, summary: &SharedSummary) {
+        if Instant::now() >= self.taint_at {
+            flush_taint(duty, vault, summary, &mut self.taint);
+            self.taint_at = Instant::now() + TAINT_EVERY;
+        }
+        if Instant::now() >= self.denials_at {
+            flush_denials(duty, vault, summary, &mut self.denials);
+            self.denials_at = Instant::now() + DENIAL_EVERY;
+        }
+    }
+
+    /// How long until the next thing is due.
+    fn wake(&self) -> Duration {
+        self.denials_at
+            .min(self.taint_at)
+            .saturating_duration_since(Instant::now())
+    }
+}
+
+/// What the decider is told when a vault opens: the hash of the policy the log names, which it
+/// holds a policy file to before any mount can ask for it (M-7), and the projects that hold an
+/// agent's unreviewed changes, which survive a restart in the log (M-24).
+fn tell_decider(duty: &Duty, vault: &SharedVault) {
+    holder_admin::push_expected(&duty.shared.admin, duty.uid, vault);
+    let read = with_vault(vault, |v| v.latest_taint());
+    // A call that fails here means the channel to the decider is down, and then no mount can be
+    // decided at all (R-36 (1)): there is nothing to restore into.
+    holder_admin::push_taint(
+        &duty.shared.admin,
+        duty.uid,
+        taint_to_restore(read).as_ref(),
+    );
+}
+
+/// The set to restore from what reading the log said. A log that cannot be read, or a vault that
+/// is gone, says nothing about which projects an agent wrote in, so the whole vault is tainted
+/// (M-24 fails closed): the next secret read is asked about until the user reviews.
+fn taint_to_restore(read: Option<Result<Option<TaintSet>, VaultError>>) -> Option<TaintSet> {
+    match read {
+        Some(Ok(set)) => set,
+        Some(Err(_)) | None => Some(TaintSet {
+            all: true,
+            projects: Vec::new(),
+        }),
+    }
+}
+
+/// The tainted projects an agent's writes made, written to the log (M-24).
+fn flush_taint(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    backlog: &mut Vec<Vec<u8>>,
+) {
+    if !holder_admin::flush_taint(&duty.shared.admin, duty.uid, vault, now(), backlog) {
+        return;
+    }
+    if let Some(summed) = with_vault(vault, |v| v.summary()) {
+        set_summary(summary, Some(summed));
+    }
+}
+
+/// An answer to a prompt, with where its reply goes.
+struct ApproveCmd {
+    who: Who,
+    polkit: Option<PolkitSubject>,
+    credential: Option<Secret>,
+    reply: Sender<HolderReply>,
+}
+
+/// A change of the policy that a person asked for (`[[agent]]` tables or taking back an approval).
+fn serve_policy_change(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    change: Cmd,
+) -> bool {
+    match change {
+        Cmd::AgentAdd(given, section) => serve_agent_add(duty, vault, summary, given, &section),
+        Cmd::Revoke(given) => serve_revoke(duty, vault, summary, given),
+        _ => true,
+    }
+}
+
+/// Sends the reply of a protected action and keeps the vault's summary current; false when the
+/// vault is gone or fell behind its device state and must be given up.
+fn finish_protected(
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    reply: &Sender<HolderReply>,
+    answer: HolderReply,
+) -> bool {
+    let Some((summed, behind)) = with_vault(vault, |v| (v.summary(), v.is_behind())) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    set_summary(summary, Some(summed));
+    let _ = reply.send(answer);
+    !behind
+}
+
+/// A revocation of a standing approval, with where its reply goes.
+struct RevokeCmd {
+    who: Who,
+    rule: u32,
+    policy: [u8; 32],
+    reply: Sender<HolderReply>,
+}
+
+/// Takes the answer and replies; false when the vault must be given up.
+fn serve_approve(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    // No lock of the vault is held while the answer is taken: the check of presence, the
+    // decider and the log each take it for their own step, so a polkit dialog that nobody
+    // answers stops no mount and no other request that needs the vault (A14).
+    let answer = approve_answer(duty, vault, &who, polkit, credential.as_ref());
+    drop(credential);
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// Takes a review of an agent's changes and replies; false when the vault must be given up.
+fn serve_review(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = {
+        let check = passphrase_check(vault, credential.as_ref());
+        let offer = Offer::proof(polkit, &check);
+        match approve::review(
+            &duty.shared.admin,
+            &mut ledger,
+            &duty.shared.presence,
+            &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+            &who,
+            &offer,
+        ) {
+            Ok(()) => success(Vec::new()),
+            Err(failure) => fail(failure.code, failure.message),
+        }
+    };
+    drop(credential);
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// Takes `[[agent]]` tables for the policy and replies; false when the vault must be given up.
+fn serve_agent_add(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: ApproveCmd,
+    section: &[u8],
+) -> bool {
+    let ApproveCmd {
+        who,
+        polkit,
+        credential,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = {
+        let check = passphrase_check(vault, credential.as_ref());
+        let offer = Offer::proof(polkit, &check);
+        match approve::add_agent_tables(
+            &duty.shared.admin,
+            &mut ledger,
+            &duty.shared.presence,
+            &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+            &who,
+            &offer,
+            section,
+        ) {
+            Ok(()) => success(Vec::new()),
+            Err(failure) => fail(failure.code, failure.message),
+        }
+    };
+    drop(credential);
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// Takes back a standing approval and replies; false when the vault must be given up.
+fn serve_revoke(
+    duty: &Duty,
+    vault: &SharedVault,
+    summary: &Arc<Mutex<Option<Summary>>>,
+    given: RevokeCmd,
+) -> bool {
+    let RevokeCmd {
+        who,
+        rule,
+        policy,
+        reply,
+    } = given;
+    let mut ledger = VaultLedger { vault, now: now() };
+    let answer = match approve::revoke_standing_rule(
+        &duty.shared.admin,
+        &mut ledger,
+        &duty.shared.presence,
+        &who,
+        rule,
+        policy,
+    ) {
+        Ok(()) => success(Vec::new()),
+        Err(failure) => fail(failure.code, failure.message),
+    };
+    finish_protected(vault, summary, &reply, answer)
+}
+
+/// What an owner thread needs to know about its place: whose vault it holds and the process's
+/// shared state.
+struct Duty {
+    shared: Arc<Shared>,
+    uid: u32,
+}
+
+/// The check of a passphrase against the vault, run only when the user may try.
+fn passphrase_check<'a>(
+    vault: &'a SharedVault,
+    credential: Option<&'a Secret>,
+) -> impl Fn() -> bool + 'a {
+    move || {
+        credential.is_some_and(|secret| {
+            with_vault(vault, |v| v.confirm(&secret.credential()).is_ok()).unwrap_or(false)
+        })
+    }
+}
+
+/// Takes one answer to a prompt for the vault (A3, A14).
+///
+/// A passphrase is checked by the unlock path under the vault's lock, which costs one key
+/// derivation (about a second) and is gated by the limiter; polkit runs with no lock at all.
+fn approve_answer(
+    duty: &Duty,
+    vault: &SharedVault,
+    who: &Who,
+    polkit: Option<PolkitSubject>,
+    credential: Option<&Secret>,
+) -> HolderReply {
+    let mut ledger = VaultLedger { vault, now: now() };
+    let check = passphrase_check(vault, credential);
+    let offer = if who.answer == crypthix_api::admin_channel::Answer::Always {
+        Offer::proof(polkit, &check)
+    } else {
+        Offer::Nothing
+    };
+    match approve::approve(
+        &duty.shared.admin,
+        &mut ledger,
+        &duty.shared.presence,
+        &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+        who,
+        &offer,
+    ) {
+        Ok(()) => success(Vec::new()),
+        Err(failure) => fail(failure.code, failure.message),
+    }
+}
+
+/// Runs `f` on the vault; `None` when it was given up already or a panic of another thread (the
+/// one that serves a mount) poisoned its lock. Poison is a bug and is never reached into: the
+/// caller gives the vault up.
+fn with_vault<T>(vault: &SharedVault, f: impl FnOnce(&mut HeldVault) -> T) -> Option<T> {
+    let mut guard = vault.lock().ok()?;
+    guard.as_mut().map(f)
+}
+
+/// Answers a `log` request; false if the vault is gone.
+fn serve_log(vault: &SharedVault, reply: &Sender<HolderReply>) -> bool {
+    let Some(result) = with_vault(vault, |v| v.log(LOG_LINES)) else {
+        let _ = reply.send(unusable());
+        return false;
+    };
+    let _ = reply.send(log_reply(result));
+    true
+}
+
+fn log_reply(
+    result: Result<
+        (
+            Vec<crypthix_vault::log::LogLine>,
+            crypthix_vault::log::LogReport,
+        ),
+        VaultError,
+    >,
+) -> HolderReply {
+    match result {
+        Ok((lines, report)) => {
+            let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+            success(vec![
+                field("summary", Field::Str(report.summary())),
+                field("lines", Field::Str(text.join("\n"))),
+            ])
+        }
+        Err(error) => from_vault_error(&error),
+    }
+}
+
+fn rotate_reply(result: &Result<Rotated, VaultError>) -> HolderReply {
+    match result {
+        Ok(done) => success(vec![
+            field("epoch", Field::Int(u64::from(done.epoch))),
+            field("root", Field::Int(done.root_seq)),
+            field("nodes", Field::Int(done.nodes)),
+        ]),
+        Err(error) => from_vault_error(error),
+    }
+}
+
+fn unusable() -> HolderReply {
+    fail(
+        ErrorCode::Locked,
+        "the vault was locked because it can no longer be trusted: unlock it again",
+    )
+}
+
+/// The vault is dropped, with its writer lock, whoever else holds the handle (the thread that
+/// serves a mount sees an empty slot and answers every request with an error): for a lock, and
+/// after a write that landed but that the vault could not follow, so that the user unlocks again
+/// and the open catches the device state up (FS-81, FS-87). The senders of anything still queued
+/// see the owner gone and answer `locked`.
+fn give_up(summary: &Arc<Mutex<Option<Summary>>>, vault: &SharedVault) {
+    set_summary(summary, None);
+    // A poisoned lock still holds the vault: it is dropped all the same, which is the one
+    // thing to do with it.
+    let mut guard = vault
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(guard.take());
+}
+
+/// The puts that go in one commit (FS-59), starting from `first`: those already queued, at most
+/// [`MAX_GROUP`], one for each path (a commit makes a path once, FS-96). A second put of a path
+/// and every other command waits, in order, for the next turn.
+fn collect_group(
+    first: (String, PutJob, Sender<HolderReply>),
+    pending: &mut VecDeque<Cmd>,
+    rx: &Receiver<Cmd>,
+) -> Vec<(PutJob, Sender<HolderReply>)> {
+    let mut paths: HashSet<String> = HashSet::from([first.0]);
+    let mut group = vec![(first.1, first.2)];
+    while group.len() < MAX_GROUP {
+        let Some(next) = pending.pop_front().or_else(|| rx.try_recv().ok()) else {
+            break;
+        };
+        match next {
+            Cmd::Put { path, job, reply } if !paths.contains(&path) => {
+                paths.insert(path);
+                group.push((job, reply));
+            }
+            other => {
+                pending.push_front(other);
+                break;
+            }
+        }
+    }
+    group
+}
+
+fn set_summary(slot: &Arc<Mutex<Option<Summary>>>, value: Option<Summary>) {
+    // A poisoned lock is a bug, as the style guide says.
+    *slot.lock().expect("the summary lock is never poisoned") = value;
+}
+
+/// What opens the vault.
+enum Secret {
+    Passphrase(Passphrase),
+    Recovery(String),
+}
+
+impl Secret {
+    fn credential(&self) -> Credential<'_> {
+        match self {
+            Secret::Passphrase(p) => Credential::Passphrase(p),
+            Secret::Recovery(text) => Credential::Recovery(text),
+        }
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        if let Secret::Recovery(text) = self {
+            wipe_string(std::mem::take(text));
+        }
+    }
+}
+
+/// Reads the credential from the read end of a pipe the caller already filled and closed. The
+/// descriptor is non-blocking, so a writer that still holds the pipe open is an error and not a
+/// wait; the bytes are read into a fixed buffer that is wiped after.
+fn read_credential(fd: OwnedFd, recovery: bool) -> Result<Secret, String> {
+    rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK)
+        .map_err(|e| format!("credential pipe: {e}"))?;
+    let mut file = File::from(fd);
+    let mut buffer = [0_u8; MAX_READ + 1];
+    let mut length = 0;
+    let outcome = loop {
+        match file.read(&mut buffer[length..]) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                length += n;
+                if length > MAX_READ {
+                    break Err("the credential is longer than the limit".to_owned());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                break Err("the credential pipe was not closed by its writer".to_owned());
+            }
+            Err(e) => break Err(format!("credential pipe: {}", e.kind())),
+        }
+    };
+    let text = outcome.and_then(|()| {
+        let mut end = length;
+        while end > 0 && matches!(buffer[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        if end > MAX_SECRET {
+            return Err("the credential is longer than the limit".to_owned());
+        }
+        let mut text = String::with_capacity(MAX_SECRET);
+        text.push_str(
+            std::str::from_utf8(&buffer[..end])
+                .map_err(|_| "the credential is not text".to_owned())?,
+        );
+        Ok(text)
+    });
+    wipe(&mut buffer);
+    let text = text?;
+    if text.is_empty() {
+        wipe_string(text);
+        return Err("the credential is empty".to_owned());
+    }
+    if recovery {
+        Ok(Secret::Recovery(text))
+    } else {
+        Passphrase::new_normalized(text)
+            .map(Secret::Passphrase)
+            .map_err(|e| format!("memory: {e}"))
+    }
+}
+
+fn is_regular(fd: &OwnedFd) -> bool {
+    rustix::fs::fstat(fd).is_ok_and(|s| {
+        rustix::fs::FileType::from_raw_mode(s.st_mode) == rustix::fs::FileType::RegularFile
+    })
+}
+
+/// Whether reads and writes on a file system of this magic number can be stalled by a program
+/// that is not this daemon: a FUSE server the caller runs, a network share. A source or sink
+/// there could hold the vault's one owner thread, and with it every later request of the user,
+/// `lock` included, for as long as the caller likes (R-8, R-33).
+const fn can_stall(magic: u64) -> bool {
+    matches!(
+        magic,
+        0x6573_5546 // FUSE
+        | 0x6969 // NFS
+        | 0x517B // SMB
+        | 0xFE53_4D42 // SMB2
+        | 0xFF53_4D42 // CIFS
+        | 0x0102_1997 // 9P
+        | 0x00C3_6400 // Ceph
+        | 0x5346_414F // AFS
+    )
+}
+
+fn is_local(fd: &OwnedFd) -> bool {
+    rustix::fs::fstatfs(fd).is_ok_and(|s| !can_stall(u64::try_from(s.f_type).unwrap_or(0)))
+}
+
+fn is_pipe(fd: &OwnedFd) -> bool {
+    rustix::fs::fstat(fd)
+        .is_ok_and(|s| rustix::fs::FileType::from_raw_mode(s.st_mode) == rustix::fs::FileType::Fifo)
+}
+
+fn open_handle(shared: &Shared, uid: u32) -> Option<(u64, Sender<Cmd>, SharedSummary)> {
+    let map = shared
+        .vaults
+        .lock()
+        .expect("the map lock is never poisoned");
+    match map.get(&uid) {
+        Some(Slot::Open(h)) => Some((h.id, h.tx.clone(), Arc::clone(&h.summary))),
+        _ => None,
+    }
+}
+
+fn ask(shared: &Shared, uid: u32, make: impl FnOnce(Sender<HolderReply>) -> Cmd) -> HolderReply {
+    let Some((id, tx, _)) = open_handle(shared, uid) else {
+        return fail(ErrorCode::Locked, "the vault is locked: unlock it first");
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let answer = if tx.send(make(reply_tx)).is_ok() {
+        reply_rx.recv().ok()
+    } else {
+        None
+    };
+    answer.unwrap_or_else(|| {
+        // The owner stopped (a write it could not follow, FS-81): the vault is locked now.
+        let mut map = shared
+            .vaults
+            .lock()
+            .expect("the map lock is never poisoned");
+        if matches!(map.get(&uid), Some(Slot::Open(h)) if h.id == id) {
+            map.remove(&uid);
+        }
+        fail(
+            ErrorCode::Locked,
+            "the vault was locked after a write it could not follow: unlock it again",
+        )
+    })
+}
+
+fn unlock(shared: &Arc<Shared>, uid: u32, recovery: bool, fd: OwnedFd) -> HolderReply {
+    if !is_pipe(&fd) {
+        return fail(ErrorCode::Usage, "the credential descriptor is not a pipe");
+    }
+    let wait = shared
+        .guesses
+        .lock()
+        .expect("the guess lock is never poisoned")
+        .allow(uid, Instant::now());
+    if let Err(wait) = wait {
+        return fail(
+            ErrorCode::Busy,
+            format!(
+                "too many failed unlocks in a row: try again in {} seconds",
+                wait.as_secs() + 1
+            ),
+        );
+    }
+    {
+        let mut map = shared
+            .vaults
+            .lock()
+            .expect("the map lock is never poisoned");
+        if map.contains_key(&uid) {
+            return fail(ErrorCode::Usage, "the vault is already unlocked");
+        }
+        map.insert(uid, Slot::Unlocking);
+    }
+    let result = unlock_inner(shared, uid, recovery, fd);
+    {
+        // Only a failure to open the vault counts: a bad descriptor or an unusable folder is not
+        // a guess. The log line holds the user and a count, never a credential.
+        let mut guesses = shared
+            .guesses
+            .lock()
+            .expect("the guess lock is never poisoned");
+        match &result {
+            Ok(_) => guesses.succeeded(uid),
+            Err(reply) if matches!(reply.code, Some(ErrorCode::Failed | ErrorCode::Damage)) => {
+                let count = guesses.failed(uid, Instant::now());
+                eprintln_note(&format!(
+                    "crypthixd: unlock failed for user {uid} ({count} in a row)"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    let mut map = shared
+        .vaults
+        .lock()
+        .expect("the map lock is never poisoned");
+    match result {
+        Ok((handle, summary)) => {
+            map.insert(uid, Slot::Open(handle));
+            success(summary_fields(&summary))
+        }
+        Err(reply) => {
+            map.remove(&uid);
+            reply
+        }
+    }
+}
+
+fn unlock_inner(
+    shared: &Arc<Shared>,
+    uid: u32,
+    recovery: bool,
+    fd: OwnedFd,
+) -> Result<(Handle, Summary), HolderReply> {
+    let layout = |e: LayoutError| {
+        fail(
+            ErrorCode::Refused,
+            format!("the store folder is not usable: {e:?}"),
+        )
+    };
+    let user_dir = shared.root.user_dir(uid).map_err(layout)?;
+    let (name, path) = shared.root.the_vault(&user_dir).map_err(layout)?;
+    let bytes = parse_hex16(&name)
+        .ok_or_else(|| fail(ErrorCode::Failed, "the vault folder name is not an ID"))?;
+    let vault_id = VaultId::try_from_bytes(bytes)
+        .map_err(|_| fail(ErrorCode::Failed, "the vault ID is not valid"))?;
+    let secret = read_credential(fd, recovery).map_err(|m| fail(ErrorCode::Usage, m))?;
+    let (tx, rx) = mpsc::channel();
+    let summary = Arc::new(Mutex::new(None));
+    let (opened_tx, opened_rx) = mpsc::channel();
+    let shared_summary = Arc::clone(&summary);
+    let duty = Duty {
+        shared: Arc::clone(shared),
+        uid,
+    };
+    std::thread::Builder::new()
+        .name("vault-owner".to_owned())
+        .spawn(move || {
+            owner_thread(
+                &duty,
+                &path,
+                vault_id,
+                secret,
+                &rx,
+                &shared_summary,
+                &opened_tx,
+            );
+        })
+        .map_err(|e| {
+            fail(
+                ErrorCode::Failed,
+                format!("cannot start the vault's owner: {}", e.kind()),
+            )
+        })?;
+    match opened_rx.recv() {
+        Ok(Ok(first)) => Ok((
+            Handle {
+                id: NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
+                tx,
+                summary,
+            },
+            first,
+        )),
+        Ok(Err(error)) => Err(from_vault_error(&error)),
+        Err(_) => Err(fail(
+            ErrorCode::Failed,
+            "the vault's owner stopped while opening",
+        )),
+    }
+}
+
+fn status(shared: &Shared, uid: u32) -> HolderReply {
+    let memory = secure_mem::status();
+    let level = |l: Option<secure_mem::Level>| l.map_or("none yet", secure_mem::Level::as_str);
+    let dump = crypthix_hardening::process::dump_state();
+    let mut fields = vec![
+        field("keys_level", Field::Str(level(memory.key_level).to_owned())),
+        field(
+            "buffers_level",
+            Field::Str(level(memory.buffer_level).to_owned()),
+        ),
+        field(
+            "minimum_level",
+            Field::Str(memory.minimum.as_str().to_owned()),
+        ),
+        field(
+            "core_dumps",
+            Field::Bool(dump.map_or(true, |d| d.dumpable || d.core_limit != Some(0))),
+        ),
+    ];
+    // What the mount process holds, which is no key: only the fields it is asked for are taken.
+    if shared.mounter.present()
+        && let Ok(reply) = shared.mounter.order(
+            &HolderRequest {
+                uid,
+                gid: 0,
+                pid: 0,
+                start_ticks: 0,
+                request: Request::Status,
+            },
+            &[],
+        )
+        && reply.ok
+    {
+        fields.extend(
+            reply
+                .fields
+                .into_iter()
+                .filter(|(name, _)| matches!(name.as_str(), "mount_key_slots" | "mount_core_dumps"))
+                .take(2),
+        );
+    }
+    match open_handle(shared, uid) {
+        Some((_, _, summary)) => {
+            let held = summary
+                .lock()
+                .expect("the summary lock is never poisoned")
+                .clone();
+            fields.push(field("unlocked", Field::Bool(held.is_some())));
+            if let Some(s) = held {
+                fields.extend(summary_fields(&s));
+            }
+        }
+        None => fields.push(field("unlocked", Field::Bool(false))),
+    }
+    success(fields)
+}
+
+fn mounts(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, MountSlot>> {
+    shared
+        .mounts
+        .lock()
+        .expect("the mount lock is never poisoned")
+}
+
+/// Mounts the caller's unlocked vault at `path`: only with a mount process to serve it, only
+/// for a path the helper would take, and through the helper. The table's lock is not held while
+/// the helper or the mount process is asked: the user's entry is reserved first, so a second
+/// mount, an unmount or a lock of the same user meanwhile is refused.
+fn mount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderReply {
+    if !shared.mounter.present() {
+        return fail(ErrorCode::Unavailable, NO_MOUNT_PROCESS);
+    }
+    if !crypthix_fs::helper_proto::valid_path(path.as_bytes()) {
+        return fail(
+            ErrorCode::Usage,
+            "the mount point must be an absolute path with no empty, . or .. component",
+        );
+    }
+    {
+        let mut table = mounts(shared);
+        if table.contains_key(&uid) {
+            return fail(ErrorCode::Usage, "the vault is already mounted");
+        }
+        table.insert(uid, MountSlot::Busy(path.to_owned()));
+    }
+    let started = start_mount(shared, uid, gid, path);
+    let mut table = mounts(shared);
+    match started {
+        Ok(mounted) => {
+            table.insert(uid, MountSlot::Ready(mounted));
+            success(vec![field("path", Field::Str(path.to_owned()))])
+        }
+        Err(reply) => {
+            table.remove(&uid);
+            reply
+        }
+    }
+}
+
+/// The slow part of [`mount_vault`], with the user's entry reserved.
+fn start_mount(
+    shared: &Arc<Shared>,
+    uid: u32,
+    gid: u32,
+    path: &str,
+) -> Result<Mounted, HolderReply> {
+    let Some((_, owner, _)) = open_handle(shared, uid) else {
+        return Err(fail(
+            ErrorCode::Locked,
+            "the vault is locked: unlock it first",
+        ));
+    };
+    let (tx, rx) = mpsc::channel();
+    let vault = if owner.send(Cmd::Vault(tx)).is_ok() {
+        rx.recv().ok()
+    } else {
+        None
+    };
+    let Some(vault) = vault else {
+        return Err(fail(
+            ErrorCode::Locked,
+            "the vault is locked: unlock it first",
+        ));
+    };
+    mount::start(&shared.helper, &shared.mounter, vault, (uid, gid), path)
+}
+
+fn unmount_vault(shared: &Arc<Shared>, uid: u32, gid: u32, path: &str) -> HolderReply {
+    // The entry is marked busy before the slow part (a request to the helper, then the end of
+    // the serving thread), so no other request of any user waits on the table meanwhile and the
+    // user's own requests still see a mount; it goes back if the helper could not take the
+    // mount down.
+    let Some(mut mounted) = take_ready(shared, uid, |m| m.path == path) else {
+        return fail(ErrorCode::Usage, "nothing is mounted there");
+    };
+    let stopped = mounted.stop(&shared.helper, (uid, gid));
+    let mut table = mounts(shared);
+    match stopped {
+        Ok(()) => {
+            table.remove(&uid);
+            success(Vec::new())
+        }
+        Err(reply) => {
+            table.insert(uid, MountSlot::Ready(mounted));
+            reply
+        }
+    }
+}
+
+/// Takes `uid`'s mount out of its entry, which is left busy, when it is served and `which`
+/// holds for it.
+fn take_ready(shared: &Shared, uid: u32, which: impl FnOnce(&Mounted) -> bool) -> Option<Mounted> {
+    let mut table = mounts(shared);
+    let slot = table.get_mut(&uid)?;
+    let MountSlot::Ready(mounted) = slot else {
+        return None;
+    };
+    if !which(mounted) {
+        return None;
+    }
+    let busy = MountSlot::Busy(mounted.path.clone());
+    match std::mem::replace(slot, busy) {
+        MountSlot::Ready(mounted) => Some(mounted),
+        MountSlot::Busy(_) => None,
+    }
+}
+
+/// Lets go of what a user's mount and vault left behind when the vault was given up (a lock, a
+/// write the vault could not follow) or the serving thread ended (the kernel closed the
+/// connection, the mount was taken down from outside): the mount is taken down through the
+/// helper as far as it can be, and the entry goes, so that the vault can be locked, unlocked and
+/// mounted again. Called before every request of the user (M-11: a mount must never keep a vault
+/// from locking).
+fn reap(shared: &Arc<Shared>, uid: u32, gid: u32) {
+    let gone = {
+        let mut map = shared
+            .vaults
+            .lock()
+            .expect("the map lock is never poisoned");
+        let given_up = match map.get(&uid) {
+            Some(Slot::Open(h)) => h
+                .summary
+                .lock()
+                .expect("the summary lock is never poisoned")
+                .is_none(),
+            Some(Slot::Unlocking) => false,
+            None => true,
+        };
+        if given_up && matches!(map.get(&uid), Some(Slot::Open(_))) {
+            // The owner gave the vault up: the slot is stale, and an unlock may take its place.
+            map.remove(&uid);
+        }
+        given_up
+    };
+    if let Some(mut mounted) = take_ready(shared, uid, |m| gone || m.ended()) {
+        // Whether the helper can still take it down or nothing is left of it, the entry is gone.
+        let _ = mounted.stop(&shared.helper, (uid, gid));
+        mounts(shared).remove(&uid);
+    }
+}
+
+/// Why no vault can be mounted.
+const NO_MOUNT_PROCESS: &str = "the mount process is not running, so no vault can be mounted";
+
+fn mount_status(shared: &Arc<Shared>, uid: u32) -> HolderReply {
+    let available = shared.mounter.present();
+    let mut fields = vec![field("available", Field::Bool(available))];
+    if !available {
+        fields.push(field("why", Field::Str(NO_MOUNT_PROCESS.to_owned())));
+    }
+    match mounts(shared).get(&uid) {
+        Some(slot) => {
+            fields.push(field("mounted", Field::Bool(true)));
+            fields.push(field("path", Field::Str(slot.path().to_owned())));
+        }
+        None => fields.push(field("mounted", Field::Bool(false))),
+    }
+    success(fields)
+}
+
+fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -> HolderReply {
+    let uid = request.uid;
+    if fds.len() != request.request.descriptors() {
+        return fail(ErrorCode::Usage, "wrong number of descriptors");
+    }
+    reap(shared, uid, request.gid);
+    match request.request {
+        Request::Status => status(shared, uid),
+        Request::Unlock { recovery } => match fds.pop() {
+            Some(fd) => unlock(shared, uid, recovery, fd),
+            None => fail(ErrorCode::Usage, "wrong number of descriptors"),
+        },
+        Request::Lock => {
+            if shared
+                .mounts
+                .lock()
+                .expect("the mount lock is never poisoned")
+                .contains_key(&uid)
+            {
+                return fail(ErrorCode::Usage, "the vault is mounted: unmount it first");
+            }
+            let reply = ask(shared, uid, Cmd::Lock);
+            if reply.ok {
+                shared
+                    .vaults
+                    .lock()
+                    .expect("the map lock is never poisoned")
+                    .remove(&uid);
+            }
+            reply
+        }
+        Request::Put { path, secret } => {
+            let Some(fd) = fds.pop() else {
+                return fail(ErrorCode::Usage, "wrong number of descriptors");
+            };
+            if !is_regular(&fd) {
+                return fail(ErrorCode::Usage, "the source is not a regular file");
+            }
+            if !is_local(&fd) {
+                return fail(
+                    ErrorCode::Usage,
+                    "the source is on a file system that another program serves",
+                );
+            }
+            let Ok(index_path) = IndexPath::try_new(path.as_bytes()) else {
+                return fail(ErrorCode::Usage, "the vault path is refused");
+            };
+            let class = if secret {
+                ObjectClass::Secret
+            } else {
+                ObjectClass::Ordinary
+            };
+            let job = PutJob {
+                path: index_path,
+                class,
+                source: File::from(fd),
+            };
+            ask(shared, uid, |reply| Cmd::Put { path, job, reply })
+        }
+        Request::Get { path } => {
+            let Some(fd) = fds.pop() else {
+                return fail(ErrorCode::Usage, "wrong number of descriptors");
+            };
+            if !is_regular(&fd) {
+                return fail(ErrorCode::Usage, "the target is not a regular file");
+            }
+            if !is_local(&fd) {
+                return fail(
+                    ErrorCode::Usage,
+                    "the target is on a file system that another program serves",
+                );
+            }
+            let sink = File::from(fd);
+            ask(shared, uid, |reply| Cmd::Get { path, sink, reply })
+        }
+        Request::Verify => ask(shared, uid, Cmd::Verify),
+        Request::Log => ask(shared, uid, Cmd::Log),
+        Request::Rotate => ask(shared, uid, Cmd::Rotate),
+        Request::Mount { path } => mount_vault(shared, uid, request.gid, &path),
+        Request::Unmount { path } => unmount_vault(shared, uid, request.gid, &path),
+        Request::MountStatus => mount_status(shared, uid),
+        Request::Prompts => match shared.admin.call(&AdminAsk::List { uid }) {
+            Ok(reply) => holder_admin::prompts_reply(&reply),
+            Err(why) => fail(ErrorCode::Failed, why),
+        },
+        Request::Approve {
+            id,
+            decision,
+            polkit,
+        } => approve_request(shared, &request, id, decision, polkit, fds.pop()),
+        Request::AgentFeed { agent } => agent_feed(shared, uid, agent),
+        Request::AgentScope { ref cgroup, id } => agent_scope(shared, &request, cgroup, id),
+        Request::Review { polkit } => review_request(shared, &request, polkit, fds.pop()),
+        Request::AgentAdd {
+            ref section,
+            polkit,
+        } => agent_add_request(shared, &request, section.clone(), polkit, fds.pop()),
+        Request::Rules => rules_request(shared, uid),
+        Request::Revoke { rule, policy } => revoke_request(shared, &request, rule, policy),
+        _ => fail(ErrorCode::Usage, "unknown request"),
+    }
+}
+
+/// The standing approvals of the policy.
+fn rules_request(shared: &Arc<Shared>, uid: u32) -> HolderReply {
+    match shared.admin.call(&AdminAsk::Rules { uid }) {
+        Ok(reply) => holder_admin::rules_reply(&reply),
+        Err(why) => fail(ErrorCode::Failed, why),
+    }
+}
+
+/// Registers the launcher scope of an agent for the caller's user: the decider checks that the
+/// caller is the installed command line and that the control group is the user's own.
+fn agent_scope(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    cgroup: &str,
+    id: u64,
+) -> HolderReply {
+    match shared.admin.call(&AdminAsk::RegisterScope {
+        uid: request.uid,
+        approver_pid: request.pid,
+        cgroup: cgroup.as_bytes().to_vec(),
+        id,
+    }) {
+        Ok(crypthix_api::admin_channel::AdminReply::Done) => success(Vec::new()),
+        Ok(crypthix_api::admin_channel::AdminReply::Refused(why)) => fail(ErrorCode::Refused, why),
+        Ok(_) => fail(ErrorCode::Failed, "the decider gave an unexpected answer"),
+        Err(why) => fail(ErrorCode::Failed, why),
+    }
+}
+
+/// The accesses of an agent, or the names of the agents that have any.
+fn agent_feed(shared: &Arc<Shared>, uid: u32, agent: String) -> HolderReply {
+    if agent.len() > crypthix_api::admin_channel::MAX_AGENT_NAME {
+        return fail(ErrorCode::Usage, "the agent name is too long");
+    }
+    let names = agent.is_empty();
+    match shared.admin.call(&AdminAsk::Feed { uid, agent }) {
+        Ok(reply) => holder_admin::feed_reply(&reply, names),
+        Err(why) => fail(ErrorCode::Failed, why),
+    }
+}
+
+/// `[[agent]]` tables for the policy, from a caller the front admitted; the passphrase, if that
+/// is how the user shows presence, is read from its pipe here, in the holder (A14).
+fn agent_add_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    section: String,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let (who, polkit, credential) =
+        match protected_parts(shared, request, (0, Answer::Always, polkit), fd) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
+    ask(shared, request.uid, |reply| {
+        Cmd::AgentAdd(
+            ApproveCmd {
+                who,
+                polkit,
+                credential,
+                reply,
+            },
+            section.into_bytes(),
+        )
+    })
+}
+
+/// Takes back one standing approval, from a caller the front admitted. It needs no presence: it
+/// only removes a grant (A14), and the decider decides who may send it (M-26).
+fn revoke_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    rule: u32,
+    policy: [u8; 32],
+) -> HolderReply {
+    let (who, ..) = match protected_parts(shared, request, (0, Answer::Always, false), None) {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
+    };
+    ask(shared, request.uid, |reply| {
+        Cmd::Revoke(RevokeCmd {
+            who,
+            rule,
+            policy,
+            reply,
+        })
+    })
+}
+
+/// A review of an agent's changes, from a caller the front admitted; the passphrase, if that is
+/// how the user shows presence, is read from its pipe here, in the holder (A14).
+/// What a protected action's command needs from the request: who asks (the process the kernel
+/// reported), the process polkit is asked about (with the start time the front read while its
+/// pidfd showed the process alive; a caller whose start time is not known, zero, is never
+/// authorised by polkit, CVE-2013-4288) and the passphrase, read here in the holder from the pipe
+/// the caller filled, if that is how presence is shown (A14).
+fn protected_parts(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    (id, answer, polkit): (u64, Answer, bool),
+    fd: Option<OwnedFd>,
+) -> Result<(Who, Option<PolkitSubject>, Option<Secret>), HolderReply> {
+    let credential = match fd {
+        Some(fd) => {
+            if !is_pipe(&fd) {
+                return Err(fail(
+                    ErrorCode::Usage,
+                    "the credential descriptor is not a pipe",
+                ));
+            }
+            match read_credential(fd, false) {
+                Ok(secret) => Some(secret),
+                Err(message) => return Err(fail(ErrorCode::Usage, message)),
+            }
+        }
+        None => None,
+    };
+    let who = Who {
+        uid: request.uid,
+        pid: request.pid,
+        id,
+        answer,
+        now_ms: u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    let polkit = polkit.then_some(PolkitSubject {
+        pid: request.pid,
+        start_ticks: request.start_ticks,
+        uid: request.uid,
+    });
+    Ok((who, polkit, credential))
+}
+
+fn review_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let (who, polkit, credential) =
+        match protected_parts(shared, request, (0, Answer::Always, polkit), fd) {
+            Ok(parts) => parts,
+            Err(refusal) => return refusal,
+        };
+    ask(shared, request.uid, |reply| {
+        Cmd::Review(ApproveCmd {
+            who,
+            polkit,
+            credential,
+            reply,
+        })
+    })
+}
+
+/// An answer to a prompt, from a caller the front admitted: the passphrase, if that is how the
+/// user shows presence, is read from its pipe here, in the holder (A14).
+fn approve_request(
+    shared: &Arc<Shared>,
+    request: &HolderRequest,
+    id: u64,
+    answer: Answer,
+    polkit: bool,
+    fd: Option<OwnedFd>,
+) -> HolderReply {
+    let (who, polkit, credential) = match protected_parts(shared, request, (id, answer, polkit), fd)
+    {
+        Ok(parts) => parts,
+        Err(refusal) => return refusal,
+    };
+    ask(shared, request.uid, |reply| {
+        Cmd::Approve(ApproveCmd {
+            who,
+            polkit,
+            credential,
+            reply,
+        })
+    })
+}
+
+/// A session's place in its user's share, given back when the session ends.
+struct Place<'a> {
+    sessions: &'a Mutex<HashMap<u32, usize>>,
+    uid: u32,
+}
+
+impl<'a> Place<'a> {
+    /// One of `uid`'s places (R-8), as the front's share: the front bounds its connections, and
+    /// this bounds the sessions that outlive them (a connection whose wait ran out leaves its
+    /// session queued behind the vault's owner).
+    fn take(sessions: &'a Mutex<HashMap<u32, usize>>, uid: u32) -> Option<Self> {
+        let mut held = sessions.lock().expect("the session lock is never poisoned");
+        let count = held.entry(uid).or_insert(0);
+        if *count >= crate::front::MAX_PER_USER {
+            return None;
+        }
+        *count += 1;
+        Some(Self { sessions, uid })
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut held = self
+            .sessions
+            .lock()
+            .expect("the session lock is never poisoned");
+        if let Some(count) = held.get_mut(&self.uid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.uid);
+            }
+        }
+    }
+}
+
+fn session(shared: &Arc<Shared>, stream: &UnixStream) {
+    let mut place: Option<Place<'_>> = None;
+    loop {
+        let (body, fds) = match recv_frame(stream, MAX_FRAME, 1) {
+            Ok(frame) => frame,
+            Err(FrameError::Closed | FrameError::TooLong | FrameError::Io(_)) => return,
+        };
+        let Ok(request) = HolderRequest::decode(&body) else {
+            let _ = send_reply(
+                stream,
+                &fail(ErrorCode::Internal, "a message the holder refused"),
+            );
+            return;
+        };
+        // A session speaks for the one user it started with: the front opens one for each
+        // connection, after it admitted that connection's user.
+        let refusal = match &place {
+            Some(p) if p.uid != request.uid => {
+                Some(fail(ErrorCode::Refused, "a session serves one user"))
+            }
+            Some(_) => None,
+            None => match Place::take(&shared.sessions, request.uid) {
+                Some(p) => {
+                    place = Some(p);
+                    None
+                }
+                None => Some(fail(ErrorCode::Busy, "too many sessions for this user")),
+            },
+        };
+        if let Some(refusal) = refusal {
+            let _ = send_reply(stream, &refusal);
+            return;
+        }
+        let reply = handle(shared, request, fds);
+        if send_reply(stream, &reply).is_err() {
+            return;
+        }
+    }
+}
+
+/// The key holder's main. Its control channel is its standard input; it returns when that
+/// closes.
+///
+/// # Errors
+///
+/// The reason the holder could not start, also sent to the front.
+pub fn run(store_root: PathBuf) -> Result<(), String> {
+    run_with(store_root, PathBuf::from(HELPER_SOCKET))
+}
+
+/// Where the root helper listens.
+pub const HELPER_SOCKET: &str = "/run/crypthix-helper/helper.sock";
+
+/// [`run`] with the helper's socket given.
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_with(store_root: PathBuf, helper: PathBuf) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    let control = UnixStream::from(
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| format!("no control channel: {}", e.kind()))?,
+    );
+    let started = crypthix_hardening::process::drop_all_capabilities()
+        .and_then(|()| startup::begin().map(|_| ()).map_err(|e| e.0));
+    let ready = match &started {
+        Ok(()) => success(Vec::new()),
+        Err(reason) => fail(ErrorCode::Startup, reason),
+    };
+    send_reply(&control, &ready).map_err(|e| format!("control channel: {}", e.kind()))?;
+    started?;
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let shared = Arc::new(Shared {
+        root: StoreRoot::new(store_root, daemon_uid),
+        vaults: Mutex::new(HashMap::new()),
+        guesses: Mutex::new(Backoff::default()),
+        sessions: Mutex::new(HashMap::new()),
+        mounter: Mounter::default(),
+        helper,
+        mounts: Mutex::new(HashMap::new()),
+        admin: AdminLink::default(),
+        presence: Mutex::new(PresenceGate::new()),
+        started: Instant::now(),
+    });
+    loop {
+        match recv_frame(&control, 64, 1) {
+            Ok((body, mut fds)) => {
+                // The front's messages: `m` and the channel to the mount process, once; `s`
+                // and the holder's end of a new session.
+                let Some(fd) = fds.pop() else { continue };
+                if body == crate::decider::ADMIN_MARKER {
+                    if !shared.admin.attach(UnixStream::from(fd)) {
+                        return Err("the front sent a second admin channel".to_owned());
+                    }
+                    continue;
+                }
+                if body == MOUNT_MARKER {
+                    if !shared.mounter.attach(UnixStream::from(fd)) {
+                        return Err("the front sent a second mount process".to_owned());
+                    }
+                    continue;
+                }
+                if body != SESSION_MARKER {
+                    return Err("the front sent a control message that is not a session".to_owned());
+                }
+                let shared = Arc::clone(&shared);
+                let stream = UnixStream::from(fd);
+                std::thread::Builder::new()
+                    .name("session".to_owned())
+                    .spawn(move || session(&shared, &stream))
+                    .map_err(|e| format!("cannot start a session: {}", e.kind()))?;
+            }
+            // The front is gone: leave, and the keys with the process.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use crypthix_api::internal::MAX_FIELDS;
+
+    use super::*;
+
+    #[test]
+    fn a_log_that_cannot_be_read_taints_the_whole_vault_at_unlock() {
+        let all = Some(TaintSet {
+            all: true,
+            projects: Vec::new(),
+        });
+        let failed = Some(Err(VaultError::Damage(
+            "the log does not verify".to_owned(),
+        )));
+        assert_eq!(taint_to_restore(failed), all);
+        assert_eq!(taint_to_restore(None), all, "a vault that is gone");
+        // A readable log is restored as it is, and one that never held a taint restores none.
+        let set = TaintSet {
+            all: false,
+            projects: vec![vec![[7; 32]]],
+        };
+        assert_eq!(taint_to_restore(Some(Ok(Some(set.clone())))), Some(set));
+        assert_eq!(taint_to_restore(Some(Ok(None))), None);
+    }
+
+    /// A pipe that holds `bytes`, with its write end closed.
+    fn filled(bytes: &[u8]) -> OwnedFd {
+        let (r, w) = rustix::pipe::pipe().expect("pipe");
+        let mut writer = File::from(w);
+        writer.write_all(bytes).expect("fits the pipe");
+        r
+    }
+
+    fn recovery(bytes: &[u8]) -> Result<String, String> {
+        read_credential(filled(bytes), true).map(|secret| match &secret {
+            Secret::Recovery(text) => text.clone(),
+            Secret::Passphrase(_) => String::from("passphrase"),
+        })
+    }
+
+    /// A holder with no vault open for anyone, for the requests that need none; with a
+    /// stand-in for the mount process when `mount_process` says so, which answers a status and
+    /// refuses every mount.
+    fn shared_with(mount_process: bool) -> Arc<Shared> {
+        shared_with_helper(mount_process, PathBuf::from("/nonexistent/helper.sock"))
+    }
+
+    /// As [`shared_with`], with the root helper at `helper`.
+    fn shared_with_helper(mount_process: bool, helper: PathBuf) -> Arc<Shared> {
+        let uid = rustix::process::geteuid().as_raw();
+        let mounter = Mounter::default();
+        if mount_process {
+            let (ours, theirs) = UnixStream::pair().expect("pair");
+            assert!(mounter.attach(ours));
+            assert!(
+                !mounter.attach(UnixStream::pair().expect("pair").0),
+                "one only"
+            );
+            std::thread::spawn(move || {
+                while let Ok((body, _)) = recv_frame(&theirs, MAX_FRAME, 2) {
+                    let reply = match HolderRequest::decode(&body).map(|r| r.request) {
+                        Ok(Request::Status) => {
+                            success(vec![field("mount_key_slots", Field::Int(0))])
+                        }
+                        _ => fail(ErrorCode::Refused, "a stand-in"),
+                    };
+                    let _ = send_reply(&theirs, &reply);
+                }
+            });
+        }
+        Arc::new(Shared {
+            root: StoreRoot::new(std::env::temp_dir(), uid),
+            vaults: Mutex::new(HashMap::new()),
+            guesses: Mutex::new(Backoff::default()),
+            mounter,
+            sessions: Mutex::new(HashMap::new()),
+            helper,
+            mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new()),
+            started: Instant::now(),
+        })
+    }
+
+    fn dummy_summary() -> Summary {
+        Summary {
+            vault: "V".into(),
+            root_seq: 1,
+            root_hash: String::new(),
+            epoch: 1,
+            keyring_gen: 1,
+            epochs: 1,
+            entries: 0,
+            keys: 0,
+            locations: 0,
+            packs: 0,
+        }
+    }
+
+    /// An unlocked slot for `uid` with nothing behind it: the receiver keeps the owner's end of
+    /// the channel alive. `held` says whether the owner still holds a vault.
+    fn open_slot(shared: &Arc<Shared>, uid: u32, held: bool) -> Receiver<Cmd> {
+        let (tx, rx) = mpsc::channel();
+        shared.vaults.lock().expect("lock").insert(
+            uid,
+            Slot::Open(Handle {
+                id: 1,
+                tx,
+                summary: Arc::new(Mutex::new(held.then(dummy_summary))),
+            }),
+        );
+        rx
+    }
+
+    fn ask_holder(shared: &Arc<Shared>, request: Request) -> HolderReply {
+        handle(
+            shared,
+            HolderRequest {
+                uid: 1000,
+                gid: 100,
+                pid: 0,
+                start_ticks: 0,
+                request,
+            },
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn without_a_mount_process_a_mount_is_refused_with_the_reason_and_nothing_else_is_tried() {
+        let shared = shared_with(false);
+        let reply = ask_holder(
+            &shared,
+            Request::Mount {
+                path: "/home/u/vault".into(),
+            },
+        );
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ErrorCode::Unavailable));
+        assert!(
+            reply.message.contains("mount process is not running"),
+            "{}",
+            reply.message
+        );
+        // Even for a user whose vault is unlocked: the mount process is asked about first.
+        assert!(shared.mounts.lock().expect("lock").is_empty());
+        // Nothing is mounted, so there is nothing to take down.
+        let reply = ask_holder(
+            &shared,
+            Request::Unmount {
+                path: "/home/u/vault".into(),
+            },
+        );
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+        assert!(
+            reply.message.contains("nothing is mounted"),
+            "{}",
+            reply.message
+        );
+        // The status says why.
+        let reply = ask_holder(&shared, Request::MountStatus);
+        assert!(reply.ok);
+        let field = |name: &str| {
+            reply
+                .fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(field("mounted"), Some(Field::Bool(false)));
+        assert_eq!(field("available"), Some(Field::Bool(false)));
+        let Some(Field::Str(why)) = field("why") else {
+            panic!("a reason")
+        };
+        assert!(why.contains("mount process"), "{why}");
+    }
+
+    #[test]
+    fn with_a_mount_process_a_mount_still_needs_an_unlocked_vault_and_a_helper() {
+        let shared = shared_with(true);
+        // Locked: the vault is asked for first.
+        let reply = ask_holder(
+            &shared,
+            Request::Mount {
+                path: "/home/u/vault".into(),
+            },
+        );
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Locked)));
+        let reply = ask_holder(&shared, Request::MountStatus);
+        let field = |name: &str| {
+            reply
+                .fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(field("available"), Some(Field::Bool(true)));
+        assert_eq!(field("mounted"), Some(Field::Bool(false)));
+    }
+
+    #[test]
+    fn a_mounted_vault_is_not_locked_and_not_mounted_twice() {
+        let shared = shared_with(true);
+        let _owner = open_slot(&shared, 1000, true);
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        let reply = ask_holder(&shared, Request::Lock);
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+        assert!(
+            reply.message.contains("unmount it first"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(
+            &shared,
+            Request::Mount {
+                path: "/home/u/other".into(),
+            },
+        );
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+        assert!(
+            reply.message.contains("already mounted"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(&shared, Request::MountStatus);
+        let field = |name: &str| {
+            reply
+                .fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(field("mounted"), Some(Field::Bool(true)));
+        assert_eq!(field("path"), Some(Field::Str("/home/u/vault".into())));
+        // Another path of another user's is not this mount's.
+        let reply = handle(
+            &shared,
+            HolderRequest {
+                uid: 1001,
+                gid: 100,
+                pid: 0,
+                start_ticks: 0,
+                request: Request::Unmount {
+                    path: "/home/u/vault".into(),
+                },
+            },
+            Vec::new(),
+        );
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Usage)));
+    }
+
+    fn mounted_entry(path: &str, server: Option<std::thread::JoinHandle<()>>) -> MountSlot {
+        MountSlot::Ready(Mounted {
+            path: path.into(),
+            server,
+        })
+    }
+
+    #[test]
+    fn a_vault_the_owner_gave_up_does_not_keep_its_mount_from_the_next_unlock() {
+        // The owner dropped the vault (a write it could not follow): the summary is empty, the
+        // slot is stale and the mount entry is of a vault that is gone.
+        let shared = shared_with(true);
+        let _owner = open_slot(&shared, 1000, false);
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        let reply = ask_holder(&shared, Request::Lock);
+        assert_eq!((reply.ok, reply.code), (false, Some(ErrorCode::Locked)));
+        assert!(mounts(&shared).is_empty(), "the mount entry is gone");
+        assert!(
+            shared.vaults.lock().expect("lock").is_empty(),
+            "the stale slot is gone, so an unlock can take its place"
+        );
+    }
+
+    #[test]
+    fn a_mount_whose_serving_thread_ended_is_reaped_and_the_vault_can_lock() {
+        let shared = shared_with(true);
+        let _owner = open_slot(&shared, 1000, true);
+        let ended = std::thread::spawn(|| ());
+        while !ended.is_finished() {
+            std::thread::yield_now();
+        }
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", Some(ended)));
+        let reply = ask_holder(&shared, Request::MountStatus);
+        let mounted = reply
+            .fields
+            .iter()
+            .find(|(k, _)| k == "mounted")
+            .map(|(_, v)| v.clone());
+        assert_eq!(mounted, Some(Field::Bool(false)));
+        assert!(mounts(&shared).is_empty());
+    }
+
+    #[test]
+    fn a_mount_that_cannot_be_taken_down_stays_in_the_table_and_no_lock_is_held_meanwhile() {
+        let shared = shared_with(true);
+        let _owner = open_slot(&shared, 1000, true);
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        // The helper is not there: the mount stays, and the reply says why.
+        let reply = ask_holder(
+            &shared,
+            Request::Unmount {
+                path: "/home/u/vault".into(),
+            },
+        );
+        assert_eq!(
+            (reply.ok, reply.code),
+            (false, Some(ErrorCode::Unavailable))
+        );
+        assert!(mounts(&shared).contains_key(&1000));
+    }
+
+    /// One user's unmount that waits on a slow helper holds no lock of the table: another
+    /// user's requests are answered meanwhile, and the wait for the helper is bounded by its
+    /// client's timeout.
+    #[test]
+    fn a_slow_unmount_of_one_user_does_not_hold_the_table_for_the_others() {
+        use std::os::unix::net::UnixListener;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/slow-helper-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("h.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let helper = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = recv_frame(&stream, 8192, 0).expect("a request");
+            std::thread::sleep(Duration::from_millis(1500));
+            let code = crypthix_fs::helper_proto::Status::NotMounted.code();
+            send_frame(&stream, &[code], &[]).expect("answer");
+        });
+        let shared = Arc::new(Shared {
+            root: StoreRoot::new(std::env::temp_dir(), 0),
+            vaults: Mutex::new(HashMap::new()),
+            guesses: Mutex::new(Backoff::default()),
+            sessions: Mutex::new(HashMap::new()),
+            mounter: Mounter::default(),
+            helper: socket,
+            mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new()),
+            started: Instant::now(),
+        });
+        let _owners = (
+            open_slot(&shared, 1000, true),
+            open_slot(&shared, 1001, true),
+        );
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        mounts(&shared).insert(1001, mounted_entry("/home/v/vault", None));
+        let unmounting = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                ask_holder(
+                    &shared,
+                    Request::Unmount {
+                        path: "/home/u/vault".into(),
+                    },
+                )
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let other = handle(
+            &shared,
+            HolderRequest {
+                uid: 1001,
+                gid: 100,
+                pid: 0,
+                start_ticks: 0,
+                request: Request::MountStatus,
+            },
+            Vec::new(),
+        );
+        assert!(other.ok);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "another user waited on the table: {:?}",
+            started.elapsed()
+        );
+        assert!(mounts(&shared).contains_key(&1001));
+        assert!(unmounting.join().expect("joins").ok, "taken down already");
+        assert!(!mounts(&shared).contains_key(&1000));
+        helper.join().expect("joins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a user's unmount waits on the helper, the vault still counts as mounted for that
+    /// user: a lock and a second mount are refused, and when the helper fails the unmount the
+    /// mount is back in the table, never dropped behind the daemon's back.
+    #[test]
+    fn a_mount_being_taken_down_still_counts_as_mounted_until_the_helper_answers() {
+        use std::os::unix::net::UnixListener;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("root")
+            .join(format!(
+                "target/tmp-tests/failing-helper-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("h.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let helper = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = recv_frame(&stream, 8192, 0).expect("a request");
+            std::thread::sleep(Duration::from_millis(1000));
+            let code = crypthix_fs::helper_proto::Status::MountFailed.code();
+            send_frame(&stream, &[code], &[]).expect("answer");
+        });
+        let shared = shared_with_helper(true, socket);
+        // An owner that answers nothing: a request that reaches it fails instead of waiting.
+        let owner = open_slot(&shared, 1000, true);
+        std::thread::spawn(move || while owner.recv().is_ok() {});
+        mounts(&shared).insert(1000, mounted_entry("/home/u/vault", None));
+        let unmounting = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                ask_holder(
+                    &shared,
+                    Request::Unmount {
+                        path: "/home/u/vault".into(),
+                    },
+                )
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let reply = ask_holder(&shared, Request::Lock);
+        assert!(!reply.ok, "a lock during the unmount was taken");
+        assert!(
+            reply.message.contains("unmount it first"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(
+            &shared,
+            Request::Mount {
+                path: "/home/u/other".into(),
+            },
+        );
+        assert!(!reply.ok, "a second mount during the unmount was taken");
+        assert!(
+            reply.message.contains("already mounted"),
+            "{}",
+            reply.message
+        );
+        let reply = ask_holder(&shared, Request::MountStatus);
+        assert!(
+            reply
+                .fields
+                .contains(&("mounted".to_owned(), Field::Bool(true))),
+            "{:?}",
+            reply.fields
+        );
+        let reply = unmounting.join().expect("joins");
+        assert!(!reply.ok, "the helper failed the unmount");
+        assert!(
+            ask_holder(&shared, Request::MountStatus)
+                .fields
+                .contains(&("path".to_owned(), Field::Str("/home/u/vault".into()))),
+            "the mount is back in the table"
+        );
+        helper.join().expect("joins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_poisoned_or_given_up_vault_is_never_reached_into() {
+        let slot: SharedVault = Arc::new(Mutex::new(None));
+        assert!(with_vault(&slot, |_| ()).is_none(), "nothing to run on");
+        let poisoned = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().expect("not yet poisoned");
+            panic!("a thread of the mount fails while it holds the vault");
+        })
+        .join();
+        assert!(slot.is_poisoned());
+        assert!(
+            with_vault(&slot, |_| ()).is_none(),
+            "a poisoned lock is refused"
+        );
+        let summary = Arc::new(Mutex::new(Some(dummy_summary())));
+        give_up(&summary, &slot);
+        assert!(summary.lock().expect("lock").is_none());
+    }
+
+    #[test]
+    fn a_mount_path_that_the_helper_would_refuse_is_refused_here_first() {
+        let shared = shared_with(true);
+        for path in ["relative", "/a/../b", "/a//b", "/", ""] {
+            let reply = ask_holder(&shared, Request::Mount { path: path.into() });
+            assert_eq!(
+                (reply.ok, reply.code),
+                (false, Some(ErrorCode::Usage)),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_credential_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
+        assert_eq!(
+            recovery(&[b'a'; MAX_SECRET]).map(|t| t.len()),
+            Ok(MAX_SECRET)
+        );
+        let error = recovery(&[b'a'; MAX_SECRET + 1]).expect_err("over the limit");
+        assert!(error.contains("longer than the limit"), "{error}");
+        let mut over_with_newline = vec![b'a'; MAX_SECRET + 1];
+        over_with_newline.push(b'\n');
+        assert!(recovery(&over_with_newline).is_err());
+        // The pipe read is bounded too: line ends do not make it unbounded.
+        assert!(recovery(&vec![b'\n'; MAX_READ + 1]).is_err());
+        // The newline a script adds is not counted against the limit.
+        let mut with_newline = vec![b'a'; MAX_SECRET];
+        with_newline.push(b'\n');
+        assert_eq!(recovery(&with_newline).map(|t| t.len()), Ok(MAX_SECRET));
+    }
+
+    #[test]
+    fn trailing_line_ends_are_cut_and_nothing_else() {
+        assert_eq!(recovery(b"words here\r\n\n"), Ok("words here".to_owned()));
+        assert_eq!(recovery(b" a b \n"), Ok(" a b ".to_owned()));
+        assert_eq!(recovery(b"a\nb\n"), Ok("a\nb".to_owned()));
+    }
+
+    #[test]
+    fn an_empty_or_unreadable_credential_is_refused() {
+        assert!(recovery(b"").expect_err("empty").contains("empty"));
+        assert!(
+            recovery(b"\n\r\n")
+                .expect_err("only line ends")
+                .contains("empty")
+        );
+        assert!(
+            recovery(&[0xff, 0xfe])
+                .expect_err("bytes")
+                .contains("not text")
+        );
+    }
+
+    #[test]
+    fn a_pipe_that_its_writer_still_holds_is_an_error_and_not_a_wait() {
+        let (r, w) = rustix::pipe::pipe().expect("pipe");
+        let mut writer = File::from(w);
+        writer.write_all(b"abc").expect("writes");
+        let error = read_credential(r, true)
+            .map(|_| ())
+            .expect_err("still open");
+        assert!(error.contains("not closed by its writer"), "{error}");
+    }
+
+    fn put(path: &str) -> (Cmd, Receiver<HolderReply>) {
+        let (reply, answers) = mpsc::channel();
+        let source = File::open("/dev/null").expect("open");
+        let job = PutJob {
+            path: IndexPath::try_new(path.as_bytes()).expect("path"),
+            class: ObjectClass::Ordinary,
+            source,
+        };
+        (
+            Cmd::Put {
+                path: path.to_owned(),
+                job,
+                reply,
+            },
+            answers,
+        )
+    }
+
+    fn first(cmd: Cmd) -> (String, PutJob, Sender<HolderReply>) {
+        match cmd {
+            Cmd::Put { path, job, reply } => (path, job, reply),
+            _ => unreachable!("a put"),
+        }
+    }
+
+    /// FS-59: the puts that wait together share a commit, at most `MAX_GROUP`, at exactly that
+    /// value and one above.
+    #[test]
+    fn a_group_takes_up_to_max_group_puts_and_the_next_waits() {
+        for (queued, group, left) in [
+            (MAX_GROUP - 1, MAX_GROUP - 1, 0),
+            (MAX_GROUP, MAX_GROUP, 0),
+            (MAX_GROUP + 1, MAX_GROUP, 1),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut keep = Vec::new();
+            let (head, answers) = put("p0");
+            keep.push(answers);
+            for n in 1..queued {
+                let (cmd, answers) = put(&format!("p{n}"));
+                keep.push(answers);
+                tx.send(cmd).expect("queued");
+            }
+            let mut pending = VecDeque::new();
+            let taken = collect_group(first(head), &mut pending, &rx);
+            assert_eq!(taken.len(), group, "{queued} queued");
+            let waiting = pending.len() + rx.try_iter().count();
+            assert_eq!(waiting, left, "{queued} queued");
+        }
+    }
+
+    #[test]
+    fn a_second_put_of_one_path_and_any_other_command_wait_their_turn_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let (head, _a) = put("same");
+        let (again, _b) = put("same");
+        let (other, _c) = put("other");
+        tx.send(again).expect("queued");
+        tx.send(other).expect("queued");
+        let mut pending = VecDeque::new();
+        let taken = collect_group(first(head), &mut pending, &rx);
+        assert_eq!(
+            taken.len(),
+            1,
+            "the second put of a path starts the next commit"
+        );
+        // The put of another path behind it is not taken out of order either.
+        assert_eq!(pending.len(), 1);
+        assert_eq!(rx.try_iter().count(), 1);
+        let (lock, _) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(Cmd::Lock(lock)).expect("queued");
+        let (head, _d) = put("x");
+        let mut pending = VecDeque::new();
+        assert_eq!(collect_group(first(head), &mut pending, &rx2).len(), 1);
+        assert!(matches!(pending.pop_front(), Some(Cmd::Lock(_))));
+    }
+
+    #[test]
+    fn failed_unlocks_cost_nothing_at_first_then_double_up_to_a_cap_and_a_success_clears_them() {
+        let mut backoff = Backoff::default();
+        let t0 = Instant::now();
+        for n in 1..=FREE_FAILURES {
+            assert_eq!(backoff.failed(7, t0), n);
+            assert_eq!(backoff.allow(7, t0), Ok(()), "failure {n} is free");
+        }
+        backoff.failed(7, t0);
+        assert_eq!(backoff.allow(7, t0), Err(Duration::from_secs(1)));
+        assert_eq!(backoff.allow(7, t0 + Duration::from_secs(1)), Ok(()));
+        backoff.failed(7, t0);
+        assert_eq!(backoff.allow(7, t0), Err(Duration::from_secs(2)));
+        for _ in 0..40 {
+            backoff.failed(7, t0);
+        }
+        assert_eq!(backoff.allow(7, t0), Err(MAX_BACKOFF), "capped");
+        assert_eq!(backoff.allow(8, t0), Ok(()), "another user is not slowed");
+        backoff.succeeded(7);
+        assert_eq!(backoff.allow(7, t0), Ok(()));
+        assert_eq!(backoff.failed(7, t0), 1, "the count starts again");
+    }
+
+    #[test]
+    fn file_systems_that_another_program_serves_are_told_from_local_ones() {
+        for magic in [0x6573_5546, 0x6969, 0x517B, 0xFE53_4D42, 0xFF53_4D42] {
+            assert!(can_stall(magic), "{magic:#x}");
+        }
+        // ext4, btrfs, xfs, tmpfs, overlayfs.
+        for magic in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994, 0x794C_7630] {
+            assert!(!can_stall(magic), "{magic:#x}");
+        }
+        let file = File::open("/dev/null").expect("open");
+        assert!(is_local(&OwnedFd::from(file)));
+    }
+
+    #[test]
+    fn a_failure_that_is_too_long_still_goes_out_as_a_reply_that_decodes() {
+        let long = "x".repeat(10 * MAX_FRAME);
+        let (a, b) = UnixStream::pair().expect("pair");
+        send_reply(&a, &fail(ErrorCode::Failed, &long)).expect("sent");
+        let (body, _) = recv_frame(&b, MAX_FRAME, 0).expect("received");
+        let reply = HolderReply::decode(&body).expect("decodes");
+        assert_eq!(reply.code, Some(ErrorCode::Failed));
+        // A success that is over the frame is replaced by a refusal.
+        let big = success(
+            (0..MAX_FIELDS)
+                .map(|n| (format!("k{n}"), Field::Str("y".repeat(4096))))
+                .collect(),
+        );
+        send_reply(&a, &big).expect("sent");
+        let (body, _) = recv_frame(&b, MAX_FRAME, 0).expect("received");
+        assert_eq!(
+            HolderReply::decode(&body).expect("decodes").code,
+            Some(ErrorCode::Internal)
+        );
+    }
+
+    fn status_of(stream: &UnixStream, uid: u32) -> HolderReply {
+        let body = HolderRequest {
+            uid,
+            gid: 100,
+            pid: 0,
+            start_ticks: 0,
+            request: Request::Status,
+        }
+        .encode()
+        .expect("encodes");
+        send_frame(stream, &body, &[]).expect("sent");
+        let (body, _) = recv_frame(stream, MAX_FRAME, 0).expect("an answer");
+        HolderReply::decode(&body).expect("decodes")
+    }
+
+    /// R-8: the key holder bounds the sessions of each user itself, as the front does, so a
+    /// session the front gave up on (its wait ran out while the vault's owner was busy) cannot
+    /// pile up behind it; and a session speaks for the one user it started with.
+    #[test]
+    fn one_user_holds_at_most_its_share_of_sessions_and_a_session_keeps_its_user() {
+        let shared = Arc::new(Shared {
+            root: StoreRoot::new(PathBuf::from("/nonexistent"), 0),
+            vaults: Mutex::new(HashMap::new()),
+            guesses: Mutex::new(Backoff::default()),
+            sessions: Mutex::new(HashMap::new()),
+            mounter: Mounter::default(),
+            helper: PathBuf::from("/nonexistent/helper.sock"),
+            mounts: Mutex::new(HashMap::new()),
+            admin: AdminLink::default(),
+            presence: Mutex::new(PresenceGate::new()),
+            started: Instant::now(),
+        });
+        let start = || {
+            let (mine, theirs) = UnixStream::pair().expect("pair");
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || session(&shared, &theirs));
+            mine
+        };
+        let held: Vec<UnixStream> = (0..crate::front::MAX_PER_USER)
+            .map(|n| {
+                let s = start();
+                assert!(status_of(&s, 1000).ok, "session {n}");
+                s
+            })
+            .collect();
+        let over = start();
+        assert_eq!(status_of(&over, 1000).code, Some(ErrorCode::Busy));
+        assert!(status_of(&start(), 1001).ok, "another user still gets in");
+        // A session that ends gives its user's place back.
+        drop(held);
+        let mut tries = 0;
+        while !status_of(&start(), 1000).ok {
+            tries += 1;
+            assert!(tries < 1000, "the places were not given back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mixed = start();
+        assert!(status_of(&mixed, 1002).ok);
+        assert_eq!(status_of(&mixed, 1003).code, Some(ErrorCode::Refused));
+    }
+}

@@ -1,7 +1,10 @@
 //! The measured targets of the item (release build, a real disk, nothing else running):
 //! `cargo test --release -p crypthix-cli --test perf -- --ignored --nocapture --test-threads=1`
 //! with `CRYPTHIX_PERF_DIR` naming the folder on the disk to measure. Argon2id is left out of
-//! the times by unlocking with the recovery text, which runs no key derivation.
+//! the times by unlocking with the recovery text, which runs no key derivation. Last measured
+//! 2026-12-06 (quiet): init without Argon2id 90 ms against 1 s, met. The vault of 100,000 files
+//! (about 40 minutes to build) was not built that day, so its `status` and `verify` targets were
+//! not measured again; the Phase 1 values stand.
 #![cfg(target_os = "linux")]
 #![allow(clippy::print_stderr, reason = "a measurement prints its table")]
 
@@ -221,6 +224,7 @@ fn fill(
             .map(|i| {
                 let n = round * batch + i;
                 Change::PutFile {
+                    fs_attrs: None,
                     path: IndexPath::try_new(format!("d{:03}/f{n:06}", n % 500).as_bytes())
                         .expect("path"),
                     class: ObjectClass::Ordinary,

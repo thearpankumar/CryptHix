@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 use crypthix_types::id::Epoch;
 
+use crate::write::commit::Facts;
+
 use crate::blob::MetaKind;
 use crate::error::WriteError;
 use crate::read::{TreeRoots, VaultReader};
@@ -134,6 +136,7 @@ impl Writer<'_> {
             return Err(crypthix_types::format_error::FormatError::Limit.into());
         }
         let commit = params.commit;
+        crate::write::commit::check_log_inputs(commit)?;
         let active = &commit.inputs.active_epoch;
         let epoch = active.epoch();
         // Epoch set first, so a refused rotation stores nothing.
@@ -215,6 +218,7 @@ impl Writer<'_> {
             min_format_version: commit.min_format_version,
             features: commit.features,
             now: commit.now,
+            log: commit.log,
         };
         let stats = RotateStats {
             nodes: written.out.nodes.stored().len() as u64,
@@ -223,14 +227,27 @@ impl Writer<'_> {
             dek_wraps: written.roots.key_table.count,
             pack_key_wraps: base.pack_table().count,
         };
+        let facts = Facts::new(&[], 0, Some(rotation_of(base, epoch)?));
         let outcome = self.seal_and_put(
             crate::write::Base::After(base),
             written.roots,
             &sealed,
             written.candidates,
+            &facts,
         )?;
         Ok((outcome, stats))
     }
+}
+
+/// The rotation that the genome log is told of: from the epoch active in `base` to `to`.
+fn rotation_of(base: &OpenedRoot, to: Epoch) -> Result<crate::write::Rotation, WriteError> {
+    let from = base
+        .epochs()
+        .iter()
+        .find(|entry| entry.state == EpochState::Active)
+        .map(|entry| entry.epoch)
+        .ok_or(WriteError::EpochMismatch)?;
+    Ok(crate::write::Rotation { from, to })
 }
 
 /// What a rotation stored.

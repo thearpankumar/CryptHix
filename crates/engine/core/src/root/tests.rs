@@ -8,7 +8,9 @@ use crypthix_crypto::key::KdfKey;
 use crypthix_crypto::label::{HashLabel, SigLabel};
 use crypthix_types::cbor::{Document, Limits};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, DeviceSetSeq, Epoch, KeyringGen, RootSeq};
+use crypthix_types::id::{
+    DeviceId, DeviceSetSeq, Epoch, KeyringGen, LogEntryId, LogHead, LogSeq, RootSeq,
+};
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::{Features, FileType};
 
@@ -16,6 +18,7 @@ use super::test_support::{Fixture, Resign, device, map_with_extra, pad, plain_of
 use super::*;
 use crate::error::{ReadError, WriteError};
 use crate::table::test_support::hash as hash_of;
+use crate::table::test_support::{bstr, map, uint};
 
 /// The signature of a root file's envelope.
 fn signature_of(file: &[u8]) -> [u8; 64] {
@@ -163,7 +166,7 @@ fn a_successor_names_its_predecessor_and_may_follow_it() {
 fn a_writer_refuses_a_write_with_an_unknown_ro_compat_bit_the_configs_included() {
     let mut fx = Fixture::new();
     let mut draft = Fixture::draft();
-    draft.features = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
+    draft.features = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
     assert_eq!(
         write_code(&fx.try_seal(None, &draft)),
         fail(FormatError::Feature)
@@ -983,7 +986,8 @@ fn a_reserved_field_without_its_feature_bit_is_refused_when_the_root_is_opened()
     let fx = Fixture::new();
     let file = first(&fx);
     let content = Fixture::draft().content;
-    let plain = pad(&map_with_extra(&plain_of(&content), 2, vec![0x01]));
+    let head = map(&[(-1, uint(1)), (-2, bstr(&[1; 32]))]);
+    let plain = pad(&map_with_extra(&plain_of(&content), 2, head));
     let sealed = fx.seal_plain(1, &plain);
     let forged = Fixture::forge(&file, |f| f.fields.sealed = sealed.clone());
     assert_eq!(code(&fx.open(&forged, &NOTHING)), fail(FormatError::Schema));
@@ -1802,4 +1806,83 @@ fn a_keyring_generation_never_goes_down_from_one_root_to_the_next() {
     assert_eq!(state.keyring_gen(), None);
     assert_eq!(next.check_keyring_gen(&state), Ok(()));
     assert!(fx.open(higher.bytes(), &LastAccepted::Root(state)).is_ok());
+}
+
+// ---- The genome log: feature bit 0 and the head the root commits to (FS-85) ----
+
+fn log_draft(head: Option<LogHead>) -> RootDraft {
+    let mut draft = Fixture::draft();
+    draft.features = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
+    draft.content.log_head = head;
+    draft
+}
+
+fn head(seq: u64, byte: u8) -> LogHead {
+    LogHead {
+        seq: LogSeq::try_new(seq).expect("non-zero"),
+        hash: LogEntryId::try_from_bytes([byte; 32]).expect("non-zero"),
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn a_writer_that_knows_the_log_bit_writes_a_root_with_its_head_and_a_reader_opens_it() {
+    let fx = Fixture::new();
+    let sealed = fx
+        .try_seal(None, &log_draft(Some(head(3, 7))))
+        .expect("seals");
+    let opened = fx.open(sealed.bytes(), &NOTHING).expect("opens");
+    assert_eq!(opened.log_head(), Some(head(3, 7)));
+    assert_eq!(
+        opened.verified().features(),
+        Features::new(0, 1 << Features::RO_COMPAT_LOG, 0)
+    );
+    // A root with no bit has no head to show.
+    let plain = fx.open(fx.seal(None).bytes(), &NOTHING).expect("opens");
+    assert_eq!(plain.log_head(), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn a_root_with_the_log_bit_and_no_head_or_a_head_and_no_bit_is_never_written() {
+    let fx = Fixture::new();
+    assert_eq!(
+        write_code(&fx.try_seal(None, &log_draft(None))),
+        fail(FormatError::Schema)
+    );
+    let mut stray = Fixture::draft();
+    stray.content.log_head = Some(head(1, 1));
+    assert_eq!(
+        write_code(&fx.try_seal(None, &stray)),
+        fail(FormatError::Schema)
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn the_log_head_of_a_root_is_checked_against_the_head_a_device_saw() {
+    // Rollback: a head behind the one seen; Fork: another hash at the same sequence number;
+    // a root whose bit is gone while a head was seen; and a head that moved on is accepted.
+    let fx = Fixture::new();
+    let sealed = fx
+        .try_seal(None, &log_draft(Some(head(5, 7))))
+        .expect("seals");
+    let opened = fx.open(sealed.bytes(), &NOTHING).expect("opens");
+    assert_eq!(opened.check_log_head(None), Ok(()));
+    assert_eq!(opened.check_log_head(Some(head(5, 7))), Ok(()));
+    assert_eq!(opened.check_log_head(Some(head(4, 1))), Ok(()));
+    assert_eq!(
+        opened.check_log_head(Some(head(6, 7))),
+        Err(FormatError::Rollback)
+    );
+    assert_eq!(
+        opened.check_log_head(Some(head(5, 8))),
+        Err(FormatError::Fork)
+    );
+    let plain = fx.open(fx.seal(None).bytes(), &NOTHING).expect("opens");
+    assert_eq!(plain.check_log_head(None), Ok(()));
+    assert_eq!(
+        plain.check_log_head(Some(head(1, 1))),
+        Err(FormatError::Rollback)
+    );
 }

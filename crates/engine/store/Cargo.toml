@@ -28,5 +28,9 @@ crypthix-testkit.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
+[[bench]]
+name = "gc_stale_leaves"
+harness = false
+
 [lints]
 workspace = true

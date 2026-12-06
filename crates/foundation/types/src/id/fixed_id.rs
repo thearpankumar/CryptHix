@@ -128,6 +128,13 @@ fixed_id!(
     clear
 );
 fixed_id!(
+    /// The hash of a genome log entry, `H(hash/log-chain, entry)`, which names the segment that
+    /// ends with the entry (format spec 15).
+    LogEntryId,
+    32,
+    clear
+);
+fixed_id!(
     /// A shard ID: the BLAKE3 hash of the whole shard file, used as its name.
     ShardId,
     32,

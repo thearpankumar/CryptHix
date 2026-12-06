@@ -1,0 +1,454 @@
+//! The API message parsers and framing (M-29, T-19): no input panics or allocates past its bound,
+//! what the request parser accepts is exactly what an independent reading (`serde_json`) accepts
+//! and means (with exactly the keys of its method), what the answer reader accepts is what that
+//! reading gives, the messages between the daemon's processes (the front and the key holder, the
+//! mount process and the key holder, the mount process and the decider) decode only to what they
+//! encode back to byte for byte, and an answer the daemon renders is JSON that reads back to the
+//! text it was given.
+
+use crypthix_api::admin_channel::{AdminAsk, AdminReply};
+use crypthix_api::frame::{FrameError, read_frame};
+use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
+use crypthix_api::request::{
+    ErrorCode, Field, Request, RequestError, error_response, ok_response, parse_answer,
+    parse_request,
+};
+use crypthix_api::vault_channel::{self, Answer, Ask, Question, Ruling};
+
+/// Checks one parse against the independent reading. Split out so a test can show that a
+/// disagreement is caught.
+///
+/// # Panics
+///
+/// If the parser accepted what the oracle refuses, or read another meaning.
+pub fn check(
+    data: &[u8],
+    ours: &Result<(u64, Request), RequestError>,
+    oracle: &Result<serde_json::Value, serde_json::Error>,
+) {
+    let Ok((id, request)) = ours else {
+        return;
+    };
+    assert!(
+        data.len() <= 64 * 1024,
+        "accepted a message over the size limit"
+    );
+    let value = oracle
+        .as_ref()
+        .expect("the oracle refuses a message the parser accepted");
+    let object = value.as_object().expect("an accepted message is an object");
+    assert_eq!(
+        object.get("id").and_then(serde_json::Value::as_u64),
+        Some(*id)
+    );
+    let method = object
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .expect("method");
+    let path = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let flag = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let (allowed, required) = keys_of(request);
+    for key in object.keys() {
+        assert!(
+            ["id", "method"].contains(&key.as_str()) || allowed.contains(&key.as_str()),
+            "a key beyond the method's own was accepted: {key}"
+        );
+    }
+    for key in required {
+        assert!(
+            object.contains_key(*key),
+            "a required key is missing: {key}"
+        );
+    }
+    match request {
+        Request::Status => assert_eq!(method, "status"),
+        Request::Lock => assert_eq!(method, "lock"),
+        Request::Verify => assert_eq!(method, "verify"),
+        Request::Log => assert_eq!(method, "log"),
+        Request::Rotate => assert_eq!(method, "rotate"),
+        Request::Prompts => assert_eq!(method, "prompts"),
+        Request::Approve {
+            id,
+            decision,
+            polkit,
+        } => check_approve(object, method, *id, decision.as_str(), *polkit),
+        Request::Unlock { recovery } => {
+            assert_eq!(method, "unlock");
+            assert_eq!(*recovery, flag("recovery"));
+        }
+        Request::Put { path: p, secret } => {
+            assert_eq!(method, "put");
+            assert_eq!(Some(p.clone()), path("path"));
+            assert_eq!(*secret, flag("secret"));
+        }
+        Request::Get { path: p } => {
+            assert_eq!(method, "get");
+            assert_eq!(Some(p.clone()), path("path"));
+        }
+        Request::Mount { path: p } => {
+            assert_eq!(method, "mount");
+            assert_eq!(Some(p.clone()), path("path"));
+        }
+        Request::Unmount { path: p } => {
+            assert_eq!(method, "unmount");
+            assert_eq!(Some(p.clone()), path("path"));
+        }
+        Request::MountStatus => assert_eq!(method, "mount_status"),
+        Request::AgentFeed { agent } => {
+            assert_eq!(method, "agent_feed");
+            assert_eq!(agent.clone(), path("agent").unwrap_or_default());
+        }
+        Request::Review { polkit } => {
+            assert_eq!(method, "review");
+            assert_eq!(*polkit, flag("polkit"));
+        }
+        Request::AgentAdd { section, polkit } => {
+            assert_eq!(method, "agent_add");
+            assert_eq!(Some(section.clone()), path("section"));
+            assert_eq!(*polkit, flag("polkit"));
+        }
+        Request::AgentScope { cgroup, id } => check_scope(object, method, cgroup, *id),
+        Request::Rules => assert_eq!(method, "rules"),
+        Request::Revoke { rule, policy } => check_revoke(object, method, *rule, policy),
+        _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// A launcher scope names its control group and a scope number.
+fn check_scope(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    cgroup: &str,
+    id: u64,
+) {
+    assert_eq!(method, "agent_scope");
+    assert_eq!(
+        object.get("cgroup").and_then(serde_json::Value::as_str),
+        Some(cgroup)
+    );
+    assert_eq!(
+        object.get("scope_id").and_then(serde_json::Value::as_u64),
+        Some(id)
+    );
+}
+
+/// A revocation names a rule by a number and the policy by 64 hex digits.
+fn check_revoke(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    rule: u32,
+    policy: &[u8; 32],
+) {
+    assert_eq!(method, "revoke");
+    assert_eq!(
+        object.get("rule").and_then(serde_json::Value::as_u64),
+        Some(u64::from(rule))
+    );
+    let hex = object
+        .get("policy")
+        .and_then(serde_json::Value::as_str)
+        .expect("policy");
+    assert_eq!(hex.len(), 64, "a hash is 64 digits");
+    assert_eq!(
+        crypthix_api::request::hash_hex(policy),
+        hex.to_ascii_lowercase()
+    );
+}
+
+/// The keys each method may carry besides `id` and `method`, and the ones it needs.
+fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static str]) {
+    match request {
+        Request::Status
+        | Request::Lock
+        | Request::Verify
+        | Request::Log
+        | Request::Rotate
+        | Request::Prompts
+        | Request::Rules
+        | Request::MountStatus => (&[], &[]),
+        Request::Revoke { .. } => (&["rule", "policy"], &["rule", "policy"]),
+        Request::Approve { .. } => (&["prompt", "answer", "polkit"], &["prompt", "answer"]),
+        Request::AgentFeed { .. } => (&["agent"], &[]),
+        Request::Review { .. } => (&["polkit"], &[]),
+        Request::AgentAdd { .. } => (&["section", "polkit"], &["section"]),
+        Request::AgentScope { .. } => (&["cgroup", "scope_id"], &["cgroup", "scope_id"]),
+        Request::Unlock { .. } => (&["recovery"], &[]),
+        Request::Put { .. } => (&["path", "secret"], &["path"]),
+        Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {
+            (&["path"], &["path"])
+        }
+        _ => panic!("a request the harness does not know"),
+    }
+}
+
+/// The meaning of an accepted `approve`, read from the oracle's object.
+fn check_approve(
+    object: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+    id: u64,
+    answer: &str,
+    polkit: bool,
+) {
+    assert_eq!(method, "approve");
+    assert_eq!(
+        object.get("prompt").and_then(serde_json::Value::as_u64),
+        Some(id)
+    );
+    assert_eq!(
+        object.get("answer").and_then(serde_json::Value::as_str),
+        Some(answer)
+    );
+    assert_eq!(
+        polkit,
+        object
+            .get("polkit")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    );
+}
+
+/// Checks the answer reader against the independent reading.
+///
+/// # Panics
+///
+/// If the reader accepted what the oracle refuses or read another meaning.
+fn check_answer(data: &[u8]) {
+    let Ok(answer) = parse_answer(data) else {
+        return;
+    };
+    let value: serde_json::Value =
+        serde_json::from_slice(data).expect("the oracle refuses an answer the reader accepted");
+    assert_eq!(value["id"].as_u64(), Some(answer.id));
+    assert_eq!(value["ok"].as_bool(), Some(answer.ok));
+    if answer.ok {
+        let result = value["result"].as_object().expect("a result object");
+        assert_eq!(result.len(), answer.fields.len(), "fields lost or invented");
+        for key in result.keys() {
+            assert!(answer.fields.contains_key(key), "field {key} lost");
+        }
+    } else {
+        assert_eq!(value["error"]["code"].as_str(), Some(answer.code.as_str()));
+        assert_eq!(
+            value["error"]["message"].as_str(),
+            Some(answer.message.as_str())
+        );
+    }
+}
+
+/// Checks the messages between the daemon's two processes: a message that decodes encodes back
+/// to the same bytes (there is one reading), and one that cannot be written within the limits is
+/// one that is over the frame.
+///
+/// # Panics
+///
+/// If a message decodes to something that does not encode back to it.
+fn check_internal(data: &[u8]) {
+    if let Ok(request) = HolderRequest::decode(data) {
+        assert_eq!(
+            request.encode().as_deref(),
+            Ok(data),
+            "a request has two readings"
+        );
+    }
+    if let Ok(reply) = HolderReply::decode(data) {
+        match reply.encode() {
+            Ok(bytes) => assert_eq!(bytes, data, "a reply has two readings"),
+            Err(_) => assert!(
+                data.len() > MAX_FRAME,
+                "a reply within the frame could not be written back"
+            ),
+        }
+        assert_eq!(
+            reply.ok,
+            reply.code.is_none(),
+            "a code on a success or none on a failure"
+        );
+        if let Some(code) = reply.code {
+            assert_eq!(code.as_str().parse::<ErrorCode>(), Ok(code));
+        }
+    }
+    // The vault channel: one reading, within the limits each side reads.
+    if let Ok(ask) = Ask::decode(data) {
+        assert_eq!(ask.encode().as_deref(), Ok(data), "an ask has two readings");
+        assert!(data.len() <= vault_channel::MAX_ASK);
+    }
+    if let Ok(answer) = Answer::decode(data) {
+        assert_eq!(
+            answer.encode().as_deref(),
+            Ok(data),
+            "an answer has two readings"
+        );
+        assert!(data.len() <= vault_channel::MAX_ANSWER);
+        if let Answer::Failed(code) = answer {
+            assert!((1..=4095).contains(&code));
+        }
+    }
+    // The channel between the key holder and the decider for prompts and policy changes.
+    if let Ok(ask) = AdminAsk::decode(data) {
+        assert_eq!(
+            ask.encode().as_deref(),
+            Ok(data),
+            "an admin ask has two readings"
+        );
+    }
+    if let Ok(reply) = AdminReply::decode(data) {
+        assert_eq!(
+            reply.encode().as_deref(),
+            Ok(data),
+            "an admin reply has two readings"
+        );
+    }
+    // The decider's channel: one reading, within its limits.
+    if let Ok(question) = Question::decode(data) {
+        assert_eq!(
+            question.encode().as_deref(),
+            Ok(data),
+            "a question has two readings"
+        );
+        assert!(data.len() <= vault_channel::MAX_QUESTION);
+    }
+    if let Ok(ruling) = Ruling::decode(data) {
+        assert_eq!(
+            ruling.encode().as_deref(),
+            Ok(data),
+            "a ruling has two readings"
+        );
+        assert!(data.len() <= vault_channel::MAX_RULING);
+    }
+}
+
+/// Runs the properties on `data`.
+///
+/// # Panics
+///
+/// If a property fails.
+pub fn api_message(data: &[u8]) {
+    let ours = parse_request(data);
+    let oracle: Result<serde_json::Value, _> = serde_json::from_slice(data);
+    check(data, &ours, &oracle);
+    check_answer(data);
+    check_internal(data);
+
+    // Framing: whatever the bytes claim, a frame over the limit is refused without reading it,
+    // and one within it is exactly the claimed bytes.
+    match read_frame(&mut &data[..], 4096) {
+        Ok(body) => {
+            assert!(body.len() <= 4096);
+            assert_eq!(&data[4..4 + body.len()], &body[..]);
+        }
+        Err(FrameError::TooLong) => {
+            let claimed = data
+                .get(..4)
+                .map(|h| u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+            assert!(claimed.is_some_and(|n| n > 4096));
+        }
+        Err(FrameError::Closed) => assert_eq!(data.len(), 0),
+        Err(FrameError::Io(_)) => assert!(data.len() < 4 + 4096),
+    }
+
+    // An answer carrying the input as text is JSON that gives the text back.
+    let text = String::from_utf8_lossy(data).into_owned();
+    let answer = error_response(7, ErrorCode::Failed, &text);
+    let read: serde_json::Value = serde_json::from_slice(&answer).expect("the answer is JSON");
+    assert_eq!(read["error"]["message"].as_str(), Some(text.as_str()));
+    let answer = ok_response(7, &[("text", Field::Str(text.clone()))]);
+    let read: serde_json::Value = serde_json::from_slice(&answer).expect("the answer is JSON");
+    assert_eq!(read["result"]["text"].as_str(), Some(text.as_str()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "the oracle refuses")]
+    fn a_message_the_oracle_refuses_but_the_parser_accepted_is_caught() {
+        let ours = Ok((1, Request::Status));
+        let oracle: Result<serde_json::Value, _> = serde_json::from_slice(b"{");
+        check(b"{", &ours, &oracle);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion")]
+    fn another_meaning_is_caught() {
+        let ours = Ok((1, Request::Status));
+        let data = br#"{"id":2,"method":"status"}"#;
+        let oracle: Result<serde_json::Value, _> = serde_json::from_slice(data);
+        check(data, &ours, &oracle);
+    }
+
+    #[test]
+    #[should_panic(expected = "a key beyond the method's own")]
+    fn a_key_the_method_does_not_take_is_caught_whatever_the_count() {
+        // Three keys is what `unlock` and `get` have with their one extra key, so a count alone
+        // would not see this.
+        let data = br#"{"id":1,"method":"unlock","x":1}"#;
+        let ours = Ok((1, Request::Unlock { recovery: false }));
+        let oracle: Result<serde_json::Value, _> = serde_json::from_slice(data);
+        check(data, &ours, &oracle);
+    }
+
+    #[test]
+    #[should_panic(expected = "a key beyond the method's own")]
+    fn a_put_with_an_unknown_key_is_caught() {
+        let data = br#"{"id":1,"method":"put","path":"a","x":1}"#;
+        let ours = Ok((
+            1,
+            Request::Put {
+                path: "a".into(),
+                secret: false,
+            },
+        ));
+        let oracle: Result<serde_json::Value, _> = serde_json::from_slice(data);
+        check(data, &ours, &oracle);
+    }
+
+    #[test]
+    fn an_answer_is_read_as_the_oracle_reads_it() {
+        check_answer(br#"{"id":1,"ok":true,"result":{"a":1}}"#);
+        check_answer(br#"{"id":1,"ok":false,"error":{"code":"locked","message":"m"}}"#);
+        check_answer(b"not json");
+    }
+
+    #[test]
+    fn the_internal_messages_have_one_reading() {
+        let request = HolderRequest {
+            uid: 5,
+            gid: 6,
+            pid: 0,
+            start_ticks: 0,
+            request: Request::Get { path: "a".into() },
+        };
+        check_internal(&request.encode().expect("encodes"));
+        let reply = HolderReply::failure(ErrorCode::Locked, "x");
+        check_internal(&reply.encode().expect("encodes"));
+        check_internal(&[1, 0, 0]);
+        let ask = Ask::Read {
+            path: b"a".to_vec(),
+            offset: 1,
+            len: 2,
+        };
+        check_internal(&ask.encode().expect("encodes"));
+        check_internal(&Answer::Failed(2).encode().expect("encodes"));
+        check_internal(&[vault_channel::DATA, 1]);
+        check_internal(&Question::Classify(b"a".to_vec()).encode().expect("encodes"));
+        check_internal(&Ruling::Refused("x".into()).encode().expect("encodes"));
+    }
+
+    #[test]
+    fn a_plain_request_passes() {
+        api_message(br#"{"id":2,"method":"put","path":"a","secret":true}"#);
+        api_message(b"");
+        api_message(&[0xff; 9]);
+    }
+}

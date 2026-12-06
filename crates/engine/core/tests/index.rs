@@ -508,6 +508,7 @@ fn root_of(world: &Vault) -> (Vec<u8>, ConfigFacts, DeviceSetFacts) {
             device_id,
             cert_hash: hash::hash(HashLabel::File, b"cert"),
             status: DeviceStatus::Active,
+            revoked_at: None,
         }],
     };
     let certificate = VerifiedCertificate::from_verified(
@@ -552,6 +553,7 @@ fn root_of(world: &Vault) -> (Vec<u8>, ConfigFacts, DeviceSetFacts) {
                 name: "laptop".to_owned(),
             }],
             superseded_share_sets: Vec::new(),
+            log_head: None,
         },
     };
     let sealed = seal_root(&inputs, &signer, Predecessor::First, &draft).expect("seals");

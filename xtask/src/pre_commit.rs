@@ -174,6 +174,8 @@ fn checks() -> Result<(), String> {
             "crypthix-fuzz-harness",
             "--package",
             "crypthix-vector-gen",
+            "--package",
+            "crypthix-demo",
             "--all-targets",
             "--locked",
             "--quiet",

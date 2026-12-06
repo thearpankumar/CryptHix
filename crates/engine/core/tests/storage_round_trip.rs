@@ -153,6 +153,7 @@ fn manifest_of(
         chunks,
         author_device_id: DeviceId::try_from_bytes(DEVICE).expect("non-zero"),
         created_at: 1_700_000_000,
+        fs_attrs: None,
     }
 }
 

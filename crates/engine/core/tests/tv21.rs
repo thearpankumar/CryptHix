@@ -531,6 +531,7 @@ fn manifest_check(test: &Value) -> Result<(), &'static str> {
         chunks: Vec::new(),
         author_device_id: DeviceId::try_from_bytes([7; 16]).expect("non-zero"),
         created_at: 1,
+        fs_attrs: None,
     };
     entry
         .check_manifest(

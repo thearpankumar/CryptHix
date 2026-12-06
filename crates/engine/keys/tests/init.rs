@@ -84,6 +84,7 @@ fn the_first_device_and_the_config_are_made_from_the_vaults_keys_and_read_as_ver
                     device_id,
                     cert_hash: file_hash(&cert_file),
                     status: DeviceStatus::Active,
+                    revoked_at: None,
                 },
                 None,
             )],

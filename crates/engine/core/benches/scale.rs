@@ -1,10 +1,15 @@
 //! What reads and commits cost as a vault grows, with the caches off and on, cold and warm:
-//! `cargo bench -p crypthix-core --bench scale --features vectors`.
+//! `cargo bench -p crypthix-core --bench scale --features vectors`. Last measured 2026-12-06 at 50,000
+//! files, removal of all but 20: node cache off 350 s (123,771 reads), with candidates 39 s, node
+//! cache on 21 s and 10 s; no target. The hole scan of the overlay is no longer quadratic. The
+//! reads of the cache-off row are the commit's 16 MiB pack cache missing: at 20,000 files 6,358
+//! reads become 35 with `CRYPTHIX_PACK_CACHE_MB=256`.
 //!
 //! Environment: `CRYPTHIX_SCALE=quick` (vaults of 100 and 400 files, a 2 MiB file, 3 repeats:
 //! a few seconds, for CI to build and for a quick try), `full` (100, 2,000, 8,000 and 50,000
 //! files, a 16 MiB file, 7 repeats: minutes; the default), `CRYPTHIX_SIZES=100,2000` and
-//! `CRYPTHIX_REPS=n` to choose. Every figure is the median of the repeats with their minimum
+//! `CRYPTHIX_REPS=n` to choose, and `CRYPTHIX_PACK_CACHE_MB=n` to set the commit's pack caches
+//! (16 MiB by default). Every figure is the median of the repeats with their minimum
 //! and maximum. Files are 64 bytes. The backend is in memory, so times are the CPU and memory
 //! cost of the code, not of a disk or a network; backend reads are counted exactly. A commit
 //! always has its own pack cache for the base trees; "caches off" turns off its cache of
@@ -420,6 +425,12 @@ fn run_commits(world: &World<'_>, files: usize) {
     for node_cache in [0, crypthix_core::tree::DEFAULT_NODE_CACHE_BYTES] {
         let mut vault = TestVault::new();
         vault.limits = WriterLimits::DEFAULT.with_node_cache_bytes(node_cache);
+        if let Some(megabytes) = std::env::var("CRYPTHIX_PACK_CACHE_MB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            vault.limits.pack_cache_bytes = megabytes << 20;
+        }
         let state = if node_cache == 0 {
             "node cache off"
         } else {

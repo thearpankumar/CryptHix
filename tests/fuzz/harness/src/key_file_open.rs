@@ -1,10 +1,11 @@
-//! The keyring, epoch, vault signing key and device key files on hostile bytes (FS-32, FS-33,
+//! The keyring, epoch, vault signing key, device key and log key files on hostile bytes (FS-32, FS-33,
 //! FS-36, FS-37, section 9).
 
 use crypthix_crypto::key::{KdfKey, SealKey};
 use crypthix_keys::{
-    KeysError, open_device_key_file, open_epoch_file, open_keyring_file, open_vault_sign_file,
-    seal_device_key_file, seal_epoch_file, seal_keyring_file, seal_vault_sign_file,
+    KeysError, open_device_key_file, open_epoch_file, open_keyring_file, open_log_key_file,
+    open_vault_sign_file, seal_device_key_file, seal_epoch_file, seal_keyring_file,
+    seal_log_key_file, seal_vault_sign_file,
 };
 use crypthix_types::id::VaultId;
 
@@ -16,8 +17,8 @@ fn known(error: &KeysError) {
 }
 
 /// Reads `data` as `mode ‖ key[32] ‖ vault_id[16] ‖ file`: mode 0 a keyring file under the root
-/// key `key`, 1 an epoch file under the keyring key `key`, 2 a vault signing key file and 3 a
-/// device key file under the root key `key`.
+/// key `key`, 1 an epoch file under the keyring key `key`, 2 a vault signing key file, 3 a
+/// device key file and 4 a log key file under the root key `key`.
 ///
 /// A file that opens is sealed again from what it gave and must open to the same key, so a
 /// reader that accepts what it cannot write back, or a key that is not the one in the file,
@@ -42,7 +43,7 @@ pub fn key_file_open(data: &[u8]) {
     let (Ok(vault), Ok(root)) = (VaultId::try_from_bytes(vault), KdfKey::from_bytes(key)) else {
         return;
     };
-    match mode % 4 {
+    match mode % 5 {
         0 => match open_keyring_file(file, &root, &vault) {
             Ok((generation, keyring_key)) => {
                 let again =
@@ -85,6 +86,14 @@ pub fn key_file_open(data: &[u8]) {
                 let again = seal_vault_sign_file(&root, &vault, &master).expect("seals");
                 let second = open_vault_sign_file(&again, &root, &vault).expect("opens again");
                 assert_eq!(second.verifying_key(), master.verifying_key());
+            }
+            Err(error) => known(&error),
+        },
+        4 => match open_log_key_file(file, &root, &vault) {
+            Ok(log_key) => {
+                let again = seal_log_key_file(&root, &vault, &log_key).expect("seals");
+                let second = open_log_key_file(&again, &root, &vault).expect("opens again");
+                assert_eq!(second.to_bytes(), log_key.to_bytes());
             }
             Err(error) => known(&error),
         },

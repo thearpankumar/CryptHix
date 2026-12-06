@@ -239,6 +239,7 @@ fn read(file: &[u8], last: &LastAccepted) -> bool {
             device_id: device(),
             cert_hash: hash_of(9),
             status: DeviceStatus::Active,
+            revoked_at: None,
         }],
     });
     let certificates = [VerifiedCertificate::from_verified(

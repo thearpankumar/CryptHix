@@ -66,11 +66,10 @@ impl AadLabel {
     #[must_use]
     pub(crate) const fn wrapped_kind(self) -> Option<KeyKind> {
         match self {
-            // The keyring key is used directly as the CX-AEAD key of the epoch wraps (FS-33).
-            AadLabel::Keyring => Some(KeyKind::SealKey),
-            AadLabel::Epoch | AadLabel::DekWrap | AadLabel::PackKeyWrap | AadLabel::LogKey => {
-                Some(KeyKind::KdfKey)
-            }
+            // The keyring key is used directly as the CX-AEAD key of the epoch wraps (FS-33), and
+            // the log key as the CX-AEAD key of the log bodies (format spec 15).
+            AadLabel::Keyring | AadLabel::LogKey => Some(KeyKind::SealKey),
+            AadLabel::Epoch | AadLabel::DekWrap | AadLabel::PackKeyWrap => Some(KeyKind::KdfKey),
             AadLabel::VaultSignKey | AadLabel::DeviceKey => Some(KeyKind::SigningKey),
             _ => None,
         }

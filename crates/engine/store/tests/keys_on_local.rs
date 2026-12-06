@@ -54,7 +54,11 @@ fn a_vault_made_on_real_files_unlocks_from_the_listing_of_its_keys() {
     let pass = passphrase();
     let made = create_vault(&backend, &params(&pass)).expect("creates the key files");
     let keys = keys_of(&backend);
-    assert_eq!(keys.len(), 4, "signing key, slot, keyring and epoch file");
+    assert_eq!(
+        keys.len(),
+        5,
+        "signing key, log key, slot, keyring and epoch file"
+    );
     // The files are private and whole, written once.
     for key in &keys {
         let path = dir.path().join("store").join(key.to_string());
@@ -92,7 +96,7 @@ fn a_vault_made_on_real_files_unlocks_from_the_listing_of_its_keys() {
 fn a_vault_made_by_a_crashing_machine_has_a_slot_only_after_every_other_key_file() {
     // The slot is written last, so a store cut short has no slot and `unlock` has nothing to
     // open (FS-87): at every crash point and in every image of what was lost, a visible slot
-    // implies the signing key, keyring and epoch file are visible too.
+    // implies the signing key, log key, keyring and epoch file are visible too.
     let pass = passphrase();
     let dry = LocalBackend::new(SimFs::with_layout());
     let _ = create_vault(&dry, &params(&pass)).expect("creates");
@@ -109,6 +113,7 @@ fn a_vault_made_by_a_crashing_machine_has_a_slot_only_after_every_other_key_file
             if has(|key| matches!(key, StoreKey::Slot(_))) {
                 assert!(
                     has(|key| matches!(key, StoreKey::VaultSigningKey))
+                        && has(|key| matches!(key, StoreKey::LogKey))
                         && has(|key| matches!(key, StoreKey::Keyring(_)))
                         && has(|key| matches!(key, StoreKey::Epoch(_))),
                     "crash {crash}, {image:?}: a slot without the files it opens"
@@ -117,7 +122,7 @@ fn a_vault_made_by_a_crashing_machine_has_a_slot_only_after_every_other_key_file
             if outcome.is_ok() {
                 assert_eq!(
                     keys.len(),
-                    4,
+                    5,
                     "crash {crash}: a finished create loses nothing"
                 );
             }

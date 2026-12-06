@@ -7,7 +7,7 @@ use std::fmt;
 use crypthix_crypto::hash::Hash32;
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{DeviceId, Epoch, KeyringGen, ShareSetId};
+use crypthix_types::id::{DeviceId, Epoch, KeyringGen, LogEntryId, LogHead, LogSeq, ShareSetId};
 use crypthix_types::registry::Features;
 
 use crate::index::IndexRoot;
@@ -109,6 +109,9 @@ pub struct RootContent {
     pub device_names: Vec<DeviceName>,
     /// Superseded share sets.
     pub superseded_share_sets: Vec<SupersededShareSet>,
+    /// The newest entry of the genome log: present exactly when `ro_compat` bit 0 is set
+    /// (key 2, format spec 14.1, FS-85).
+    pub log_head: Option<LogHead>,
 }
 
 impl RootContent {
@@ -130,6 +133,10 @@ impl RootContent {
     ///
     /// The [`FormatError`] a reader would give for the same content.
     pub(crate) fn to_plaintext(&self, features: Features) -> Result<Vec<u8>, FormatError> {
+        // Key 2 is present exactly when `ro_compat` bit 0 is set, for a writer as for a reader.
+        if self.log_head.is_some() != has_log(features) {
+            return Err(FormatError::Schema);
+        }
         if self.device_names.len() > MAX_DEVICE_NAMES
             || self.epochs.len() > MAX_EPOCHS
             || self.superseded_share_sets.len() > MAX_SUPERSEDED_SHARE_SETS
@@ -169,6 +176,9 @@ impl RootContent {
             })?;
             if let Some(gc) = &self.gc_candidates {
                 map.entry(-7, |e| write_tree_root(e, gc))?;
+            }
+            if let Some(head) = &self.log_head {
+                map.entry(2, |e| write_log_head(e, head))?;
             }
             map.entry(1, |e| {
                 e.array(|e| {
@@ -228,14 +238,18 @@ impl RootContent {
         // earlier one in the document decides (FS-93): 1, 2, 3 and 5 (0x01 to 0x05), then -1 to
         // -7 (0x20 to 0x26).
         let device_names = read_device_names(map.required(1)?)?;
-        // Reserved keys: present only with their feature bit (14.1).
-        for (key, bit) in [
-            (2, Features::RO_COMPAT_LOG),
-            (3, Features::RO_COMPAT_SNAPSHOTS),
-        ] {
-            if map.optional(key)?.is_some() && features.ro_compat() >> bit & 1 == 0 {
-                return Err(FormatError::Schema);
-            }
+        // Key 2 (`log_head`) goes with `ro_compat` bit 0, in both directions (14.1, FS-85).
+        let log_head = match (map.optional(2)?, has_log(features)) {
+            (Some(item), true) => Some(read_log_head(item)?),
+            (None, false) => None,
+            _ => return Err(FormatError::Schema),
+        };
+        // Reserved key 3: present only with its feature bit (14.1). Its contents belong to a
+        // later phase and are ignored like any unknown non-critical key.
+        if map.optional(3)?.is_some()
+            && features.ro_compat() >> Features::RO_COMPAT_SNAPSHOTS & 1 == 0
+        {
+            return Err(FormatError::Schema);
         }
         let superseded_share_sets = read_superseded(map.required(5)?)?;
         let index = IndexRoot::from(read_tree_root::<BlobRef>(map.required(-1)?)?);
@@ -261,6 +275,7 @@ impl RootContent {
             gc_candidates,
             device_names,
             superseded_share_sets,
+            log_head,
         })
     }
 }
@@ -310,6 +325,33 @@ impl EpochState {
             _ => Err(FormatError::Schema),
         }
     }
+}
+
+/// Whether `features` set `ro_compat` bit 0, the genome log.
+fn has_log(features: Features) -> bool {
+    features.ro_compat() >> Features::RO_COMPAT_LOG & 1 == 1
+}
+
+/// `{-1 seq, -2 hash}`.
+fn write_log_head(encoder: &mut Encoder, head: &LogHead) -> Result<(), FormatError> {
+    encoder.map(|map| {
+        map.entry(-1, |e| {
+            e.uint(head.seq.get());
+            Ok(())
+        })?;
+        map.entry(-2, |e| {
+            e.bytes(head.hash.as_bytes());
+            Ok(())
+        })
+    })
+}
+
+fn read_log_head(item: Decoder<'_>) -> Result<LogHead, FormatError> {
+    let mut map = item.map()?;
+    let seq = LogSeq::try_new(map.required(-1)?.uint()?)?;
+    let hash = LogEntryId::try_from_bytes(map.required(-2)?.bytes_exact()?)?;
+    map.finish()?;
+    Ok(LogHead { seq, hash })
 }
 
 /// `{-1 ref, -2 level, -3 count}`.
@@ -464,6 +506,7 @@ pub(crate) mod tests {
                 share_set_id: ShareSetId::try_from_bytes([9; 16]).expect("non-zero"),
                 superseded_at: 5,
             }],
+            log_head: None,
         }
     }
 
@@ -658,19 +701,97 @@ pub(crate) mod tests {
         }
     }
 
+    fn head_entry(seq: u64, hash: &[u8]) -> Vec<u8> {
+        map(&[(-1, uint(seq)), (-2, bstr(hash))])
+    }
+
+    fn head(seq: u64, byte: u8) -> LogHead {
+        LogHead {
+            seq: LogSeq::try_new(seq).expect("non-zero"),
+            hash: LogEntryId::try_from_bytes([byte; 32]).expect("non-zero"),
+        }
+    }
+
+    const LOG: Features = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
+
     #[test]
     fn log_head_and_snapshot_set_need_their_feature_bit() {
-        let with_keys = padded(&map(&with(&with(&entries(), 2, uint(1)), 3, uint(1))));
+        let log_head = head_entry(1, &[1; 32]);
+        let with_keys = padded(&map(&with(&with(&entries(), 2, log_head), 3, uint(1))));
         let read = |features| RootContent::from_plaintext(&with_keys, features);
+        let expect = || {
+            let mut both = content();
+            both.log_head = Some(head(1, 1));
+            both
+        };
         assert_eq!(read(Features::EMPTY), Err(FormatError::Schema));
-        let log_only = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
-        assert_eq!(read(log_only), Err(FormatError::Schema));
+        assert_eq!(read(LOG), Err(FormatError::Schema), "key 3 needs bit 1");
         let snap_only = Features::new(0, 1 << Features::RO_COMPAT_SNAPSHOTS, 0);
         assert_eq!(read(snap_only), Err(FormatError::Schema));
         let both = Features::new(0, 0b11, 0);
-        assert_eq!(read(both), Ok(content()));
-        let log = padded(&map(&with(&entries(), 2, uint(1))));
-        assert_eq!(RootContent::from_plaintext(&log, log_only), Ok(content()));
+        assert_eq!(read(both), Ok(expect()));
+        let log = padded(&map(&with(&entries(), 2, head_entry(1, &[1; 32]))));
+        assert_eq!(RootContent::from_plaintext(&log, LOG), Ok(expect()));
+    }
+
+    #[test]
+    fn the_log_head_is_written_and_read_with_feature_bit_zero() {
+        // Format spec 14.1 key 2: `{-1 seq, -2 hash}`.
+        let mut with_head = content();
+        with_head.log_head = Some(head(7, 5));
+        let plain = with_head.to_plaintext(LOG).expect("writes");
+        assert_eq!(
+            plain,
+            padded(&map(&with(&entries(), 2, head_entry(7, &[5; 32]))))
+        );
+        assert_eq!(RootContent::from_plaintext(&plain, LOG), Ok(with_head));
+    }
+
+    #[test]
+    fn the_head_is_required_with_the_bit_and_refused_without_it_by_writer_and_reader() {
+        // A root that sets bit 0 names the head of the log, else a backend could pass a root
+        // that drops it for one that commits to nothing (FS-85).
+        assert_eq!(content().to_plaintext(LOG), Err(FormatError::Schema));
+        assert_eq!(
+            RootContent::from_plaintext(&padded(&map(&entries())), LOG),
+            Err(FormatError::Schema)
+        );
+        let mut with_head = content();
+        with_head.log_head = Some(head(1, 1));
+        assert_eq!(
+            with_head.to_plaintext(Features::EMPTY),
+            Err(FormatError::Schema)
+        );
+    }
+
+    #[test]
+    fn the_head_fields_are_checked_in_key_order() {
+        let read = |item: Vec<u8>| {
+            RootContent::from_plaintext(&padded(&map(&with(&entries(), 2, item))), LOG).map(|_| ())
+        };
+        assert_eq!(read(head_entry(0, &[1; 32])), Err(FormatError::ZeroValue));
+        assert_eq!(read(head_entry(1, &[0; 32])), Err(FormatError::ZeroValue));
+        assert_eq!(read(head_entry(1, &[1; 31])), Err(FormatError::Schema));
+        assert_eq!(read(head_entry(1, &[1; 33])), Err(FormatError::Schema));
+        assert_eq!(read(uint(1)), Err(FormatError::Schema));
+        assert_eq!(
+            read(vec![0xf6]),
+            Err(FormatError::Schema),
+            "null is no head"
+        );
+        assert_eq!(read(map(&[(-1, uint(1))])), Err(FormatError::Schema));
+        assert_eq!(read(map(&[(-2, bstr(&[1; 32]))])), Err(FormatError::Schema));
+        let text = cbor(&|e| e.text("1"));
+        assert_eq!(
+            read(map(&[(-1, text), (-2, bstr(&[1; 32]))])),
+            Err(FormatError::Schema)
+        );
+        let critical = map(&[(-1, uint(1)), (-2, bstr(&[1; 32])), (-3, uint(1))]);
+        assert_eq!(read(critical), Err(FormatError::UnknownCritical));
+        // A non-critical key is ignored for meaning, as everywhere (FS-20).
+        let ignored = map(&[(-1, uint(1)), (-2, bstr(&[1; 32])), (7, uint(1))]);
+        assert_eq!(read(ignored), Ok(()));
+        assert_eq!(read(head_entry(u64::MAX, &[1; 32])), Ok(()));
     }
 
     #[test]

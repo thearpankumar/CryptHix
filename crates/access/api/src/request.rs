@@ -1,0 +1,1252 @@
+//! The requests a caller may make and the answers it gets (M-29, T-19).
+//!
+//! A request is one JSON object: `{"id": <u64>, "method": "<name>", ...}`. Only the methods and
+//! keys below exist; an unknown method or key is refused, never skipped (fail closed). A method
+//! that takes a descriptor says so in [`Request::descriptors`] and the daemon refuses the
+//! request when the count differs.
+
+use crate::json::{self, JsonLimits, Value};
+
+/// The longest path of a `put` or `get` in a message (the index's own limit applies on top).
+/// It is the JSON string limit, which the parser checks before a path is ever read as one.
+pub const MAX_PATH: usize = JsonLimits::API.string;
+
+/// The most bytes of an answer: what the reader of an answer takes ([`JsonLimits::ANSWER`]).
+pub const MAX_ANSWER: usize = JsonLimits::ANSWER.bytes;
+
+/// The largest request id: the parser reads ids as signed numbers.
+pub const MAX_ID: u64 = i64::MAX as u64;
+
+/// The short code of a failure answer. The set is fixed by the protocol: the daemon, the key
+/// holder and the command line all name codes through this type, so a misspelt code does not
+/// compile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// The request was wrong, or does not fit the state.
+    Usage,
+    /// The work failed.
+    Failed,
+    /// A check found damage or a refused root.
+    Damage,
+    /// The vault is locked.
+    Locked,
+    /// The caller or the store folder is refused.
+    Refused,
+    /// A message is over a limit.
+    Limit,
+    /// Too many connections, or no room for another.
+    Busy,
+    /// A message between the daemon's own processes was refused.
+    Internal,
+    /// The daemon could not start.
+    Startup,
+    /// The request is understood and the daemon cannot do it in this build or state: nothing
+    /// the caller can fix by asking differently.
+    Unavailable,
+}
+
+impl ErrorCode {
+    /// The text on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Usage => "usage",
+            ErrorCode::Failed => "failed",
+            ErrorCode::Damage => "damage",
+            ErrorCode::Locked => "locked",
+            ErrorCode::Refused => "refused",
+            ErrorCode::Limit => "limit",
+            ErrorCode::Busy => "busy",
+            ErrorCode::Internal => "internal",
+            ErrorCode::Startup => "startup",
+            ErrorCode::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A code that is not one of the protocol's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownCode;
+
+impl std::fmt::Display for UnknownCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not an error code of the protocol")
+    }
+}
+
+impl std::error::Error for UnknownCode {}
+
+impl std::str::FromStr for ErrorCode {
+    type Err = UnknownCode;
+
+    fn from_str(text: &str) -> Result<Self, UnknownCode> {
+        [
+            ErrorCode::Usage,
+            ErrorCode::Failed,
+            ErrorCode::Damage,
+            ErrorCode::Locked,
+            ErrorCode::Refused,
+            ErrorCode::Limit,
+            ErrorCode::Busy,
+            ErrorCode::Internal,
+            ErrorCode::Startup,
+            ErrorCode::Unavailable,
+        ]
+        .into_iter()
+        .find(|code| code.as_str() == text)
+        .ok_or(UnknownCode)
+    }
+}
+
+/// The answer to a first-use prompt (A3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    /// Allow this one access: bound to the program, path, operation, process and start time.
+    Once,
+    /// Allow always: writes a rule into the policy, a protected action (A14).
+    Always,
+    /// Deny, and remember the denial for the session.
+    Deny,
+}
+
+impl Decision {
+    /// The word on the wire and on the command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Decision::Once => "once",
+            Decision::Always => "always",
+            Decision::Deny => "deny",
+        }
+    }
+
+    /// The byte of the decision in the front's message to the key holder: 1, 2 or 3.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Decision::Once => 1,
+            Decision::Always => 2,
+            Decision::Deny => 3,
+        }
+    }
+
+    /// The decision a byte names.
+    #[must_use]
+    pub fn from_code(code: u8) -> Option<Self> {
+        [Decision::Once, Decision::Always, Decision::Deny]
+            .into_iter()
+            .find(|decision| decision.code() == code)
+    }
+
+    /// The decision a word names.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        [Decision::Once, Decision::Always, Decision::Deny]
+            .into_iter()
+            .find(|decision| decision.as_str() == word)
+    }
+}
+
+/// One request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Request {
+    /// The daemon's state: mode, secure memory, vault.
+    Status,
+    /// Unlock the caller's vault. One descriptor: the read end of a pipe that holds the
+    /// passphrase (or the recovery text when `recovery`).
+    Unlock {
+        /// Whether the credential is the recovery text.
+        recovery: bool,
+    },
+    /// Drop the caller's keys.
+    Lock,
+    /// Store a file. One descriptor: the source, a regular file open for reading.
+    Put {
+        /// The path inside the vault.
+        path: String,
+        /// Whether the object is of the secret class.
+        secret: bool,
+    },
+    /// Read a file. One descriptor: a regular file open for writing that receives the plaintext.
+    Get {
+        /// The path inside the vault.
+        path: String,
+    },
+    /// The complete verified walk of the vault.
+    Verify,
+    /// The genome log: its whole chain is checked (every signature, link and count, the link to
+    /// the root and the device state) and the newest entries are listed. Read only (format spec
+    /// 15, M-64).
+    Log,
+    /// A KEK rotation (E7).
+    Rotate,
+    /// Mount the caller's vault at `path`, a directory of the caller's own (A1). The daemon
+    /// asks the root helper to mount, and serves the mount.
+    Mount {
+        /// The mount point: absolute, as the helper's protocol takes it.
+        path: String,
+    },
+    /// Take down the mount of the caller's vault at `path`.
+    Unmount {
+        /// The mount point.
+        path: String,
+    },
+    /// Whether the caller's vault is mounted, and where.
+    MountStatus,
+    /// The pending first-use prompts of the caller's user (A3).
+    Prompts,
+    /// Answers the pending prompt `id` (A3). An `Always` answer is a protected action (A14): it
+    /// comes with presence, either one descriptor (the read end of a pipe that holds the vault
+    /// passphrase) or `polkit` for the operating system's authentication.
+    Approve {
+        /// The prompt's id, from [`Request::Prompts`].
+        id: u64,
+        /// The answer.
+        decision: Decision,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// The accesses of an AI coding agent's process tree, newest last, or with no name the names
+    /// of the agents that have any (U1).
+    AgentFeed {
+        /// The agent's profile name, or empty.
+        agent: String,
+    },
+    /// Says the user reviewed what an agent changed, which clears the taint of its writes
+    /// (M-24). A protected action: it comes with presence, either one descriptor (the read end
+    /// of a pipe that holds the vault passphrase) or `polkit`.
+    Review {
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Proposes `[[agent]]` tables for the user's policy (U1, A14). A protected action: it
+    /// comes with presence, either one descriptor (the read end of a pipe that holds the vault
+    /// passphrase) or `polkit`.
+    AgentAdd {
+        /// The text of the tables.
+        section: String,
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
+    },
+    /// Registers the control group that `crypthix agent run` made for an agent, by its path and
+    /// the inode of its directory, so that the daemon lets the profile's code access grant to
+    /// the tree in it. Only the installed command line on a terminal, outside every
+    /// agent tree, may send it.
+    AgentScope {
+        /// The cgroup path of the scope, as `/proc/<pid>/cgroup` shows it.
+        cgroup: String,
+        /// The inode of the scope's directory, at most [`MAX_ID`].
+        id: u64,
+    },
+    /// The standing approvals of the user's policy: the rules that only grant, which
+    /// [`Request::Revoke`] takes back (A5, A14).
+    Rules,
+    /// Takes back one standing approval, named by its number in [`Request::Rules`] and the hash
+    /// of the policy that list was made from, so that a policy that changed meanwhile is not
+    /// cut at the wrong place. A tightening: it needs no presence, only a sender that is the
+    /// installed command line on a terminal (M-26), and it is a signed entry of the log (A14).
+    Revoke {
+        /// The rule's number.
+        rule: u32,
+        /// The hash of the policy text the number is for.
+        policy: [u8; 32],
+    },
+}
+
+/// A hash as 64 lowercase hex digits.
+#[must_use]
+pub fn hash_hex(hash: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    hash.iter().fold(String::with_capacity(64), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
+}
+
+/// The hash of 64 hex digits, `None` for anything else.
+#[must_use]
+pub fn hash_from_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+impl Request {
+    /// How many descriptors the request must come with.
+    #[must_use]
+    pub const fn descriptors(&self) -> usize {
+        match self {
+            Request::Unlock { .. }
+            | Request::Put { .. }
+            | Request::Get { .. }
+            | Request::Approve {
+                decision: Decision::Always,
+                polkit: false,
+                ..
+            }
+            | Request::Review { polkit: false }
+            | Request::AgentAdd { polkit: false, .. } => 1,
+            Request::Status
+            | Request::Lock
+            | Request::Verify
+            | Request::Log
+            | Request::Rotate
+            | Request::Mount { .. }
+            | Request::Unmount { .. }
+            | Request::MountStatus
+            | Request::Prompts
+            | Request::Rules
+            | Request::Revoke { .. }
+            | Request::AgentFeed { .. }
+            | Request::AgentScope { .. }
+            | Request::Review { polkit: true }
+            | Request::AgentAdd { polkit: true, .. }
+            | Request::Approve { .. } => 0,
+        }
+    }
+}
+
+/// Why a request was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestError {
+    /// The message is not JSON within the limits.
+    Json(json::JsonError),
+    /// A missing, extra or mistyped key, or an unknown method.
+    Schema,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::Json(error) => write!(f, "not a message within the limits: {error}"),
+            RequestError::Schema => f.write_str("not a request or an answer of the protocol"),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RequestError> {
+    match value {
+        Value::Object(m) => match m.get(key) {
+            Some(Value::Str(s)) => Ok(s),
+            _ => Err(RequestError::Schema),
+        },
+        _ => Err(RequestError::Schema),
+    }
+}
+
+/// Reads one request and its id.
+///
+/// # Errors
+///
+/// [`RequestError`].
+pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
+    let value = json::parse(bytes, &JsonLimits::API).map_err(RequestError::Json)?;
+    let Value::Object(members) = &value else {
+        return Err(RequestError::Schema);
+    };
+    let id = match members.get("id") {
+        Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+        _ => return Err(RequestError::Schema),
+    };
+    let method = text(&value, "method")?;
+    // Each method names the keys it takes besides `id` and `method`; any other key is refused.
+    let allowed: &[&str] = match method {
+        "status" | "lock" | "verify" | "log" | "rotate" | "mount_status" | "prompts" | "rules" => {
+            &[]
+        }
+        "revoke" => &["rule", "policy"],
+        "approve" => &["prompt", "answer", "polkit"],
+        "agent_feed" => &["agent"],
+        "agent_scope" => &["cgroup", "scope_id"],
+        "review" => &["polkit"],
+        "agent_add" => &["section", "polkit"],
+        "unlock" => &["recovery"],
+        "put" => &["path", "secret"],
+        "get" | "mount" | "unmount" => &["path"],
+        _ => return Err(RequestError::Schema),
+    };
+    if members
+        .keys()
+        .any(|k| !["id", "method"].contains(&k.as_str()) && !allowed.contains(&k.as_str()))
+    {
+        return Err(RequestError::Schema);
+    }
+    let flag = |key: &str| match members.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(RequestError::Schema),
+    };
+    // A string is at most `MAX_PATH` bytes: the JSON limit has refused anything longer.
+    let path = || text(&value, "path").map(str::to_owned);
+    let request = match method {
+        "status" => Request::Status,
+        "lock" => Request::Lock,
+        "verify" => Request::Verify,
+        "log" => Request::Log,
+        "rotate" => Request::Rotate,
+        "mount_status" => Request::MountStatus,
+        "prompts" => Request::Prompts,
+        "rules" => Request::Rules,
+        "revoke" => {
+            let rule = match members.get("rule") {
+                Some(Value::Int(n)) => u32::try_from(*n).map_err(|_| RequestError::Schema)?,
+                _ => return Err(RequestError::Schema),
+            };
+            let policy = hash_from_hex(text(&value, "policy")?).ok_or(RequestError::Schema)?;
+            Request::Revoke { rule, policy }
+        }
+        "approve" => {
+            let prompt = match members.get("prompt") {
+                Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+                _ => return Err(RequestError::Schema),
+            };
+            let decision = Decision::parse(text(&value, "answer")?).ok_or(RequestError::Schema)?;
+            Request::Approve {
+                id: prompt,
+                decision,
+                polkit: flag("polkit")?,
+            }
+        }
+        "agent_feed" => Request::AgentFeed {
+            agent: match members.get("agent") {
+                None => String::new(),
+                Some(Value::Str(name)) => name.clone(),
+                Some(_) => return Err(RequestError::Schema),
+            },
+        },
+        "review" => Request::Review {
+            polkit: flag("polkit")?,
+        },
+        "agent_scope" => Request::AgentScope {
+            cgroup: text(&value, "cgroup")?.to_owned(),
+            id: match members.get("scope_id") {
+                Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+                _ => return Err(RequestError::Schema),
+            },
+        },
+        "agent_add" => Request::AgentAdd {
+            section: text(&value, "section")?.to_owned(),
+            polkit: flag("polkit")?,
+        },
+        "mount" => Request::Mount { path: path()? },
+        "unmount" => Request::Unmount { path: path()? },
+        "unlock" => Request::Unlock {
+            recovery: flag("recovery")?,
+        },
+        "put" => Request::Put {
+            path: path()?,
+            secret: flag("secret")?,
+        },
+        _ => Request::Get { path: path()? },
+    };
+    Ok((id, request))
+}
+
+/// Renders a request as a caller sends it. An `id` above [`MAX_ID`] is sent as [`MAX_ID`], the
+/// largest the parser reads.
+#[must_use]
+pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
+    let id = id.min(MAX_ID);
+    let mut out = format!("{{\"id\":{id},\"method\":");
+    let (method, extra): (&str, Vec<(&str, Field)>) = match request {
+        Request::Status => ("status", vec![]),
+        Request::Lock => ("lock", vec![]),
+        Request::Verify => ("verify", vec![]),
+        Request::Log => ("log", vec![]),
+        Request::Rotate => ("rotate", vec![]),
+        Request::Unlock { recovery } => ("unlock", vec![("recovery", Field::Bool(*recovery))]),
+        Request::Put { path, secret } => (
+            "put",
+            vec![
+                ("path", Field::Str(path.clone())),
+                ("secret", Field::Bool(*secret)),
+            ],
+        ),
+        Request::Get { path } => ("get", vec![("path", Field::Str(path.clone()))]),
+        Request::Mount { path } => ("mount", vec![("path", Field::Str(path.clone()))]),
+        Request::Unmount { path } => ("unmount", vec![("path", Field::Str(path.clone()))]),
+        Request::MountStatus => ("mount_status", vec![]),
+        Request::Prompts => ("prompts", vec![]),
+        Request::Rules => ("rules", vec![]),
+        Request::Revoke { rule, policy } => (
+            "revoke",
+            vec![
+                ("rule", Field::Int(u64::from(*rule))),
+                ("policy", Field::Str(hash_hex(policy))),
+            ],
+        ),
+        Request::AgentFeed { agent } => ("agent_feed", vec![("agent", Field::Str(agent.clone()))]),
+        Request::Review { polkit } => ("review", vec![("polkit", Field::Bool(*polkit))]),
+        Request::AgentScope { cgroup, id } => (
+            "agent_scope",
+            vec![
+                ("cgroup", Field::Str(cgroup.clone())),
+                ("scope_id", Field::Int((*id).min(MAX_ID))),
+            ],
+        ),
+        Request::AgentAdd { section, polkit } => (
+            "agent_add",
+            vec![
+                ("section", Field::Str(section.clone())),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::Approve {
+            id,
+            decision,
+            polkit,
+        } => (
+            "approve",
+            vec![
+                ("prompt", Field::Int((*id).min(MAX_ID))),
+                ("answer", Field::Str(decision.as_str().to_owned())),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+    };
+    quote(&mut out, method);
+    for (key, field) in extra {
+        out.push(',');
+        quote(&mut out, key);
+        out.push(':');
+        push_field(&mut out, &field);
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+/// A parsed answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The request's id.
+    pub id: u64,
+    /// Whether it succeeded.
+    pub ok: bool,
+    /// The failure's code (empty on success).
+    pub code: String,
+    /// The failure's text (empty on success).
+    pub message: String,
+    /// The fields of a success.
+    pub fields: std::collections::BTreeMap<String, Value>,
+}
+
+/// Reads an answer.
+///
+/// # Errors
+///
+/// [`RequestError`] for anything that is not exactly an answer the daemon renders.
+pub fn parse_answer(bytes: &[u8]) -> Result<Answer, RequestError> {
+    let value = json::parse(bytes, &JsonLimits::ANSWER).map_err(RequestError::Json)?;
+    let Value::Object(members) = &value else {
+        return Err(RequestError::Schema);
+    };
+    let id = match members.get("id") {
+        Some(Value::Int(n)) => u64::try_from(*n).map_err(|_| RequestError::Schema)?,
+        _ => return Err(RequestError::Schema),
+    };
+    match members.get("ok") {
+        Some(Value::Bool(true)) => {
+            let Some(Value::Object(fields)) = members.get("result") else {
+                return Err(RequestError::Schema);
+            };
+            Ok(Answer {
+                id,
+                ok: true,
+                code: String::new(),
+                message: String::new(),
+                fields: fields.clone(),
+            })
+        }
+        Some(Value::Bool(false)) => Ok(Answer {
+            id,
+            ok: false,
+            code: text(members.get("error").ok_or(RequestError::Schema)?, "code")?.to_owned(),
+            message: text(members.get("error").ok_or(RequestError::Schema)?, "message")?.to_owned(),
+            fields: std::collections::BTreeMap::new(),
+        }),
+        _ => Err(RequestError::Schema),
+    }
+}
+
+/// One field of an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    /// A string.
+    Str(String),
+    /// A number.
+    Int(u64),
+    /// A boolean.
+    Bool(bool),
+}
+
+fn push_field(out: &mut String, field: &Field) {
+    match field {
+        Field::Str(s) => quote(out, s),
+        Field::Int(i) => out.push_str(&i.to_string()),
+        Field::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    }
+}
+
+fn quote(out: &mut String, text: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Renders a success answer.
+#[must_use]
+pub fn ok_response(id: u64, fields: &[(&str, Field)]) -> Vec<u8> {
+    let mut out = format!("{{\"id\":{id},\"ok\":true,\"result\":{{");
+    for (n, (key, field)) in fields.iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        quote(&mut out, key);
+        out.push(':');
+        push_field(&mut out, field);
+    }
+    out.push_str("}}");
+    out.into_bytes()
+}
+
+/// Renders a failure answer: a short code and a text without secrets.
+#[must_use]
+pub fn error_response(id: u64, code: ErrorCode, message: &str) -> Vec<u8> {
+    let mut out = format!("{{\"id\":{id},\"ok\":false,\"error\":{{\"code\":");
+    quote(&mut out, code.as_str());
+    out.push_str(",\"message\":");
+    quote(&mut out, message);
+    out.push_str("}}");
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(t: &str) -> Result<(u64, Request), RequestError> {
+        parse_request(t.as_bytes())
+    }
+
+    #[test]
+    fn every_method_parses() {
+        assert_eq!(
+            parse(r#"{"id":7,"method":"status"}"#),
+            Ok((7, Request::Status))
+        );
+        assert_eq!(parse(r#"{"id":1,"method":"lock"}"#), Ok((1, Request::Lock)));
+        assert_eq!(
+            parse(r#"{"id":1,"method":"verify"}"#),
+            Ok((1, Request::Verify))
+        );
+        assert_eq!(parse(r#"{"id":1,"method":"log"}"#), Ok((1, Request::Log)));
+        assert_eq!(
+            parse(r#"{"id":1,"method":"log","all":true}"#),
+            Err(RequestError::Schema),
+            "the request takes no key"
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"rotate"}"#),
+            Ok((1, Request::Rotate))
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"unlock","recovery":true}"#),
+            Ok((2, Request::Unlock { recovery: true }))
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"unlock"}"#),
+            Ok((2, Request::Unlock { recovery: false }))
+        );
+        assert_eq!(
+            parse(r#"{"id":3,"method":"put","path":"a/b","secret":true}"#),
+            Ok((
+                3,
+                Request::Put {
+                    path: "a/b".into(),
+                    secret: true
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":3,"method":"put","path":"a/b"}"#),
+            Ok((
+                3,
+                Request::Put {
+                    path: "a/b".into(),
+                    secret: false
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":4,"method":"get","path":"a"}"#),
+            Ok((4, Request::Get { path: "a".into() }))
+        );
+    }
+
+    #[test]
+    fn the_prompt_methods_parse_with_their_keys_and_no_others() {
+        assert_eq!(
+            parse(r#"{"id":1,"method":"prompts"}"#),
+            Ok((1, Request::Prompts))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"prompts","uid":0}"#),
+            Err(RequestError::Schema),
+            "a caller never names its user"
+        );
+        assert_eq!(
+            parse(r#"{"id":2,"method":"approve","prompt":9,"answer":"once"}"#),
+            Ok((
+                2,
+                Request::Approve {
+                    id: 9,
+                    decision: Decision::Once,
+                    polkit: false
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":2,"method":"approve","answer":"once"}"#,
+            r#"{"id":2,"method":"approve","prompt":9}"#,
+            r#"{"id":2,"method":"approve","prompt":9,"answer":"maybe"}"#,
+            r#"{"id":2,"method":"approve","prompt":-1,"answer":"once"}"#,
+            r#"{"id":2,"method":"approve","prompt":9,"answer":"once","polkit":1}"#,
+            r#"{"id":2,"method":"approve","prompt":9,"answer":"once","from":"extension"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_an_always_answer_without_polkit_brings_a_passphrase_descriptor() {
+        let approve = |decision, polkit| Request::Approve {
+            id: 1,
+            decision,
+            polkit,
+        };
+        assert_eq!(approve(Decision::Always, false).descriptors(), 1);
+        assert_eq!(approve(Decision::Always, true).descriptors(), 0);
+        assert_eq!(approve(Decision::Once, false).descriptors(), 0);
+        assert_eq!(approve(Decision::Deny, false).descriptors(), 0);
+        assert_eq!(Request::Prompts.descriptors(), 0);
+    }
+
+    #[test]
+    fn the_agent_methods_take_their_own_keys_and_a_review_brings_a_passphrase_unless_polkit() {
+        assert_eq!(
+            parse(r#"{"id":1,"method":"agent_feed"}"#),
+            Ok((
+                1,
+                Request::AgentFeed {
+                    agent: String::new()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":1,"method":"review"}"#),
+            Ok((1, Request::Review { polkit: false }))
+        );
+        for bad in [
+            r#"{"id":1,"method":"agent_feed","agent":3}"#,
+            r#"{"id":1,"method":"agent_feed","path":"x"}"#,
+            r#"{"id":1,"method":"review","polkit":1}"#,
+            r#"{"id":1,"method":"review","agent":"x"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+        assert_eq!(Request::Review { polkit: false }.descriptors(), 1);
+        assert_eq!(Request::Review { polkit: true }.descriptors(), 0);
+        assert_eq!(Request::AgentFeed { agent: "x".into() }.descriptors(), 0);
+    }
+
+    #[test]
+    fn agent_add_takes_a_section_and_brings_a_passphrase_unless_polkit() {
+        let section = "[[agent]]\\nname = \\\"mine\\\"\\n";
+        let ok = format!(r#"{{"id":4,"method":"agent_add","section":"{section}"}}"#);
+        assert_eq!(
+            parse(&ok),
+            Ok((
+                4,
+                Request::AgentAdd {
+                    section: "[[agent]]\nname = \"mine\"\n".into(),
+                    polkit: false
+                }
+            ))
+        );
+        let polkit = r#"{"id":4,"method":"agent_add","section":"x","polkit":true}"#;
+        assert!(matches!(
+            parse(polkit),
+            Ok((4, Request::AgentAdd { polkit: true, .. }))
+        ));
+        for bad in [
+            r#"{"id":4,"method":"agent_add"}"#,
+            r#"{"id":4,"method":"agent_add","section":3}"#,
+            r#"{"id":4,"method":"agent_add","section":"x","polkit":1}"#,
+            r#"{"id":4,"method":"agent_add","section":"x","uid":0}"#,
+            r#"{"id":4,"method":"agent_add","section":"x","approver":"extension"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+        let add = |polkit| Request::AgentAdd {
+            section: "x".into(),
+            polkit,
+        };
+        assert_eq!(add(false).descriptors(), 1);
+        assert_eq!(add(true).descriptors(), 0);
+        for polkit in [false, true] {
+            let request = add(polkit);
+            let wire = render_request(9, &request);
+            assert_eq!(parse_request(&wire), Ok((9, request)));
+        }
+    }
+
+    #[test]
+    fn the_section_of_an_agent_add_is_taken_at_one_message_and_refused_one_byte_above() {
+        // The limit of a string of the API, at its value and one above.
+        let message = |n: usize| {
+            format!(
+                r#"{{"id":4,"method":"agent_add","section":"{}"}}"#,
+                "a".repeat(n)
+            )
+        };
+        assert!(matches!(
+            parse(&message(MAX_PATH)),
+            Ok((4, Request::AgentAdd { section, .. })) if section.len() == MAX_PATH
+        ));
+        assert!(matches!(
+            parse(&message(MAX_PATH + 1)),
+            Err(RequestError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn rules_and_revoke_take_their_keys_and_no_others() {
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            parse(r#"{"id":2,"method":"rules"}"#),
+            Ok((2, Request::Rules))
+        );
+        let ok = format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}"}}"#);
+        assert_eq!(
+            parse(&ok),
+            Ok((
+                3,
+                Request::Revoke {
+                    rule: 4,
+                    policy: [0xab; 32]
+                }
+            ))
+        );
+        for bad in [
+            r#"{"id":2,"method":"rules","rule":1}"#.to_owned(),
+            r#"{"id":3,"method":"revoke"}"#.to_owned(),
+            r#"{"id":3,"method":"revoke","rule":4}"#.to_owned(),
+            format!(r#"{{"id":3,"method":"revoke","policy":"{hash}"}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":-1,"policy":"{hash}"}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":4294967296,"policy":"{hash}"}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":"4","policy":"{hash}"}}"#),
+            format!(
+                r#"{{"id":3,"method":"revoke","rule":4,"policy":"{}"}}"#,
+                "ab".repeat(31)
+            ),
+            format!(
+                r#"{{"id":3,"method":"revoke","rule":4,"policy":"{}"}}"#,
+                "zz".repeat(32)
+            ),
+            format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}","uid":0}}"#),
+            format!(r#"{{"id":3,"method":"revoke","rule":4,"policy":"{hash}","approver":"x"}}"#),
+        ] {
+            assert_eq!(parse(&bad), Err(RequestError::Schema), "{bad}");
+        }
+        let max = format!(r#"{{"id":3,"method":"revoke","rule":4294967295,"policy":"{hash}"}}"#);
+        assert!(parse(&max).is_ok(), "the largest number a rule has");
+        for request in [
+            Request::Rules,
+            Request::Revoke {
+                rule: u32::MAX,
+                policy: [7; 32],
+            },
+        ] {
+            assert_eq!(
+                request.descriptors(),
+                0,
+                "a tightening brings no passphrase"
+            );
+            let wire = render_request(9, &request);
+            assert_eq!(parse_request(&wire), Ok((9, request)));
+        }
+        assert_eq!(hash_from_hex(&hash_hex(&[9; 32])), Some([9; 32]));
+        assert_eq!(
+            hash_from_hex(&"AB".repeat(32)),
+            Some([0xab; 32]),
+            "either case"
+        );
+    }
+
+    #[test]
+    fn the_mount_methods_parse_with_their_keys_and_no_others() {
+        assert_eq!(
+            parse(r#"{"id":5,"method":"mount","path":"/home/u/vault"}"#),
+            Ok((
+                5,
+                Request::Mount {
+                    path: "/home/u/vault".into()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":6,"method":"unmount","path":"/home/u/vault"}"#),
+            Ok((
+                6,
+                Request::Unmount {
+                    path: "/home/u/vault".into()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(r#"{"id":7,"method":"mount_status"}"#),
+            Ok((7, Request::MountStatus))
+        );
+        for bad in [
+            r#"{"id":5,"method":"mount"}"#,
+            r#"{"id":5,"method":"mount","path":3}"#,
+            r#"{"id":5,"method":"mount","path":"/a","options":"allow_other"}"#,
+            r#"{"id":5,"method":"mount","path":"/a","user":0}"#,
+            r#"{"id":5,"method":"unmount"}"#,
+            r#"{"id":5,"method":"mount_status","path":"/a"}"#,
+            r#"{"id":5,"method":"mounts"}"#,
+        ] {
+            assert_eq!(parse(bad), Err(RequestError::Schema), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_unavailable_code_is_one_of_the_protocols() {
+        assert_eq!(
+            "unavailable".parse::<ErrorCode>(),
+            Ok(ErrorCode::Unavailable)
+        );
+        assert_eq!(ErrorCode::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
+    fn descriptors_are_counted_per_method() {
+        assert_eq!(Request::Status.descriptors(), 0);
+        assert_eq!(Request::Rotate.descriptors(), 0);
+        assert_eq!(
+            Request::Mount {
+                path: String::new()
+            }
+            .descriptors(),
+            0
+        );
+        assert_eq!(Request::MountStatus.descriptors(), 0);
+        assert_eq!(Request::Unlock { recovery: false }.descriptors(), 1);
+        assert_eq!(
+            Request::Put {
+                path: String::new(),
+                secret: false
+            }
+            .descriptors(),
+            1
+        );
+        assert_eq!(
+            Request::Get {
+                path: String::new()
+            }
+            .descriptors(),
+            1
+        );
+    }
+
+    #[test]
+    fn what_is_not_exactly_a_request_is_refused() {
+        for t in [
+            r#"{"method":"status"}"#,
+            r#"{"id":1}"#,
+            r#"{"id":"1","method":"status"}"#,
+            r#"{"id":-1,"method":"status"}"#,
+            r#"{"id":1,"method":"mount"}"#,
+            r#"{"id":1,"method":"policy"}"#,
+            r#"{"id":1,"method":"status","extra":1}"#,
+            r#"{"id":1,"method":"put","path":"a","secret":1}"#,
+            r#"{"id":1,"method":"put"}"#,
+            r#"{"id":1,"method":"put","path":5}"#,
+            r#"{"id":1,"method":"get","path":"a","secret":true}"#,
+            r#"{"id":1,"method":"status","path":"a"}"#,
+            r#"{"id":1,"method":"unlock","recovery":"yes"}"#,
+        ] {
+            assert_eq!(parse(t), Err(RequestError::Schema), "{t}");
+        }
+    }
+
+    #[test]
+    fn json_errors_pass_through() {
+        assert_eq!(
+            parse("[]"),
+            Err(RequestError::Json(json::JsonError::NotObject))
+        );
+        assert_eq!(parse("{"), Err(RequestError::Json(json::JsonError::Syntax)));
+    }
+
+    #[test]
+    fn a_path_is_at_most_max_path_bytes() {
+        let t = |n: usize| format!(r#"{{"id":1,"method":"get","path":"{}"}}"#, "a".repeat(n));
+        assert!(parse(&t(MAX_PATH)).is_ok());
+        assert_eq!(
+            parse(&t(MAX_PATH + 1)),
+            Err(RequestError::Json(json::JsonError::StringTooLong))
+        );
+    }
+
+    #[test]
+    fn a_rendered_id_is_never_above_what_the_parser_reads() {
+        for id in [1, MAX_ID, MAX_ID + 1, u64::MAX] {
+            let bytes = render_request(id, &Request::Status);
+            assert_eq!(parse_request(&bytes), Ok((id.min(MAX_ID), Request::Status)));
+        }
+    }
+
+    #[test]
+    fn every_error_code_round_trips_and_others_are_refused() {
+        for code in [
+            ErrorCode::Usage,
+            ErrorCode::Failed,
+            ErrorCode::Damage,
+            ErrorCode::Locked,
+            ErrorCode::Refused,
+            ErrorCode::Limit,
+            ErrorCode::Busy,
+            ErrorCode::Internal,
+            ErrorCode::Startup,
+        ] {
+            assert_eq!(code.as_str().parse::<ErrorCode>(), Ok(code));
+            assert_eq!(code.to_string(), code.as_str());
+        }
+        assert_eq!("Usage".parse::<ErrorCode>(), Err(UnknownCode));
+        assert_eq!("".parse::<ErrorCode>(), Err(UnknownCode));
+    }
+
+    #[test]
+    fn the_id_is_a_u64_that_fits_the_json_integer() {
+        assert_eq!(
+            parse(r#"{"id":9223372036854775807,"method":"status"}"#),
+            Ok((i64::MAX as u64, Request::Status))
+        );
+    }
+
+    #[test]
+    fn an_answer_is_json_that_the_reader_takes_back() {
+        let ok = ok_response(
+            9,
+            &[
+                ("mode", Field::Str("degraded".into())),
+                ("n", Field::Int(3)),
+                ("up", Field::Bool(true)),
+            ],
+        );
+        let Ok(Value::Object(m)) = json::parse(&ok, &JsonLimits::API) else {
+            panic!("not json: {}", String::from_utf8_lossy(&ok));
+        };
+        assert_eq!(m["id"], Value::Int(9));
+        assert_eq!(m["ok"], Value::Bool(true));
+        let Value::Object(r) = &m["result"] else {
+            panic!("result")
+        };
+        assert_eq!(r["mode"], Value::Str("degraded".into()));
+        assert_eq!(r["n"], Value::Int(3));
+        assert_eq!(r["up"], Value::Bool(true));
+    }
+
+    #[test]
+    fn a_rendered_request_parses_back_to_itself() {
+        for request in [
+            Request::Status,
+            Request::Lock,
+            Request::Verify,
+            Request::Log,
+            Request::Rotate,
+            Request::Unlock { recovery: true },
+            Request::Unlock { recovery: false },
+            Request::Put {
+                path: "a \"q\" \\ é".into(),
+                secret: true,
+            },
+            Request::Get { path: "x/y".into() },
+            Request::Mount {
+                path: "/home/u/my vault".into(),
+            },
+            Request::Unmount {
+                path: "/home/u/vault".into(),
+            },
+            Request::MountStatus,
+            Request::Prompts,
+            Request::Approve {
+                id: 12,
+                decision: Decision::Always,
+                polkit: true,
+            },
+            Request::Approve {
+                id: MAX_ID,
+                decision: Decision::Deny,
+                polkit: false,
+            },
+            Request::AgentFeed {
+                agent: "claude-code".into(),
+            },
+            Request::AgentFeed {
+                agent: String::new(),
+            },
+            Request::Review { polkit: true },
+            Request::Review { polkit: false },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: 9,
+            },
+            Request::AgentScope {
+                cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                id: MAX_ID,
+            },
+        ] {
+            let bytes = render_request(77, &request);
+            assert_eq!(parse_request(&bytes), Ok((77, request)));
+        }
+    }
+
+    #[test]
+    fn a_scope_registration_takes_its_two_keys_and_no_descriptor() {
+        let good = r#"{"id":1,"method":"agent_scope","cgroup":"/a/crypthix-agent-codex-1.scope","scope_id":5}"#;
+        assert_eq!(
+            parse_request(good.as_bytes()),
+            Ok((
+                1,
+                Request::AgentScope {
+                    cgroup: "/a/crypthix-agent-codex-1.scope".into(),
+                    id: 5
+                }
+            ))
+        );
+        // The inode at the largest number a message may carry is taken, one above is not.
+        let at = format!(r#"{{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":{MAX_ID}}}"#);
+        assert_eq!(
+            parse_request(at.as_bytes()),
+            Ok((
+                1,
+                Request::AgentScope {
+                    cgroup: "/a".into(),
+                    id: MAX_ID
+                }
+            ))
+        );
+        let over = format!(
+            r#"{{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":{}}}"#,
+            MAX_ID + 1
+        );
+        assert!(parse_request(over.as_bytes()).is_err());
+        for bad in [
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a"}"#,
+            r#"{"id":1,"method":"agent_scope","scope_id":5}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":-1}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":"5"}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":1,"scope_id":5}"#,
+            r#"{"id":1,"method":"agent_scope","cgroup":"/a","scope_id":5,"x":1}"#,
+        ] {
+            assert_eq!(
+                parse_request(bad.as_bytes()),
+                Err(RequestError::Schema),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Request::AgentScope {
+                cgroup: "/a".into(),
+                id: 1
+            }
+            .descriptors(),
+            0
+        );
+    }
+
+    #[test]
+    fn an_answer_is_read_back_whole() {
+        let ok = ok_response(
+            5,
+            &[
+                ("s", Field::Str("v".into())),
+                ("n", Field::Int(2)),
+                ("b", Field::Bool(false)),
+            ],
+        );
+        let a = parse_answer(&ok).expect("answer");
+        assert_eq!((a.id, a.ok), (5, true));
+        assert_eq!(a.fields["s"], Value::Str("v".into()));
+        assert_eq!(a.fields["n"], Value::Int(2));
+        let e = parse_answer(&error_response(6, ErrorCode::Failed, "why \"x\"")).expect("answer");
+        assert_eq!(
+            (e.id, e.ok, e.code.as_str(), e.message.as_str()),
+            (6, false, "failed", "why \"x\"")
+        );
+        assert_eq!(parse_answer(b"{}"), Err(RequestError::Schema));
+        assert!(parse_answer(b"[").is_err());
+    }
+
+    #[test]
+    fn an_answer_may_have_up_to_the_holder_s_field_limit() {
+        let fields = |n: usize| -> Vec<(String, Field)> {
+            (0..n).map(|i| (format!("k{i}"), Field::Int(1))).collect()
+        };
+        let render = |n: usize| {
+            let owned = fields(n);
+            let borrowed: Vec<(&str, Field)> =
+                owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            ok_response(1, &borrowed)
+        };
+        assert!(parse_answer(&render(crate::internal::MAX_FIELDS)).is_ok());
+        assert!(parse_answer(&render(crate::internal::MAX_FIELDS + 1)).is_err());
+    }
+
+    #[test]
+    fn an_error_answer_escapes_its_text() {
+        let e = error_response(1, ErrorCode::Failed, "quote \" back \\ nl \n ctl \u{1} é");
+        let Ok(Value::Object(m)) = json::parse(&e, &JsonLimits::API) else {
+            panic!("not json: {}", String::from_utf8_lossy(&e));
+        };
+        assert_eq!(m["ok"], Value::Bool(false));
+        let Value::Object(err) = &m["error"] else {
+            panic!("error")
+        };
+        assert_eq!(err["code"], Value::Str("failed".into()));
+        assert_eq!(
+            err["message"],
+            Value::Str("quote \" back \\ nl \n ctl \u{1} é".into())
+        );
+    }
+}

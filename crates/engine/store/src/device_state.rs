@@ -13,7 +13,9 @@ use crypthix_crypto::mac::Mac;
 use crypthix_crypto::secure_mem::MemError;
 use crypthix_types::cbor::{Decoder, Document, Encoder, Limits};
 use crypthix_types::format_error::FormatError;
-use crypthix_types::id::{ConfigSeq, DeviceId, DeviceSetSeq, RootSeq, SlotId, VaultId};
+use crypthix_types::id::{
+    ConfigSeq, DeviceId, DeviceSetSeq, LogEntryId, LogHead, LogSeq, RootSeq, SlotId, VaultId,
+};
 use crypthix_types::preamble::Preamble;
 use crypthix_types::registry::{Features, FileType};
 
@@ -54,6 +56,10 @@ pub struct DeviceState {
     pub features_seen: Features,
     /// Argon2id parameters of the slots, sorted by `slot_id`.
     pub slot_params: Vec<SlotParams>,
+    /// The newest genome log entry this device accepted (`last_log`, key -4): the head of the
+    /// newest root it accepted. A backend that serves an older log, or another one, is caught by
+    /// comparing it (FS-85).
+    pub last_log: Option<LogHead>,
 }
 
 /// What reading the state found.
@@ -148,7 +154,14 @@ impl DeviceState {
             last_device_set_seq: last_seen.1,
             features_seen,
             slot_params,
+            last_log: None,
         }
+    }
+
+    /// This state with `last_log` set.
+    #[must_use]
+    pub fn with_last_log(self, last_log: Option<LogHead>) -> Self {
+        Self { last_log, ..self }
     }
 
     fn map_bytes(&self) -> Result<Vec<u8>, FormatError> {
@@ -182,6 +195,20 @@ impl DeviceState {
                     Ok(())
                 })
             })?;
+            if let Some(head) = &self.last_log {
+                map.entry(-4, |e| {
+                    e.map(|m| {
+                        m.entry(-1, |e| {
+                            e.uint(head.seq.get());
+                            Ok(())
+                        })?;
+                        m.entry(-2, |e| {
+                            e.bytes(head.hash.as_bytes());
+                            Ok(())
+                        })
+                    })
+                })?;
+            }
             map.entry(-5, |e| {
                 e.map(|m| {
                     for (key, bits) in [
@@ -275,6 +302,16 @@ impl DeviceState {
         let (config, set) = pair(fields.required(-3)?)?;
         let last_config_seq = ConfigSeq::try_new(config.uint()?)?;
         let last_device_set_seq = DeviceSetSeq::try_new(set.uint()?)?;
+        let last_log = fields
+            .optional(-4)?
+            .map(|item| -> Result<LogHead, FormatError> {
+                let mut head = item.map()?;
+                let seq = LogSeq::try_new(head.required(-1)?.uint()?)?;
+                let hash = LogEntryId::try_from_bytes(head.required(-2)?.bytes_exact()?)?;
+                head.finish()?;
+                Ok(LogHead { seq, hash })
+            })
+            .transpose()?;
         let mut seen = fields.required(-5)?.map()?;
         let compat = seen.required(-1)?.uint()?;
         let ro_compat = seen.required(-2)?.uint()?;
@@ -314,11 +351,13 @@ impl DeviceState {
             last_device_set_seq,
             features_seen: Features::new(compat, ro_compat, incompat),
             slot_params,
+            last_log,
         })
     }
 
     /// Why `next` may not replace this state, if it may not: a lower sequence, a device set or
-    /// config is `Rollback`, another root at this sequence is `Fork`, a lower minimum format or
+    /// config or log head is `Rollback`, another root or log entry at this sequence is `Fork`, a lower
+    /// minimum format or
     /// fewer feature bits is `Downgrade` (FS-80, FS-81, FS-18).
     fn check_successor(&self, next: &Self) -> Result<(), FormatError> {
         if next.last_root_seq < self.last_root_seq
@@ -327,8 +366,25 @@ impl DeviceState {
         {
             return Err(FormatError::Rollback);
         }
+        // The head of the genome log never goes back, and a device that had one keeps one.
+        if self
+            .last_log
+            .is_some_and(|old| next.last_log.is_none_or(|new| new.seq < old.seq))
+        {
+            return Err(FormatError::Rollback);
+        }
         if next.last_root_seq == self.last_root_seq && next.last_root_hash != self.last_root_hash {
             return Err(FormatError::Fork);
+        }
+        if let (Some(old), Some(new)) = (self.last_log, next.last_log) {
+            // Hashes are compared in constant time (FS-15).
+            let same = Hash32::try_from_bytes(*old.hash.as_bytes())
+                .ok()
+                .zip(Hash32::try_from_bytes(*new.hash.as_bytes()).ok())
+                .is_some_and(|(a, b)| a == b);
+            if old.seq == new.seq && !same {
+                return Err(FormatError::Fork);
+            }
         }
         if next.max_min_format_version < self.max_min_format_version
             || !next.features_seen.contains(self.features_seen)

@@ -22,6 +22,15 @@
       ],
       "description": "A name of a known shape that is not canonical: uppercase hex, a leading zero, a root that is not 20 digits, a zero value or a folder that is not the first two characters."
     },
+    "LogName": {
+      "cites": [
+        "FS-92",
+        "FS-85",
+        "M-63",
+        "T-86"
+      ],
+      "description": "A log segment is named by its last entry's number (20 digits) and hash (lowercase hex); a name of that shape that is not canonical is a mismatch, another name is ignored."
+    },
     "Golden": {
       "cites": [
         "FS-92",
@@ -1251,7 +1260,180 @@
           "plaintext": "6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768696a6b6c30313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839"
         }
       ]
+    },
+    {
+      "type": "LogNames",
+      "tests": [
+        {
+          "tcId": 54,
+          "comment": "a segment",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/00000000000000000007-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "Ok",
+          "kind": "log-segment"
+        },
+        {
+          "tcId": 55,
+          "comment": "the largest sequence number, 2^64 - 1, in 20 digits",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/18446744073709551615-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "Ok",
+          "kind": "log-segment"
+        },
+        {
+          "tcId": 56,
+          "comment": "the log key file",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "keys/log-key.chx"
+          },
+          "expect": "Ok",
+          "kind": "log-key"
+        },
+        {
+          "tcId": 57,
+          "comment": "a segment of 19 digits",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/0000000000000000007-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 58,
+          "comment": "a segment of 21 digits",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/000000000000000000007-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 59,
+          "comment": "a segment of sequence number 0",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/00000000000000000000-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 60,
+          "comment": "a sequence number above 2^64 - 1",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/99999999999999999999-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 61,
+          "comment": "a segment with its hash in uppercase hex",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/00000000000000000007-CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 62,
+          "comment": "a segment with a hash of 31 bytes",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/00000000000000000007-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 63,
+          "comment": "a segment with a hash of zeros",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/00000000000000000007-0000000000000000000000000000000000000000000000000000000000000000.chx"
+          },
+          "expect": "NameMismatch",
+          "kind": ""
+        },
+        {
+          "tcId": 64,
+          "comment": "a segment with no hash is ignored",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/00000000000000000007.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 65,
+          "comment": "a segment with a letter among the digits is ignored",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/0000000000000000000a-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 66,
+          "comment": "a name under log/ that fits no pattern is ignored",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "log/notes.txt"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        },
+        {
+          "tcId": 67,
+          "comment": "a second log key file name is ignored",
+          "flags": [
+            "LogName"
+          ],
+          "inputs": {
+            "name": "keys/log-key-2.chx"
+          },
+          "expect": "Ok",
+          "kind": "ignored"
+        }
+      ]
     }
   ],
-  "numberOfTests": 53
+  "numberOfTests": 67
 }

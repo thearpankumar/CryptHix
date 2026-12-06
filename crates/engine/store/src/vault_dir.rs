@@ -65,12 +65,13 @@ pub struct VaultDir {
 
 /// The folders of a vault (format spec section 18). `store/` holds exactly what a backend
 /// holds, `device/` never leaves the machine and `config/` changes only through the API.
-const FOLDERS: [&str; 11] = [
+const FOLDERS: [&str; 12] = [
     "store",
     "store/configs",
     "store/roots",
     "store/keys",
     "store/devices",
+    "store/log",
     "store/shards",
     "device",
     "device/tmp",

@@ -30,6 +30,7 @@ fn the_layout_is_the_one_of_the_spec_and_private() {
         "store/roots",
         "store/keys",
         "store/devices",
+        "store/log",
         "store/shards",
         "device/tmp",
         "device/queue",

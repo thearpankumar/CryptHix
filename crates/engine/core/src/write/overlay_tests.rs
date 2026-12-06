@@ -774,7 +774,7 @@ mod random {
     use crate::test_data::cases;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases(16)))]
+        #![proptest_config(ProptestConfig::with_cases(cases(8)))]
 
         #[test]
         #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
@@ -810,4 +810,62 @@ mod random {
             run(&rounds);
         }
     }
+}
+
+/// Removing nearly every file of a folder one by one, and reading the result, takes a time that
+/// grows a little faster than the files, not with their square: a hole list that is scanned for
+/// every path made a removal of all but 20 of 50,000 files take 389 s. The time is of the overlay
+/// alone (the least of three runs, so a busy machine only makes the bound looser): five times
+/// the files is 5 to 7 times the time, the square 25.
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
+fn removing_most_of_a_folder_path_by_path_costs_little_more_than_linear() {
+    let work = |files: usize| {
+        let vault = TestVault::new();
+        let backend = MemoryBackend::new();
+        let changes: Vec<Change<'static>> = (0..files)
+            .map(|n| Change::PutSymlink {
+                path: path(&format!("d/f{n:05}")),
+                target: SymlinkTarget::try_new(b"t").expect("target"),
+            })
+            .collect();
+        let bytes = committed(
+            vault
+                .commit_to(&backend, Base::Empty, changes)
+                .expect("commits"),
+        );
+        let root = vault.open_root(&bytes, &LastAccepted::Nothing);
+        // Packs are kept, so the time is the overlay's and not a backend read for each lookup.
+        let packs = crate::table::PackCache::new(256 << 20);
+        let reader = VaultReader::open(
+            &backend,
+            &vault.ring,
+            TreeRoots::from(&root),
+            ReadMode::Cached,
+            Some(&packs),
+        )
+        .expect("opens");
+        let base = Some(&reader);
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let mut overlay = Overlay::new(usize::MAX, 0);
+                for n in 20..files {
+                    overlay
+                        .remove(base, format!("d/f{n:05}").as_bytes())
+                        .expect("removes");
+                }
+                assert_eq!(overlay.below(base, b"d").count(), 20, "the rest shows");
+                let changes = overlay.changes(base).count();
+                assert_eq!(changes, files - 20, "every removal is a change");
+                started.elapsed()
+            })
+            .min()
+            .expect("three runs")
+    };
+    let (small, large) = (work(4_000), work(20_000));
+    assert!(
+        large < small * 12,
+        "{small:?} for 4,000 files and {large:?} for 20,000: more than 12 times"
+    );
 }

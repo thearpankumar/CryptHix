@@ -96,6 +96,10 @@ deny = [
     { crate = "zstd-sys", wrappers = ["zstd-safe", "crypthix-crypto"], reason = "reached through zstd-safe, and by crypthix-crypto for the symbols of libzstd that its protected-memory allocator and contexts call (R-26)" },
     { crate = "zstd", reason = "compression lives in crypthix-core, through zstd-safe (FS-53, T-40)" },
     { crate = "fastcdc", wrappers = ["crypthix-core", "crypthix-fuzz-harness"], reason = "test oracle only; core has its own keyed chunker (FS-52)" },
+    # The kernel's file-system protocol is served by crypthix-fs alone (A1, M-29); fuser has its own
+    # pure-Rust mount code, so no libfuse feature is enabled, and nix comes only through it.
+    { crate = "fuser", wrappers = ["crypthix-fs"], reason = "the FUSE server lives in crypthix-fs alone (A1, M-29)" },
+    { crate = "nix", wrappers = ["fuser"], reason = "reached only through fuser; the workspace's own system calls use rustix" },
     # Keys and plaintext live in crypthix-crypto::secure_mem (O1, T-31), so no second allocator
     # for secrets: memsec ignores mlock failures, the others lack memfd_secret or are unmaintained.
     "clear_on_drop", "memsec", "memsecurity", "secmem-alloc", "secrets",

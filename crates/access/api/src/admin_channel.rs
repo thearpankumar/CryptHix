@@ -1,0 +1,929 @@
+//! The messages between the key holder and the decider for first-use prompts and protected
+//! policy changes (A3, A14, M-7, M-26).
+//!
+//! The key holder alone checks presence and writes the log, and the decider alone knows the
+//! pending prompts and reads a caller's identity from `/proc`, so an answer to a prompt takes
+//! two questions from the holder: [`AdminAsk::Prepare`], which has the decider check who asks
+//! and work out what an "always" answer would write, and, once the holder has logged that,
+//! [`AdminAsk::Commit`], which has the decider write it. Every message is fixed binary within
+//! limits, with one reading: what decodes encodes back to the same bytes.
+
+use crate::internal::InternalError;
+use crate::presence::{PolkitAnswer, PolkitSubject};
+use crate::vault_channel::{Reader, finish, put_bytes};
+
+/// The most bytes of one message of this channel.
+pub const MAX_ADMIN: usize = 1 << 20;
+/// The most prompts one list carries.
+pub const MAX_LIST: usize = 64;
+/// The most ancestors of one prompt.
+pub const MAX_ANCESTORS: usize = 16;
+/// The longest path or executable path.
+pub const MAX_NAME: usize = 4096;
+/// The most bytes of the changed-files line of a prompt.
+pub const MAX_CHANGED: usize = 1024;
+/// The longest agent name in a request for a feed.
+pub const MAX_AGENT_NAME: usize = 64;
+/// The longest text of a refusal.
+pub const MAX_WHY: usize = 1024;
+/// The most denial summaries one answer carries.
+pub const MAX_SUMMARIES: usize = 128;
+/// The most bytes of one denial summary's details.
+pub const MAX_SUMMARY: usize = 1024;
+
+/// What the user answered: the one type of the request, the key holder and the decider.
+pub use crate::request::Decision as Answer;
+
+/// What the key holder asks the decider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminAsk {
+    /// The open prompts of `uid`.
+    List {
+        /// The user.
+        uid: u32,
+    },
+    /// Check who asks and work out what `answer` to prompt `id` of `uid` would change.
+    Prepare {
+        /// The user.
+        uid: u32,
+        /// The prompt.
+        id: u64,
+        /// The answer.
+        answer: Answer,
+        /// The process that sent the answer, from the kernel's record, never from the request.
+        approver_pid: u32,
+    },
+    /// Do what [`AdminAsk::Prepare`] worked out and close the prompt.
+    Commit {
+        /// The user.
+        uid: u32,
+        /// The prompt.
+        id: u64,
+        /// The answer.
+        answer: Answer,
+    },
+    /// The hash of the policy text the log says is the current one (none if it says nothing),
+    /// which the decider holds a policy file to when it loads it (M-7).
+    Expect {
+        /// The user.
+        uid: u32,
+        /// The hash, if the log holds one.
+        policy: Option<[u8; 32]>,
+    },
+    /// The denial summaries of `uid` whose windows are over.
+    Summaries {
+        /// The user.
+        uid: u32,
+    },
+    /// The tainted projects of `uid` that the log does not hold yet, as the details of a taint
+    /// record; the answer is a list of at most one entry (M-24).
+    Taint {
+        /// The user.
+        uid: u32,
+    },
+    /// The tainted projects the log holds for `uid`, as the details of a taint or review
+    /// record, put back after a restart (M-24).
+    Restore {
+        /// The user.
+        uid: u32,
+        /// The details.
+        set: Vec<u8>,
+    },
+    /// The review of the agent's changes (M-24). The decider checks that the process
+    /// `approver_pid` may answer for the user, as it does for a prompt, and that it is not in an
+    /// agent's tree, and answers with the count of the agent's writes so far (one entry of
+    /// eight bytes); with `commit` it also forgets every taint, after the key holder saw
+    /// presence and logged the review, and only if the tree has not written since the count
+    /// `writes`.
+    Review {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record.
+        approver_pid: u32,
+        /// Whether to forget the taint, not only to check.
+        commit: bool,
+        /// The count of the agent's writes the check answered, for a commit.
+        writes: u64,
+    },
+    /// The last accesses of the agent `agent` as lines of text, oldest first, or the names of the
+    /// agents with accesses if `agent` is empty.
+    Feed {
+        /// The user.
+        uid: u32,
+        /// The agent's name, at most [`MAX_AGENT_NAME`] bytes.
+        agent: String,
+    },
+    /// Check who asks and work out what adding the `[[agent]]` tables in `section` to the policy
+    /// in force would write (U1, A14); the answer is [`AdminReply::Prepared`] with the hash of
+    /// the new policy text in `new_policy`, and nothing is written until
+    /// [`AdminAsk::CommitPolicy`].
+    PreparePolicy {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The text of the tables, at most [`MAX_NAME`] bytes.
+        section: Vec<u8>,
+    },
+    /// Write what [`AdminAsk::PreparePolicy`] worked out and put it in force.
+    CommitPolicy {
+        /// The user.
+        uid: u32,
+    },
+    /// The standing approvals of the user's policy (A5, A14): the answer is
+    /// [`AdminReply::Summaries`], the hash of the policy text first (32 bytes), then one entry
+    /// for each rule that only grants: its number (4 bytes) and a line of text.
+    Rules {
+        /// The user.
+        uid: u32,
+    },
+    /// Check who asks and work out what taking back the rule `rule` of the policy `policy`
+    /// would write (A5, A14): a tightening, so the answer is [`AdminReply::Prepared`] and the
+    /// change is written by [`AdminAsk::CommitPolicy`] once the key holder has logged it.
+    PrepareRevoke {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The rule's number, from [`AdminAsk::Rules`].
+        rule: u32,
+        /// The hash of the policy the number is for; another policy in force is refused.
+        policy: [u8; 32],
+    },
+    /// Check who asks and register the launcher scope at `cgroup` whose directory has the inode
+    /// `id`: only the installed command line on a terminal of the user, outside every
+    /// agent tree, may, and the decider checks the path and the inode against the control group
+    /// file system itself. The answer is [`AdminReply::Done`] or a refusal.
+    RegisterScope {
+        /// The user.
+        uid: u32,
+        /// The process that asked, from the kernel's record, never from the request.
+        approver_pid: u32,
+        /// The scope's cgroup path.
+        cgroup: Vec<u8>,
+        /// The inode of the scope's directory.
+        id: u64,
+    },
+    /// Start `pkcheck` for `subject`, in the decider, on a thread of its own: the key holder
+    /// starts no process (M-56) and learns only the verdict for this one change (A14).
+    PolkitStart {
+        /// The process polkit is asked about.
+        subject: PolkitSubject,
+        /// The hash of the change the check is for; the verdict names it again.
+        action: [u8; 32],
+    },
+    /// Ask whether the check [`AdminAsk::PolkitStart`] began for the same subject and action has
+    /// ended, and take its verdict.
+    PolkitPoll {
+        /// The process polkit was asked about.
+        subject: PolkitSubject,
+        /// The hash of the change.
+        action: [u8; 32],
+    },
+}
+
+/// One open prompt, as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRecord {
+    /// The prompt's ID.
+    pub id: u64,
+    /// How long it has been open.
+    pub age_ms: u64,
+    /// The asking process.
+    pub pid: u32,
+    /// Its start time in clock ticks.
+    pub start_ticks: u64,
+    /// Hash of its executable.
+    pub program: [u8; 32],
+    /// Its executable's path as the kernel names it.
+    pub exe_path: Vec<u8>,
+    /// The hashes of its ancestors' executables, nearest first.
+    pub tree: Vec<[u8; 32]>,
+    /// The path in the vault.
+    pub path: Vec<u8>,
+    /// The operation's code.
+    pub operation: u8,
+    /// The agent's changed files the prompt is about (M-24), as one line, or empty.
+    pub changed: Vec<u8>,
+}
+
+/// What the decider worked out for an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    /// Hash of the program that sent the answer.
+    pub approver_program: [u8; 32],
+    /// The prompt's program, path and operation, as hashes.
+    pub subject_program: [u8; 32],
+    /// Hash of the prompt's path.
+    pub subject_path: [u8; 32],
+    /// The prompt's operation.
+    pub operation: u8,
+    /// Hash of the policy text now in force (all zero for the built-in defaults).
+    pub old_policy: [u8; 32],
+    /// Hash of the policy text an "always" answer writes (all zero for another answer).
+    pub new_policy: [u8; 32],
+}
+
+/// The decider's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminReply {
+    /// The open prompts, and a notice to show with them (empty when there is none): the
+    /// reason the policy file was refused, for one.
+    Prompts {
+        /// The notice.
+        notice: String,
+        /// The open prompts.
+        list: Vec<PromptRecord>,
+    },
+    /// What the answer changes.
+    Prepared(Prepared),
+    /// Done.
+    Done,
+    /// Refused, and why.
+    Refused(String),
+    /// The details of each denial summary, as the log holds them.
+    Summaries(Vec<Vec<u8>>),
+    /// The state of a polkit check, with the subject and action it is for: `None` while it
+    /// runs. The key holder takes a verdict only for the subject and action it asked about.
+    Polkit {
+        /// The process polkit was asked about.
+        subject: PolkitSubject,
+        /// The hash of the change.
+        action: [u8; 32],
+        /// The verdict, once there is one.
+        answer: Option<PolkitAnswer>,
+    },
+}
+
+fn put_subject(out: &mut Vec<u8>, subject: &PolkitSubject, action: &[u8; 32]) {
+    out.extend_from_slice(&subject.pid.to_be_bytes());
+    out.extend_from_slice(&subject.start_ticks.to_be_bytes());
+    out.extend_from_slice(&subject.uid.to_be_bytes());
+    out.extend_from_slice(action);
+}
+
+fn subject(r: &mut Reader<'_>) -> Result<(PolkitSubject, [u8; 32]), InternalError> {
+    let subject = PolkitSubject {
+        pid: r.u32()?,
+        start_ticks: r.u64()?,
+        uid: r.u32()?,
+    };
+    Ok((subject, array(r)?))
+}
+
+fn put_name(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), InternalError> {
+    put_bytes(out, bytes, MAX_NAME)
+}
+
+/// The bytes of a `PrepareRevoke`: its code, the user, the process and the rule, and the hash.
+fn put_revoke(out: &mut Vec<u8>, numbers: [u32; 3], policy: &[u8; 32]) {
+    out.push(15);
+    for number in numbers {
+        out.extend_from_slice(&number.to_be_bytes());
+    }
+    out.extend_from_slice(policy);
+}
+
+fn array(r: &mut Reader<'_>) -> Result<[u8; 32], InternalError> {
+    r.take(32)?.try_into().map_err(|_| InternalError)
+}
+
+/// The bytes of a message that holds only a user: its code and the user.
+fn put_user(out: &mut Vec<u8>, code: u8, uid: u32) {
+    out.push(code);
+    out.extend_from_slice(&uid.to_be_bytes());
+}
+
+/// The bytes of a [`AdminAsk::RegisterScope`].
+fn put_scope(
+    out: &mut Vec<u8>,
+    [uid, approver_pid]: [u32; 2],
+    id: u64,
+    cgroup: &[u8],
+) -> Result<(), InternalError> {
+    out.push(16);
+    out.extend_from_slice(&uid.to_be_bytes());
+    out.extend_from_slice(&approver_pid.to_be_bytes());
+    out.extend_from_slice(&id.to_be_bytes());
+    put_name(out, cgroup)
+}
+
+impl AdminAsk {
+    /// The bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a value over a limit.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let mut out = Vec::new();
+        match self {
+            AdminAsk::List { uid } => put_user(&mut out, 1, *uid),
+            AdminAsk::Prepare {
+                uid,
+                id,
+                answer,
+                approver_pid,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&id.to_be_bytes());
+                out.push(answer.code());
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+            }
+            AdminAsk::Commit { uid, id, answer } => {
+                out.push(3);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&id.to_be_bytes());
+                out.push(answer.code());
+            }
+            AdminAsk::Expect { uid, policy } => {
+                out.push(4);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.push(u8::from(policy.is_some()));
+                if let Some(hash) = policy {
+                    out.extend_from_slice(hash);
+                }
+            }
+            AdminAsk::Summaries { uid } => put_user(&mut out, 5, *uid),
+            AdminAsk::Taint { uid } => put_user(&mut out, 8, *uid),
+            AdminAsk::Restore { uid, set } => {
+                out.push(9);
+                out.extend_from_slice(&uid.to_be_bytes());
+                put_name(&mut out, set)?;
+            }
+            AdminAsk::Review {
+                uid,
+                approver_pid,
+                commit,
+                writes,
+            } => {
+                out.push(10);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+                out.push(u8::from(*commit));
+                out.extend_from_slice(&writes.to_be_bytes());
+            }
+            AdminAsk::Feed { uid, agent } => {
+                out.push(11);
+                out.extend_from_slice(&uid.to_be_bytes());
+                put_bytes(&mut out, agent.as_bytes(), MAX_AGENT_NAME)?;
+            }
+            AdminAsk::PreparePolicy {
+                uid,
+                approver_pid,
+                section,
+            } => {
+                out.push(12);
+                out.extend_from_slice(&uid.to_be_bytes());
+                out.extend_from_slice(&approver_pid.to_be_bytes());
+                put_name(&mut out, section)?;
+            }
+            AdminAsk::CommitPolicy { uid } => put_user(&mut out, 13, *uid),
+            AdminAsk::Rules { uid } => put_user(&mut out, 14, *uid),
+            AdminAsk::PrepareRevoke {
+                uid,
+                approver_pid,
+                rule,
+                policy,
+            } => put_revoke(&mut out, [*uid, *approver_pid, *rule], policy),
+            AdminAsk::RegisterScope {
+                uid,
+                approver_pid,
+                cgroup,
+                id,
+            } => put_scope(&mut out, [*uid, *approver_pid], *id, cgroup)?,
+            AdminAsk::PolkitStart { subject, action } => {
+                out.push(6);
+                put_subject(&mut out, subject, action);
+            }
+            AdminAsk::PolkitPoll { subject, action } => {
+                out.push(7);
+                put_subject(&mut out, subject, action);
+            }
+        }
+        finish(out, MAX_ADMIN)
+    }
+
+    /// Reads a message back.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
+        if bytes.len() > MAX_ADMIN {
+            return Err(InternalError);
+        }
+        let mut r = Reader(bytes);
+        let ask = match r.u8()? {
+            1 => AdminAsk::List { uid: r.u32()? },
+            2 => AdminAsk::Prepare {
+                uid: r.u32()?,
+                id: r.u64()?,
+                answer: Answer::from_code(r.u8()?).ok_or(InternalError)?,
+                approver_pid: r.u32()?,
+            },
+            3 => AdminAsk::Commit {
+                uid: r.u32()?,
+                id: r.u64()?,
+                answer: Answer::from_code(r.u8()?).ok_or(InternalError)?,
+            },
+            4 => {
+                let uid = r.u32()?;
+                let policy = if r.flag()? {
+                    Some(array(&mut r)?)
+                } else {
+                    None
+                };
+                AdminAsk::Expect { uid, policy }
+            }
+            5 => AdminAsk::Summaries { uid: r.u32()? },
+            8 => AdminAsk::Taint { uid: r.u32()? },
+            9 => AdminAsk::Restore {
+                uid: r.u32()?,
+                set: r.bytes(MAX_NAME)?,
+            },
+            10 => AdminAsk::Review {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                commit: r.flag()?,
+                writes: r.u64()?,
+            },
+            11 => AdminAsk::Feed {
+                uid: r.u32()?,
+                agent: String::from_utf8(r.bytes(MAX_AGENT_NAME)?).map_err(|_| InternalError)?,
+            },
+            12 => AdminAsk::PreparePolicy {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                section: r.bytes(MAX_NAME)?,
+            },
+            13 => AdminAsk::CommitPolicy { uid: r.u32()? },
+            14 => AdminAsk::Rules { uid: r.u32()? },
+            15 => AdminAsk::PrepareRevoke {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                rule: r.u32()?,
+                policy: array(&mut r)?,
+            },
+            16 => AdminAsk::RegisterScope {
+                uid: r.u32()?,
+                approver_pid: r.u32()?,
+                id: r.u64()?,
+                cgroup: r.bytes(MAX_NAME)?,
+            },
+            6 => {
+                let (subject, action) = subject(&mut r)?;
+                AdminAsk::PolkitStart { subject, action }
+            }
+            7 => {
+                let (subject, action) = subject(&mut r)?;
+                AdminAsk::PolkitPoll { subject, action }
+            }
+            _ => return Err(InternalError),
+        };
+        r.end()?;
+        Ok(ask)
+    }
+}
+
+impl AdminReply {
+    /// The bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for a value over a limit.
+    pub fn encode(&self) -> Result<Vec<u8>, InternalError> {
+        let mut out = Vec::new();
+        match self {
+            AdminReply::Prompts { notice, list } => {
+                if list.len() > MAX_LIST {
+                    return Err(InternalError);
+                }
+                out.push(1);
+                put_bytes(&mut out, notice.as_bytes(), MAX_WHY)?;
+                out.push(u8::try_from(list.len()).map_err(|_| InternalError)?);
+                for p in list {
+                    if p.tree.len() > MAX_ANCESTORS {
+                        return Err(InternalError);
+                    }
+                    out.extend_from_slice(&p.id.to_be_bytes());
+                    out.extend_from_slice(&p.age_ms.to_be_bytes());
+                    out.extend_from_slice(&p.pid.to_be_bytes());
+                    out.extend_from_slice(&p.start_ticks.to_be_bytes());
+                    out.extend_from_slice(&p.program);
+                    put_name(&mut out, &p.exe_path)?;
+                    out.push(u8::try_from(p.tree.len()).map_err(|_| InternalError)?);
+                    for hash in &p.tree {
+                        out.extend_from_slice(hash);
+                    }
+                    put_name(&mut out, &p.path)?;
+                    out.push(p.operation);
+                    put_bytes(&mut out, &p.changed, MAX_CHANGED)?;
+                }
+            }
+            AdminReply::Prepared(p) => {
+                out.push(2);
+                out.extend_from_slice(&p.approver_program);
+                out.extend_from_slice(&p.subject_program);
+                out.extend_from_slice(&p.subject_path);
+                out.push(p.operation);
+                out.extend_from_slice(&p.old_policy);
+                out.extend_from_slice(&p.new_policy);
+            }
+            AdminReply::Done => out.push(3),
+            AdminReply::Refused(why) => {
+                out.push(4);
+                put_bytes(&mut out, why.as_bytes(), MAX_WHY)?;
+            }
+            AdminReply::Summaries(list) => {
+                if list.len() > MAX_SUMMARIES {
+                    return Err(InternalError);
+                }
+                out.push(5);
+                out.push(u8::try_from(list.len()).map_err(|_| InternalError)?);
+                for details in list {
+                    put_bytes(&mut out, details, MAX_SUMMARY)?;
+                }
+            }
+            AdminReply::Polkit {
+                subject,
+                action,
+                answer,
+            } => {
+                out.push(6);
+                put_subject(&mut out, subject, action);
+                out.push(match answer {
+                    None => 0,
+                    Some(PolkitAnswer::Authorized) => 1,
+                    Some(PolkitAnswer::Refused) => 2,
+                    Some(_) => 3,
+                });
+            }
+        }
+        finish(out, MAX_ADMIN)
+    }
+
+    /// Reads a message back.
+    ///
+    /// # Errors
+    ///
+    /// [`InternalError`] for anything that is not exactly what [`encode`](Self::encode) writes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InternalError> {
+        if bytes.len() > MAX_ADMIN {
+            return Err(InternalError);
+        }
+        let mut r = Reader(bytes);
+        let reply = match r.u8()? {
+            1 => {
+                let notice = String::from_utf8(r.bytes(MAX_WHY)?).map_err(|_| InternalError)?;
+                let count = usize::from(r.u8()?);
+                if count > MAX_LIST {
+                    return Err(InternalError);
+                }
+                let mut list = Vec::new();
+                for _ in 0..count {
+                    let id = r.u64()?;
+                    let age_ms = r.u64()?;
+                    let pid = r.u32()?;
+                    let start_ticks = r.u64()?;
+                    let program = array(&mut r)?;
+                    let exe_path = r.bytes(MAX_NAME)?;
+                    let members = usize::from(r.u8()?);
+                    if members > MAX_ANCESTORS {
+                        return Err(InternalError);
+                    }
+                    let mut tree = Vec::new();
+                    for _ in 0..members {
+                        tree.push(array(&mut r)?);
+                    }
+                    list.push(PromptRecord {
+                        id,
+                        age_ms,
+                        pid,
+                        start_ticks,
+                        program,
+                        exe_path,
+                        tree,
+                        path: r.bytes(MAX_NAME)?,
+                        operation: r.u8()?,
+                        changed: r.bytes(MAX_CHANGED)?,
+                    });
+                }
+                AdminReply::Prompts { notice, list }
+            }
+            2 => AdminReply::Prepared(Prepared {
+                approver_program: array(&mut r)?,
+                subject_program: array(&mut r)?,
+                subject_path: array(&mut r)?,
+                operation: r.u8()?,
+                old_policy: array(&mut r)?,
+                new_policy: array(&mut r)?,
+            }),
+            3 => AdminReply::Done,
+            4 => AdminReply::Refused(
+                String::from_utf8(r.bytes(MAX_WHY)?).map_err(|_| InternalError)?,
+            ),
+            5 => {
+                let count = usize::from(r.u8()?);
+                if count > MAX_SUMMARIES {
+                    return Err(InternalError);
+                }
+                let mut list = Vec::new();
+                for _ in 0..count {
+                    list.push(r.bytes(MAX_SUMMARY)?);
+                }
+                AdminReply::Summaries(list)
+            }
+            6 => {
+                let (subject, action) = subject(&mut r)?;
+                let answer = match r.u8()? {
+                    0 => None,
+                    1 => Some(PolkitAnswer::Authorized),
+                    2 => Some(PolkitAnswer::Refused),
+                    3 => Some(PolkitAnswer::Unavailable),
+                    _ => return Err(InternalError),
+                };
+                AdminReply::Polkit {
+                    subject,
+                    action,
+                    answer,
+                }
+            }
+            _ => return Err(InternalError),
+        };
+        r.end()?;
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(n: u8) -> PromptRecord {
+        PromptRecord {
+            id: u64::from(n),
+            age_ms: 5,
+            pid: 77,
+            start_ticks: 9,
+            program: [n; 32],
+            exe_path: b"/usr/bin/tool".to_vec(),
+            tree: vec![[1; 32], [2; 32]],
+            path: b"src/a.rs".to_vec(),
+            operation: 5,
+            changed: b"src/b.rs, src/c.rs".to_vec(),
+        }
+    }
+
+    fn asks() -> Vec<AdminAsk> {
+        vec![
+            AdminAsk::List { uid: 1000 },
+            AdminAsk::Prepare {
+                uid: 1000,
+                id: u64::MAX,
+                answer: Answer::Always,
+                approver_pid: 31,
+            },
+            AdminAsk::Commit {
+                uid: 1,
+                id: 2,
+                answer: Answer::Deny,
+            },
+            AdminAsk::Expect {
+                uid: 1,
+                policy: Some([7; 32]),
+            },
+            AdminAsk::Expect {
+                uid: 1,
+                policy: None,
+            },
+            AdminAsk::Summaries { uid: 3 },
+            AdminAsk::Taint { uid: 3 },
+            AdminAsk::Restore {
+                uid: 3,
+                set: vec![1, 2, 3],
+            },
+            AdminAsk::Review {
+                uid: 3,
+                approver_pid: 31,
+                commit: true,
+                writes: 77,
+            },
+            AdminAsk::Feed {
+                uid: 3,
+                agent: "claude-code".to_owned(),
+            },
+            AdminAsk::PreparePolicy {
+                uid: 3,
+                approver_pid: 31,
+                section: b"[[agent]]\nname = \"mine\"\n".to_vec(),
+            },
+            AdminAsk::CommitPolicy { uid: 3 },
+            AdminAsk::Rules { uid: 3 },
+            AdminAsk::PrepareRevoke {
+                uid: 3,
+                approver_pid: 31,
+                rule: u32::MAX,
+                policy: [7; 32],
+            },
+            AdminAsk::RegisterScope {
+                uid: 3,
+                approver_pid: 31,
+                cgroup: b"/a/crypthix-agent-codex-1.scope".to_vec(),
+                id: u64::MAX >> 1,
+            },
+            AdminAsk::PolkitStart {
+                subject: PolkitSubject {
+                    pid: 4242,
+                    start_ticks: u64::MAX,
+                    uid: 1000,
+                },
+                action: [8; 32],
+            },
+            AdminAsk::PolkitPoll {
+                subject: PolkitSubject {
+                    pid: 1,
+                    start_ticks: 2,
+                    uid: 3,
+                },
+                action: [0; 32],
+            },
+        ]
+    }
+
+    fn replies() -> Vec<AdminReply> {
+        vec![
+            AdminReply::Prompts {
+                notice: "the policy file was refused".to_owned(),
+                list: vec![record(1), record(2)],
+            },
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: Vec::new(),
+            },
+            AdminReply::Prepared(Prepared {
+                approver_program: [1; 32],
+                subject_program: [2; 32],
+                subject_path: [3; 32],
+                operation: 6,
+                old_policy: [4; 32],
+                new_policy: [5; 32],
+            }),
+            AdminReply::Done,
+            AdminReply::Refused("not from a terminal".to_owned()),
+            AdminReply::Summaries(vec![vec![1, 2, 3], Vec::new()]),
+        ]
+        .into_iter()
+        .chain(
+            [None, Some(PolkitAnswer::Authorized)]
+                .into_iter()
+                .chain([Some(PolkitAnswer::Refused), Some(PolkitAnswer::Unavailable)])
+                .map(|answer| AdminReply::Polkit {
+                    subject: PolkitSubject {
+                        pid: 7,
+                        start_ticks: 9,
+                        uid: 1000,
+                    },
+                    action: [6; 32],
+                    answer,
+                }),
+        )
+        .collect()
+    }
+
+    #[test]
+    fn every_message_has_one_reading_and_no_prefix_or_extra_byte_decodes() {
+        for ask in asks() {
+            let good = ask.encode().expect("fits");
+            assert_eq!(AdminAsk::decode(&good).as_ref(), Ok(&ask));
+            for n in 0..good.len() {
+                assert!(AdminAsk::decode(&good[..n]).is_err(), "{ask:?} prefix {n}");
+            }
+            let mut long = good.clone();
+            long.push(0);
+            assert!(AdminAsk::decode(&long).is_err(), "{ask:?} trailing byte");
+        }
+        for reply in replies() {
+            let good = reply.encode().expect("fits");
+            assert_eq!(AdminReply::decode(&good).as_ref(), Ok(&reply));
+            for n in 0..good.len() {
+                assert!(
+                    AdminReply::decode(&good[..n]).is_err(),
+                    "{reply:?} prefix {n}"
+                );
+            }
+            let mut long = good;
+            long.push(0);
+            assert!(AdminReply::decode(&long).is_err(), "{reply:?} trailing");
+        }
+    }
+
+    #[test]
+    fn a_flag_or_answer_that_is_not_one_of_the_protocol_is_refused() {
+        let mut expect = AdminAsk::Expect {
+            uid: 1,
+            policy: None,
+        }
+        .encode()
+        .expect("fits");
+        expect[5] = 2;
+        assert!(AdminAsk::decode(&expect).is_err());
+        let mut prepare = asks()[1].encode().expect("fits");
+        for answer in [0, 4, 255] {
+            prepare[13] = answer;
+            assert!(AdminAsk::decode(&prepare).is_err(), "{answer}");
+        }
+        assert!(AdminAsk::decode(&[9]).is_err());
+        assert!(AdminReply::decode(&[0]).is_err());
+    }
+
+    #[test]
+    fn a_polkit_verdict_that_is_not_one_of_the_four_is_refused() {
+        let mut bytes = replies()
+            .into_iter()
+            .find(|r| matches!(r, AdminReply::Polkit { .. }))
+            .expect("one")
+            .encode()
+            .expect("fits");
+        let last = bytes.len() - 1;
+        for code in [4, 9, 255] {
+            bytes[last] = code;
+            assert!(AdminReply::decode(&bytes).is_err(), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_agent_name_and_a_taint_set_are_bounded() {
+        let feed = |agent: String| AdminAsk::Feed { uid: 1, agent };
+        assert!(feed("a".repeat(MAX_AGENT_NAME)).encode().is_ok());
+        assert!(feed("a".repeat(MAX_AGENT_NAME + 1)).encode().is_err());
+        let restore = |n: usize| AdminAsk::Restore {
+            uid: 1,
+            set: vec![0; n],
+        };
+        assert!(restore(MAX_NAME).encode().is_ok());
+        assert!(restore(MAX_NAME + 1).encode().is_err());
+        let policy = |n: usize| AdminAsk::PreparePolicy {
+            uid: 1,
+            approver_pid: 2,
+            section: vec![b'a'; n],
+        };
+        assert!(policy(MAX_NAME).encode().is_ok());
+        assert!(policy(MAX_NAME + 1).encode().is_err());
+        let mut bytes = feed("a".to_owned()).encode().expect("fits");
+        *bytes.last_mut().expect("a byte") = 0xff;
+        assert!(AdminAsk::decode(&bytes).is_err(), "not text");
+    }
+
+    #[test]
+    fn the_limits_hold_at_their_value_and_one_above() {
+        let mut full = record(1);
+        full.exe_path = vec![b'a'; MAX_NAME];
+        full.path = vec![b'b'; MAX_NAME];
+        full.tree = vec![[0; 32]; MAX_ANCESTORS];
+        let list = vec![full.clone(); MAX_LIST];
+        let bytes = AdminReply::Prompts {
+            notice: String::new(),
+            list,
+        }
+        .encode()
+        .expect("fits");
+        assert!(bytes.len() <= MAX_ADMIN, "{}", bytes.len());
+        assert_eq!(
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: vec![full.clone(); MAX_LIST + 1]
+            }
+            .encode(),
+            Err(InternalError)
+        );
+        full.path.push(b'x');
+        assert_eq!(
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: vec![full.clone()]
+            }
+            .encode(),
+            Err(InternalError)
+        );
+        full.path.pop();
+        full.tree.push([0; 32]);
+        assert_eq!(
+            AdminReply::Prompts {
+                notice: String::new(),
+                list: vec![full]
+            }
+            .encode(),
+            Err(InternalError)
+        );
+        assert_eq!(
+            AdminReply::Refused("x".repeat(MAX_WHY + 1)).encode(),
+            Err(InternalError)
+        );
+        assert!(AdminReply::Refused("x".repeat(MAX_WHY)).encode().is_ok());
+        assert_eq!(
+            AdminReply::Summaries(vec![Vec::new(); MAX_SUMMARIES + 1]).encode(),
+            Err(InternalError)
+        );
+    }
+}

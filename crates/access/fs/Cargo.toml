@@ -9,6 +9,43 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-crypto.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crypthix-api.workspace = true
+crypthix-hardening.workspace = true
+crypthix-vault.workspace = true
+fuser = { version = "0.19", default-features = false }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process"] }
+
+[dev-dependencies]
+crypthix-keys.workspace = true
+crypthix-store.workspace = true
+crypthix-types.workspace = true
+
+[[bench]]
+name = "getattr"
+harness = false
+
+[[bench]]
+name = "listing"
+harness = false
+
+[[bench]]
+name = "idle_memory"
+harness = false
+
+[[bench]]
+name = "mount_io"
+harness = false
+
+[[bench]]
+name = "small_writes"
+harness = false
+
+[[bench]]
+name = "mount_group_commit"
+harness = false
 
 [lints]
 workspace = true

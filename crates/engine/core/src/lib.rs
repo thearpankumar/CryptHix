@@ -156,7 +156,7 @@
 //!     vault_id,
 //!     seq: DeviceSetSeq::try_new(6)?,
 //!     hash: hash(7)?,
-//!     devices: vec![DeviceSetEntry { device_id, cert_hash: hash(9)?, status: DeviceStatus::Active }],
+//!     devices: vec![DeviceSetEntry { device_id, cert_hash: hash(9)?, status: DeviceStatus::Active, revoked_at: None }],
 //! });
 //! let certificates = [VerifiedCertificate::from_verified(
 //!     signer.verifying_key(), vault_id, device_id, hash(9)?, 0b11,
@@ -179,6 +179,7 @@
 //!     device_id,
 //!     other_signers: &[],
 //!     extras: RootExtras {
+//!         log_head: None,
 //!         epochs: vec![EpochEntry { epoch, file_hash: hash(12)?, state: EpochState::Active }],
 //!         keyring_gen: KeyringGen::try_new(1)?,
 //!         gc_candidates: None,
@@ -188,9 +189,11 @@
 //!     min_format_version: 0,
 //!     features: Features::EMPTY,
 //!     now: 1_700_000_000,
+//!     log: None,
 //! };
 //! let writer = Writer::new(&backend, &ring, &gear, WriterLimits::DEFAULT);
 //! let change = Change::PutFile {
+//!     fs_attrs: None,
 //!     path: IndexPath::try_new(b"docs/notes.txt")?,
 //!     class: ObjectClass::Ordinary,
 //!     source: Box::new(Cursor::new(file.clone())),

@@ -137,7 +137,7 @@ pub fn referenced_shards(
 /// A root with a snapshot, erasure-coding or another feature bit this walk does not know
 /// references packs it cannot find, so the walk fails closed (FS-91, FS-21).
 fn check_features(features: Features) -> Result<(), FormatError> {
-    features.check_write(Features::EMPTY)
+    features.check_write(Features::KNOWN)
 }
 
 /// A pack with k above 1 or any parity is not walked: which of its shards a blob needs is the
@@ -319,5 +319,12 @@ mod tests {
         let multi = Features::new(0, 0, 1 << Features::INCOMPAT_MULTI_WRITER);
         assert_eq!(check_features(multi), Err(FormatError::Feature));
         assert_eq!(check_features(Features::EMPTY), Ok(()));
+    }
+
+    #[test]
+    fn the_walk_accepts_the_log_bit_since_a_log_segment_names_no_shard() {
+        // Segments live under `log/`, and the sweep deletes shards only (FS-91).
+        let log = Features::new(0, 1 << Features::RO_COMPAT_LOG, 0);
+        assert_eq!(check_features(log), Ok(()));
     }
 }

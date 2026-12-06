@@ -27,7 +27,7 @@ struct FuzzTarget {
 const DEFAULT_MAX_LEN: usize = 4096;
 
 /// Every fuzz target; a test checks this against `tests/fuzz/fuzz_targets`.
-const FUZZ_TARGETS: [FuzzTarget; 33] = [
+const FUZZ_TARGETS: [FuzzTarget; 41] = [
     FuzzTarget {
         name: "preamble",
         dictionary: None,
@@ -61,6 +61,26 @@ const FUZZ_TARGETS: [FuzzTarget; 33] = [
     },
     FuzzTarget {
         name: "id_text",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "api_message",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "fuse_request",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "helper_request",
+        dictionary: None,
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "admin_details",
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
     },
@@ -210,6 +230,29 @@ const FUZZ_TARGETS: [FuzzTarget; 33] = [
         dictionary: None,
         max_len: DEFAULT_MAX_LEN,
     },
+    FuzzTarget {
+        name: "log_segment",
+        dictionary: None,
+        // An entry may be 8,192 bytes, and the seeds of its cap are a little more than that.
+        max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "policy_toml",
+        dictionary: Some("policy.dict"),
+        // A policy may be 1 MiB; the fuzzer works on much shorter ones.
+        max_len: 16 * 1024,
+    },
+    FuzzTarget {
+        name: "policy_path",
+        dictionary: Some("policy.dict"),
+        max_len: DEFAULT_MAX_LEN,
+    },
+    FuzzTarget {
+        name: "proc_text",
+        dictionary: None,
+        // Past the environment bound (256 KiB), so the over-limit branch is reachable.
+        max_len: 260 * 1024,
+    },
 ];
 
 /// Seconds per target when `--time` is not given.
@@ -267,6 +310,27 @@ pub(crate) fn side_tests() -> Result<(), String> {
             .arg(tests_dir().join("Cargo.toml"))
             .arg("--locked"),
         "tests in tests/ failed (see above)",
+    )?;
+    // The virtual-machine test of the demo is ignored, but it must keep compiling.
+    run_status(
+        Command::new(cargo())
+            .arg("test")
+            .arg("--manifest-path")
+            .arg(tests_dir().join("Cargo.toml"))
+            .args(["--package", "crypthix-demo", "--no-run", "--locked"]),
+        "the demo's tests in tests/ do not compile (see above)",
+    )?;
+    // The exits of the benchmark and the demo, checked without a virtual machine.
+    require_tool(
+        &mut Command::new("python3"),
+        "python3",
+        "install python3 (Debian: apt install python3)",
+    )?;
+    run_status(
+        Command::new("python3")
+            .arg("-I")
+            .arg(tests_dir().join("bench").join("test_report.py")),
+        "the Python checks of tests/bench failed (see above)",
     )
 }
 
@@ -504,6 +568,23 @@ mod tests {
             .collect();
         listed.sort();
         assert_eq!(listed, on_disk, "FUZZ_TARGETS must list every fuzz binary");
+    }
+
+    #[test]
+    fn the_long_checks_fuzz_every_target() {
+        let workflow = fs::read_to_string(repo_root().join(".github/workflows/long-checks.yml"))
+            .expect("the long-checks workflow exists");
+        let (_, matrix) = workflow
+            .split_once("        target:\n")
+            .expect("the fuzz job has a target matrix");
+        let mut scheduled: Vec<&str> = matrix
+            .lines()
+            .map_while(|line| line.strip_prefix("          - "))
+            .collect();
+        scheduled.sort_unstable();
+        let mut listed: Vec<&str> = FUZZ_TARGETS.iter().map(|target| target.name).collect();
+        listed.sort_unstable();
+        assert_eq!(scheduled, listed, "the fuzz matrix of long-checks.yml");
     }
 
     #[test]

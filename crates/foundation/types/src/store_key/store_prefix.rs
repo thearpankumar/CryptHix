@@ -16,6 +16,8 @@ pub enum StorePrefix {
     Keys,
     /// `devices/`.
     Devices,
+    /// `log/`.
+    Log,
     /// `shards/`, every fan-out directory.
     Shards,
     /// `shards/<2 hex>/`, one fan-out directory.
@@ -29,6 +31,7 @@ impl StorePrefix {
         match (self, key) {
             (StorePrefix::Configs, StoreKey::Config(_))
             | (StorePrefix::Roots, StoreKey::Root(_))
+            | (StorePrefix::Log, StoreKey::LogSegment(..))
             | (StorePrefix::Shards, StoreKey::Shard(_)) => true,
             (StorePrefix::Keys, key) => matches!(
                 key,
@@ -54,6 +57,7 @@ impl fmt::Display for StorePrefix {
             StorePrefix::Roots => f.write_str("roots/"),
             StorePrefix::Keys => f.write_str("keys/"),
             StorePrefix::Devices => f.write_str("devices/"),
+            StorePrefix::Log => f.write_str("log/"),
             StorePrefix::Shards => f.write_str("shards/"),
             StorePrefix::ShardFanout(fanout) => write!(f, "shards/{fanout:02x}/"),
         }
@@ -103,5 +107,19 @@ mod tests {
             "configs list under configs/"
         );
         assert_eq!(StorePrefix::ShardFanout(0x0c).to_string(), "shards/0c/");
+        let segment = StoreKey::LogSegment(
+            crate::id::LogSeq::FIRST,
+            crate::id::LogEntryId::try_from_bytes([1; 32]).expect("non-zero"),
+        );
+        assert!(StorePrefix::Log.contains(&segment), "log/ holds segments");
+        assert!(
+            !StorePrefix::Keys.contains(&segment),
+            "a segment is no key file"
+        );
+        assert!(
+            !StorePrefix::Log.contains(&StoreKey::LogKey),
+            "the log key is in keys/"
+        );
+        assert_eq!(StorePrefix::Log.to_string(), "log/");
     }
 }

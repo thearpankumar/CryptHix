@@ -1,5 +1,5 @@
 //! `cargo xtask check-features`: no release build may enable the test-only features of
-//! `crypthix-crypto` or `crypthix-core` (FS-01, FS-55, FS-94).
+//! `crypthix-crypto`, `crypthix-core` or `crypthix-policy` (FS-01, FS-55, FS-94, M-85).
 //!
 //! In `crypthix-crypto`, `test-rng` is the seeded stream of the vector generator and `vectors`
 //! exposes the inner CX-AEAD errors and raw entry points. In `crypthix-core`, `vectors` exposes
@@ -62,9 +62,12 @@ use toml::{Table, Value};
 use crate::process::{cargo, repo_root};
 
 /// The guarded crates, each with its features that a release build must never enable.
-const GUARDED: [(&str, &[&str]); 2] = [
+const GUARDED: [(&str, &[&str]); 3] = [
     ("crypthix-crypto", &["test-rng", "vectors"]),
     ("crypthix-core", &["vectors"]),
+    // `test-support` takes the agent profiles out of a policy, so a test that runs inside a
+    // developer's own coding agent sees plain rules: a release build must not have it (M-85).
+    ("crypthix-policy", &["test-support"]),
 ];
 
 /// Runs the check on the main workspace.

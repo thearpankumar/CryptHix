@@ -1,6 +1,6 @@
 [package]
 name = "crypthix-log"
-description = "Genome log: append, sign, verify, publish heads and anti-rollback."
+description = "Genome log: append, sign, verify and anti-rollback (format spec 15)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,23 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-crypto.workspace = true
+crypthix-types.workspace = true
+
+[dev-dependencies]
+crypthix-crypto = { workspace = true, features = ["vectors"] }
+crypthix-store.workspace = true
+crypthix-testkit.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[[bench]]
+name = "verify_time"
+harness = false
+
+[[bench]]
+name = "verify_memory"
+harness = false
 
 [lints]
 workspace = true

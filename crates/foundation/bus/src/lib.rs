@@ -15,7 +15,9 @@ pub mod queue_fs;
 mod queue_key;
 pub mod queue_name;
 
-pub use bus::{AckToken, Bus, BusError, Delivery, FullKind, JobId, Publish, Received, Refusal};
+pub use bus::{
+    AckToken, Bus, BusError, Delivery, FullKind, JobId, PresenceWitness, Publish, Received, Refusal,
+};
 pub use clock::{Clock, SystemClock};
 pub use job::{Job, JobKind};
 pub use queue::{EmbeddedQueue, OpenReport, QueueIdentity, QueueLimits};

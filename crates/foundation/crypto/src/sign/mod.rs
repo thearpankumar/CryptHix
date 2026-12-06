@@ -13,12 +13,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod certified_signer;
 mod sig_input;
 mod signature;
 mod signing_key;
 mod verify_error;
 mod verifying_key;
 
+pub use certified_signer::CertifiedSigner;
 pub use signature::Signature;
 pub use signing_key::SigningKey;
 pub use verify_error::VerifyError;

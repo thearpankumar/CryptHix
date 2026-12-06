@@ -40,44 +40,78 @@ fn a_crash_at_any_step_of_init_leaves_nothing_half_enrolled() {
         let backend = LocalBackend::new(SimFs::with_layout());
         backend.fs().crash_after(crash);
         let result = init_into(&backend, backend.fs(), &params(&secret));
+        // Images that hold the same disk open the same way: each disk is opened once (an
+        // open derives Argon2id), and every image is still judged by the rules for it.
+        let mut seen: Vec<(Disk, Outcome)> = Vec::new();
         for image in IMAGES {
             let restarted = LocalBackend::new(backend.fs().image(image));
-            let enrolled = restarted.fs().content(DEVICE_KEY_PATH).is_some();
-            let Some(id) = vault_id_of(&restarted) else {
-                if enrolled || result.is_ok() {
+            let disk = restarted.fs().disk();
+            let outcome = if let Some((_, outcome)) = seen.iter().find(|(d, _)| *d == disk) {
+                outcome.clone()
+            } else {
+                let outcome = outcome_of(&restarted, &secret);
+                seen.push((disk, outcome.clone()));
+                outcome
+            };
+            let Some(opened) = outcome.opened else {
+                if outcome.enrolled || result.is_ok() {
                     return Err(format!("crash {crash} {image:?}: enrolled with no config"));
                 }
                 continue;
             };
-            let opened = open_vault(
-                &restarted,
-                restarted.fs(),
-                &id,
-                &Credential::Passphrase(&secret),
-                &Trust::Strict,
-            );
             match opened {
-                Ok(o) => {
-                    let state = read_state(restarted.fs(), &o.ctx.state_key, true)
-                        .map_err(|e| format!("crash {crash} {image:?}: {e:?}"))?;
-                    let StateRead::Known(state) = state else {
-                        return Err(format!("crash {crash} {image:?}: no state"));
-                    };
-                    if o.root.root_seq().get() != 1 || state.last_root_seq.get() != 1 {
-                        return Err(format!("crash {crash} {image:?}: not at root 1"));
-                    }
-                }
-                Err(error) if enrolled || (result.is_ok() && image == Image::Lost) => {
+                Ok(Err(why)) => return Err(format!("crash {crash} {image:?}: {why}")),
+                Err(error) if outcome.enrolled || (result.is_ok() && image == Image::Lost) => {
                     return Err(format!(
                         "crash {crash}/{total} {image:?}: enrolled but does not open: {error}"
                     ));
                 }
-                Err(_) => {}
+                // Whole at root 1, or not enrolled and not opened: both are allowed.
+                Ok(Ok(())) | Err(_) => {}
             }
         }
         Ok::<(), String>(())
     })
     .unwrap_or_else(|message| panic!("{message}"));
+}
+
+type Disk = (
+    std::collections::BTreeMap<String, Vec<u8>>,
+    std::collections::BTreeSet<String>,
+);
+
+/// What a restarted machine finds: whether the device is enrolled, and, when the store names a
+/// vault, whether it opens (`Err`), and if it does, why it is not whole at root 1 (`Ok(Err)`).
+#[derive(Clone)]
+struct Outcome {
+    enrolled: bool,
+    opened: Option<Result<Result<(), String>, String>>,
+}
+
+fn outcome_of(restarted: &LocalBackend<SimFs>, secret: &Passphrase) -> Outcome {
+    let enrolled = restarted.fs().content(DEVICE_KEY_PATH).is_some();
+    let opened = vault_id_of(restarted).map(|id| {
+        open_vault(
+            restarted,
+            restarted.fs(),
+            &id,
+            &Credential::Passphrase(secret),
+            &Trust::Strict,
+        )
+        .map(|o| {
+            let state =
+                read_state(restarted.fs(), &o.ctx.state_key, true).map_err(|e| format!("{e:?}"))?;
+            let StateRead::Known(state) = state else {
+                return Err("no state".to_owned());
+            };
+            if o.root.root_seq().get() != 1 || state.last_root_seq.get() != 1 {
+                return Err("not at root 1".to_owned());
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+    });
+    Outcome { enrolled, opened }
 }
 
 /// The vault id named by the config file in the store, if there is one: the body's key -1 is

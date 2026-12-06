@@ -695,6 +695,30 @@ mod leaving {
     #[cfg_attr(miri, ignore = "slow under Miri (see long-checks.yml)")]
     fn an_entry_that_leaves_by_eviction_clear_or_drop_leaves_no_copy_and_a_held_one_lives_until_let_go()
      {
+        // The count reads the whole process's memory: in a process of its own, so the memory of
+        // the tests that run beside it is not read too.
+        const ALONE: &str = "CRYPTHIX_NODE_CACHE_COPIES_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let module = module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path);
+            let name = format!(
+                "{module}::an_entry_that_leaves_by_eviction_clear_or_drop_leaves_no_copy_and_a_held_one_lives_until_let_go"
+            );
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([name.as_str(), "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .expect("the test binary runs");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{:?}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let marker = marker();
         // The test's own marker is one copy; the rest are the cache's.
         let base = copies(&marker);

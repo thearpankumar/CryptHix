@@ -174,6 +174,7 @@ mod tests {
             keyring_gen: generation(),
             epoch_file_hashes: BTreeMap::new(),
             opened_slot: None,
+            log_key: None,
         };
         Fixture {
             backend,

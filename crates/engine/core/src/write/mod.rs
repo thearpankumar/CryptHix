@@ -27,6 +27,7 @@ mod history_tests;
 mod hostile_manifest_tests;
 mod limits;
 mod located_placer;
+mod log_hook;
 #[cfg(all(test, feature = "vectors"))]
 mod lookup_error_tests;
 #[cfg(test)]
@@ -55,4 +56,5 @@ pub(crate) use reuse::{Absent, Reuse, record_has_candidate};
 pub use limits::WriterLimits;
 
 pub use commit::{Base, Change, CommitOutcome, CommitParams, RootExtras, Writer};
+pub use log_hook::{CommitFacts, CommitLog, MadeObject, Rotation};
 pub use rotate::{RotateParams, RotateStats};

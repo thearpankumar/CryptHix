@@ -6,22 +6,33 @@
 //! This is an app, so it is where the concrete crates are wired together (backlog rule 6).
 
 #[cfg(target_os = "linux")]
+pub mod agent_add;
+#[cfg(target_os = "linux")]
+pub mod agent_run;
+#[cfg(target_os = "linux")]
 pub mod args;
 #[cfg(target_os = "linux")]
 pub mod commands;
 #[cfg(target_os = "linux")]
-pub mod epoch;
+pub mod daemon;
 #[cfg(target_os = "linux")]
-pub mod error;
+pub use crypthix_vault::epoch;
 #[cfg(target_os = "linux")]
-pub mod flow;
+pub mod error {
+    //! The errors a command ends with.
+    pub use crypthix_vault::error::VaultError as CliError;
+}
+#[cfg(target_os = "linux")]
+pub use crypthix_vault::flow;
 #[cfg(target_os = "linux")]
 pub mod hardening;
 #[cfg(target_os = "linux")]
-pub mod init;
+pub use crypthix_vault::init;
 #[cfg(target_os = "linux")]
 pub mod raw_out;
 #[cfg(target_os = "linux")]
 pub mod secret_input;
 #[cfg(target_os = "linux")]
-pub mod session;
+pub mod secrets_import;
+#[cfg(target_os = "linux")]
+pub use crypthix_vault::session;

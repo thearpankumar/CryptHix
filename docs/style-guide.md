@@ -34,6 +34,7 @@ The API design rules are **binding for library crates** (everything under `crate
 | Fuzzing | `cargo xtask fuzz <target \| all>` | cargo-fuzz on nightly, seeded from the vectors ([Testing](#testing)) |
 | Docs check | `cargo xtask check-docs` | Relative links and anchors in every tracked Markdown file; `FS-`, `TV-`, `M-` and `T-` IDs cited in the docs and vectors are defined |
 | Vendored vectors | `cargo xtask check-vendored` | Each file under `tests/test-vectors/external/` has the git blob ID its SOURCE records |
+| VS Code extension | `cargo xtask ci vscode` | `npm ci --ignore-scripts`, `tsc --noEmit` and the node tests of `extensions/vscode`; Node 22 or later |
 | Kernel test | `cargo xtask kernel-test --kernel <vmlinuz>` | The `crypthix-crypto` tests inside another Linux kernel, booted with virtme-ng, so protected key memory is checked on kernels with and without per-user secret-memory accounting ([CONTRIBUTING](CONTRIBUTING.md#kernel-test)) |
 | Commit messages | `cargo xtask check-commits <base>` | One-line `<type>: <summary>` messages ([CONTRIBUTING](CONTRIBUTING.md#commit-messages)) |
 | Spelling | `_typos.toml` | [typos](https://github.com/crate-ci/typos) over code and docs; vector data excluded |

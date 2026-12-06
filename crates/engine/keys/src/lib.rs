@@ -11,6 +11,7 @@ mod error;
 mod frame;
 mod hierarchy;
 mod keyring_file;
+mod log_key_file;
 mod new_epoch;
 mod provider;
 mod slot_file;
@@ -28,6 +29,7 @@ pub use hierarchy::{
     UnlockHints, Unlocked, create_vault, rotate_root, unlock, vault_id_of,
 };
 pub use keyring_file::{open_keyring_file, seal_keyring_file};
+pub use log_key_file::{open_log_key_file, seal_log_key_file};
 pub use new_epoch::{NewEpoch, new_epoch};
 pub use provider::{
     DEK_CACHE_ENTRIES, DekWrap, PACK_KEY_CACHE_ENTRIES, VaultKeyProvider, VaultKeys, WrapSource,

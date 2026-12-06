@@ -7,8 +7,8 @@ mod common;
 use crypthix_crypto::key::{KdfKey, SealKey};
 use crypthix_crypto::sign::SigningKey;
 use crypthix_keys::{
-    KeysError, open_device_key_file, open_epoch_file, open_keyring_file, open_vault_sign_file,
-    unwrap_dek, unwrap_pack_key,
+    KeysError, open_device_key_file, open_epoch_file, open_keyring_file, open_log_key_file,
+    open_vault_sign_file, unwrap_dek, unwrap_pack_key,
 };
 use crypthix_types::id::{DekId, Epoch, ObjectId, PackId, VaultId};
 use serde_json::Value;
@@ -18,13 +18,14 @@ use common::{VectorSet, comment, expect, input, input_array, int, key_name, keys
 const FILE: &str = "crypthix/v0/tv-06-key-wraps.json";
 
 /// The groups of TV-06 and their sizes.
-const GROUPS: [(&str, usize); 6] = [
+const GROUPS: [(&str, usize); 7] = [
     ("KeyringFile", 8),
     ("EpochFile", 9),
     ("VaultSignFile", 6),
     ("DeviceKeyFile", 8),
     ("DekWrap", 9),
     ("PackKeyWrap", 6),
+    ("LogKeyFile", 9),
 ];
 
 fn vault(test: &Value) -> VaultId {
@@ -108,6 +109,16 @@ fn vault_signing_key_files() {
         check_seed(test, result, |master: &SigningKey| {
             master.verifying_key().as_bytes().to_vec()
         });
+    }
+}
+
+#[test]
+fn log_key_files() {
+    let set = VectorSet::load_exact(FILE, &GROUPS);
+    for test in set.group("LogKeyFile") {
+        let result = open_log_key_file(&input(test, "file"), &root_key(test), &vault(test))
+            .map_err(|error| keys_name(&error).to_owned());
+        check(test, result, |key: &SealKey| key.to_bytes().to_vec());
     }
 }
 

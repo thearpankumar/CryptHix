@@ -9,6 +9,59 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypthix-core.workspace = true
+crypthix-crypto.workspace = true
+crypthix-log.workspace = true
+crypthix-types.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "event"] }
+
+[features]
+# Takes the agent profiles out of a policy for tests that run inside a coding agent's own process
+# tree. Never enabled by a release build; `cargo xtask check-features` checks it.
+test-support = []
+
+[dev-dependencies]
+proptest = "1.12.0"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "identity_lookup"
+harness = false
+
+[[bench]]
+name = "decision"
+harness = false
+
+[[bench]]
+name = "policy_load"
+harness = false
+
+[[bench]]
+name = "cold_hash"
+harness = false
+
+[[bench]]
+name = "preset_decision"
+harness = false
+
+[[bench]]
+name = "prompt_cached"
+harness = false
+
+[[bench]]
+name = "deny_storm"
+harness = false
+
+[[bench]]
+name = "agent_match"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "taint_check"
+harness = false

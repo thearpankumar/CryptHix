@@ -106,6 +106,8 @@ pub(crate) struct Mf {
     pub(crate) root: [u8; 32],
     pub(crate) author: [u8; 16],
     pub(crate) created_at: u64,
+    /// `fs_attrs`: the mode and the modification time in nanoseconds; key 1 when present.
+    pub(crate) fs: Option<(u64, u64)>,
 }
 
 impl Mf {
@@ -132,7 +134,13 @@ impl Mf {
     /// The body's map entries, key by key.
     fn entries(&self) -> Vec<(i64, Vec<u8>)> {
         let list: Vec<Vec<u8>> = self.chunks.iter().map(Self::chunk_cbor).collect();
-        vec![
+        let fs = self.fs.map(|(mode, mtime)| {
+            (
+                1,
+                cbor::map(&[(-1, cbor::uint(mode)), (-2, cbor::uint(mtime))]),
+            )
+        });
+        let mut entries = vec![
             (-1, cbor::bstr(&self.vault_id)),
             (-2, cbor::bstr(&self.object_id)),
             (-3, cbor::uint(self.version)),
@@ -146,7 +154,9 @@ impl Mf {
             (-11, cbor::bstr(&self.root)),
             (-12, cbor::bstr(&self.author)),
             (-13, cbor::uint(self.created_at)),
-        ]
+        ];
+        entries.extend(fs);
+        entries
     }
 
     pub(crate) fn body(&self) -> Vec<u8> {
@@ -395,6 +405,7 @@ fn base(stream: &mut Stream) -> Mf {
         root: [0; 32],
         author: stream.bytes(),
         created_at: 1_790_000_000,
+        fs: None,
     };
     Mf::new(&empty, list)
 }
@@ -491,15 +502,15 @@ fn body_tests(stream: &mut Stream, mf: &Mf) -> Vec<TestCase> {
         Some((mf, false)),
     ));
     let mut reserved = entries.clone();
-    reserved.push((1, cbor::map(&[])));
     reserved.push((4096, cbor::array(&[cbor::bstr(&[7; 32])])));
     tests.push(body_with(
-        "the reserved keys 1 and 4096 are not read in Phase 1",
+        "the reserved key 4096 is not read in Phase 1",
         "UnknownKeys",
         "Ok",
         cbor::map(&reserved),
         Some((mf, false)),
     ));
+    tests.extend(fs_attrs_tests(mf, &entries));
 
     // The CBOR (FS-08 to FS-11).
     let mut swapped = entries.clone();
@@ -1013,6 +1024,132 @@ fn body_tests(stream: &mut Stream, mf: &Mf) -> Vec<TestCase> {
         "ChunkList",
         both.body(),
         None,
+    ));
+    tests
+}
+
+/// `fs_attrs` (key 1, format spec 11): the map `{-1: mode, -2: mtime_ns}`.
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn fs_attrs_tests(mf: &Mf, entries: &[(i64, Vec<u8>)]) -> Vec<TestCase> {
+    let mut tests = Vec::new();
+    let with = |value: Vec<u8>| {
+        let mut all = entries.to_vec();
+        all.push((1, value));
+        cbor::map(&all)
+    };
+    let nested = |mode: Vec<u8>, mtime: Vec<u8>| cbor::map(&[(-1, mode), (-2, mtime)]);
+    // Bodies that decode, with the attributes they carry.
+    for (comment, mode, mtime) in [
+        (
+            "a file with mode 0640 and a time in nanoseconds",
+            0o640u64,
+            1_790_000_123_456_789_012u64,
+        ),
+        ("mode 0 and time 0", 0, 0),
+        (
+            "the largest mode, with the set-user-ID, set-group-ID and sticky bits",
+            0o7777,
+            1,
+        ),
+        (
+            "the largest time of a signed 64-bit count",
+            0o755,
+            i64::MAX as u64,
+        ),
+    ] {
+        let body = with(nested(cbor::uint(mode), cbor::uint(mtime)));
+        tests.push(
+            body_with(comment, "FsAttrs", "Ok", body, Some((mf, true))).with_outputs(vec![
+                ("objectVersion", Input::text(&mf.version.to_string())),
+                ("chunkCount", Input::Int(int(mf.chunks.len()))),
+                ("reencodes", Input::Int(1)),
+                ("fsMode", Input::Int(int64(mode))),
+                ("fsMtimeNs", Input::Int(int64(mtime))),
+            ]),
+        );
+    }
+    // An unknown non-critical key inside the map is ignored, so the body is read and not
+    // rewritten as it is.
+    let with_extra = cbor::map(&[
+        (-1, cbor::uint(0o600)),
+        (-2, cbor::uint(9)),
+        (5, cbor::uint(1)),
+    ]);
+    tests.push(
+        body_with(
+            "an unknown non-critical key inside fs_attrs is ignored",
+            "FsAttrs",
+            "Ok",
+            with(with_extra),
+            Some((mf, false)),
+        )
+        .with_outputs(vec![
+            ("objectVersion", Input::text(&mf.version.to_string())),
+            ("chunkCount", Input::Int(int(mf.chunks.len()))),
+            ("reencodes", Input::Int(0)),
+            ("fsMode", Input::Int(0o600)),
+            ("fsMtimeNs", Input::Int(9)),
+        ]),
+    );
+    // Bodies that do not.
+    let refused = |comment: &'static str, expect: &'static str, value: Vec<u8>| {
+        body_with(comment, "FsAttrs", expect, with(value), None)
+    };
+    tests.push(refused(
+        "a mode above 0o7777",
+        "Schema",
+        nested(cbor::uint(0o10000), cbor::uint(1)),
+    ));
+    tests.push(refused(
+        "a mode that does not fit 16 bits",
+        "Schema",
+        nested(cbor::uint(1 << 40), cbor::uint(1)),
+    ));
+    tests.push(refused("an empty map", "Schema", cbor::map(&[])));
+    tests.push(refused(
+        "the time missing",
+        "Schema",
+        cbor::map(&[(-1, cbor::uint(0o600))]),
+    ));
+    tests.push(refused(
+        "the mode missing",
+        "Schema",
+        cbor::map(&[(-2, cbor::uint(1))]),
+    ));
+    tests.push(refused(
+        "the mode a byte string",
+        "Schema",
+        nested(cbor::bstr(&[6]), cbor::uint(1)),
+    ));
+    tests.push(refused(
+        "the time a byte string",
+        "Schema",
+        nested(cbor::uint(0o600), cbor::bstr(&[1])),
+    ));
+    tests.push(refused("fs_attrs an integer", "Schema", cbor::uint(0o600)));
+    tests.push(refused(
+        "fs_attrs a byte string",
+        "Schema",
+        cbor::bstr(&[1, 2]),
+    ));
+    tests.push(refused(
+        "an unknown critical key inside fs_attrs (a place for extended attributes, which are not stored)",
+        "UnknownCritical",
+        cbor::map(&[
+            (-1, cbor::uint(0o600)),
+            (-2, cbor::uint(1)),
+            (-3, cbor::array(&[])),
+        ]),
+    ));
+    tests.push(refused(
+        "the two keys out of order",
+        "NonCanonical",
+        cbor::map_in_order(&[(-2, cbor::uint(1)), (-1, cbor::uint(0o600))]),
+    ));
+    tests.push(refused(
+        "a mode not in its shortest form",
+        "NonCanonical",
+        nested(vec![0x18, 0x05], cbor::uint(1)),
     ));
     tests
 }
@@ -1692,6 +1829,7 @@ fn limit_tests(stream: &mut Stream) -> Vec<TestCase> {
             chunks: list,
             author: device.id,
             created_at,
+            fs: None,
         };
         // 72 bytes of seal around the envelope of the body, its signer and its signature.
         let envelope_len = envelope(&m.body(), &device.key_id(), &[0; 64]).len();
@@ -1739,6 +1877,11 @@ fn notes() -> Vec<(&'static str, &'static [&'static str], &'static str)> {
             "UnknownKeys",
             &["FS-65", "FS-20", "T-83"],
             "unknown non-critical keys and the reserved keys of later phases are ignored, not rewritten",
+        ),
+        (
+            "FsAttrs",
+            &["FS-65", "FS-20", "FS-09", "T-83"],
+            "fs_attrs is the map {-1: mode, -2: mtime_ns}: both keys, a mode of at most 0o7777, no critical key besides them",
         ),
         (
             "Cbor",

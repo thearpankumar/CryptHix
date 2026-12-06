@@ -1,0 +1,172 @@
+{
+  "name": "crypthix-vscode",
+  "displayName": "CryptHix",
+  "description": "Lock status, blocked-access feed, prompts and agent profiles for the CryptHix daemon.",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "publisher": "crypthix",
+  "engines": {
+    "vscode": "^1.146.0",
+    "node": ">=22"
+  },
+  "main": "./out/src/extension.js",
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "tsc -p . && node --test out/test/*.test.js",
+    "bench": "tsc -p . && node bench/status_refresh.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/vscode": "1.146.0",
+    "typescript": "7.0.2"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The commands that type into a terminal and the profile editor are off in an untrusted workspace; the views only read."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "views": {
+      "explorer": [
+        {
+          "id": "crypthix.status",
+          "name": "CryptHix: status"
+        },
+        {
+          "id": "crypthix.prompts",
+          "name": "CryptHix: prompts"
+        },
+        {
+          "id": "crypthix.rules",
+          "name": "CryptHix: standing approvals"
+        },
+        {
+          "id": "crypthix.blocked",
+          "name": "CryptHix: blocked access"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "crypthix.refresh",
+        "title": "CryptHix: Refresh"
+      },
+      {
+        "command": "crypthix.approveOnce",
+        "title": "CryptHix: Approve once (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.approveAlways",
+        "title": "CryptHix: Approve always (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.revoke",
+        "title": "CryptHix: Deny or revoke (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.takeBack",
+        "title": "CryptHix: Take back a standing approval (types the command)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.editProfile",
+        "title": "CryptHix: Add an agent profile",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "crypthix.rotateNow",
+        "title": "CryptHix: Rotate now"
+      }
+    ],
+    "menus": {
+      "view/item/context": [
+        {
+          "command": "crypthix.approveOnce",
+          "when": "view == crypthix.prompts && viewItem == prompt && isWorkspaceTrusted",
+          "group": "inline@1"
+        },
+        {
+          "command": "crypthix.revoke",
+          "when": "view == crypthix.prompts && viewItem == prompt && isWorkspaceTrusted",
+          "group": "inline@2"
+        },
+        {
+          "command": "crypthix.approveAlways",
+          "when": "view == crypthix.prompts && viewItem == prompt && isWorkspaceTrusted",
+          "group": "1_answer"
+        },
+        {
+          "command": "crypthix.takeBack",
+          "when": "view == crypthix.rules && viewItem == rule && isWorkspaceTrusted",
+          "group": "inline@1"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "crypthix.refresh",
+          "when": "view == crypthix.status",
+          "group": "navigation"
+        },
+        {
+          "command": "crypthix.editProfile",
+          "when": "view == crypthix.blocked && isWorkspaceTrusted",
+          "group": "navigation"
+        },
+        {
+          "command": "crypthix.rotateNow",
+          "when": "view == crypthix.status",
+          "group": "1_actions"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "crypthix.approveOnce",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.approveAlways",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.revoke",
+          "when": "false"
+        },
+        {
+          "command": "crypthix.takeBack",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "CryptHix",
+      "properties": {
+        "crypthix.socketPath": {
+          "type": "string",
+          "default": "/run/crypthix/api.sock",
+          "scope": "machine",
+          "markdownDescription": "The daemon's API socket. Taken from machine settings only, so a workspace cannot point the extension elsewhere."
+        },
+        "crypthix.pollSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 2,
+          "scope": "machine",
+          "description": "Seconds between status refreshes while the window has focus."
+        }
+      }
+    }
+  }
+}

@@ -17,10 +17,17 @@ publish = false
 # cargo warns about unused ones (see docs/backlog.md#architecture-rules for the layers).
 crypthix-types = { path = "crates/foundation/types" }
 crypthix-crypto = { path = "crates/foundation/crypto" }
+crypthix-bus = { path = "crates/foundation/bus" }
 crypthix-testkit = { path = "crates/foundation/testkit" }
 crypthix-core = { path = "crates/engine/core" }
 crypthix-keys = { path = "crates/engine/keys" }
 crypthix-store = { path = "crates/engine/store" }
+crypthix-log = { path = "crates/engine/log" }
+crypthix-vault = { path = "crates/access/vault" }
+crypthix-hardening = { path = "crates/security/hardening" }
+crypthix-api = { path = "crates/access/api" }
+crypthix-fs = { path = "crates/access/fs" }
+crypthix-policy = { path = "crates/access/policy" }
 
 # External crates.
 cargo_metadata = "0.23"

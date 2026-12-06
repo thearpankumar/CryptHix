@@ -1,0 +1,386 @@
+//! The command line against the daemon: when its socket answers every command but `init` goes
+//! through it, `--direct` opens the vault in the process, and `status` says which was used.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use common::{PASSPHRASE, Run, copy_dir, run, target_dir, template, text};
+
+/// Whether this system gives the secret memory the daemon requires (OQ-18): where it does not,
+/// a test that starts a daemon says so on standard error and passes, and it fails where
+/// `CRYPTHIX_REQUIRE_SECRETMEM=1` says the system has it (style guide, Testing).
+fn can_run(test: &str) -> bool {
+    use crypthix_crypto::secure_mem::{self, Config, Level};
+    static SECRET: OnceLock<Result<(), String>> = OnceLock::new();
+    match SECRET.get_or_init(|| {
+        secure_mem::init(Config::default().with_minimum(Level::Secret))
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }) {
+        Ok(()) => true,
+        Err(error) => {
+            assert!(
+                std::env::var_os("CRYPTHIX_REQUIRE_SECRETMEM").is_none_or(|v| v != "1"),
+                "{test}: this system must have secret memory: {error}"
+            );
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("skipped {test}: this system cannot give secret memory: {error}\n"),
+            );
+            false
+        }
+    }
+}
+
+/// Builds `crypthixd` (the daemon is another package, so its binary is not built for these
+/// tests) and returns its path.
+fn daemon_binary() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let exe = std::env::current_exe().expect("test exe");
+        let release = exe.components().any(|c| c.as_os_str() == "release");
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .parent()
+            .expect("target dir");
+        let profile_dir = target.join(if release { "release" } else { "debug" });
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "-p", "crypthixd", "--offline"]);
+        if release {
+            build.arg("--release");
+        }
+        let status = build.status().expect("runs cargo");
+        assert!(status.success(), "building crypthixd");
+        let path = profile_dir.join("crypthixd");
+        assert!(path.exists(), "{}", path.display());
+        path
+    })
+}
+
+struct Daemon {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn private(dir: &Path) {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+}
+
+/// The template vault under `<root>/<uid>/`, owned by this user, with the daemon's folder rules.
+fn daemon_store(name: &str) -> (PathBuf, PathBuf) {
+    let base = target_dir(name);
+    let root = base.join("store");
+    let uid = rustix::process::geteuid().as_raw().to_string();
+    let user = root.join(&uid);
+    copy_dir(&template().0, &user);
+    let vault = common::vault_folder(&user);
+    for dir in [&root, &user, &vault] {
+        private(dir);
+    }
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).expect("run dir");
+    private(&run_dir);
+    (root, run_dir.join("s"))
+}
+
+fn start(root: &Path, socket: &Path) -> Daemon {
+    let child = Command::new(daemon_binary())
+        .arg("--store-root")
+        .arg(root)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("starts");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(Instant::now() < deadline, "no socket");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Daemon {
+        child,
+        socket: socket.to_path_buf(),
+    }
+}
+
+fn cli(store: &Path, socket: &Path, args: &[&str], stdin: &str) -> Run {
+    let mut all = vec!["--socket", socket.to_str().expect("utf8")];
+    all.extend_from_slice(args);
+    run(store, &all, stdin)
+}
+
+/// M-26: this process is no approver (no installed `crypthix` on a terminal), so a proposal for
+/// the policy is refused with the one text, after the user was shown what it holds; a file that
+/// is no proposal is refused before the daemon is asked.
+fn agent_add_is_refused_for_a_process_that_is_no_approver(
+    store: &Path,
+    socket: &Path,
+    work: &Path,
+) {
+    let proposal = work.join("proposal.toml");
+    std::fs::write(
+        &proposal,
+        "[[agent]]\nname = \"mine\"\nmatch_ancestor = [\"mine\"]\nallow = [\"src/**\"]\n",
+    )
+    .expect("proposal");
+    let proposal_path = proposal.to_str().expect("utf8");
+    let refused = cli(
+        store,
+        socket,
+        &["agent", "add", "--polkit", proposal_path],
+        "",
+    );
+    assert_eq!(refused.code, 1, "{}", refused.err);
+    assert!(
+        text(&refused).contains("name = \"mine\""),
+        "the proposal is shown first: {}",
+        text(&refused)
+    );
+    assert!(
+        refused.err.contains("not come from the installed crypthix"),
+        "{}",
+        refused.err
+    );
+    let empty = work.join("empty.toml");
+    std::fs::write(&empty, "").expect("empty");
+    let bad = cli(
+        store,
+        socket,
+        &["agent", "add", empty.to_str().expect("utf8")],
+        "",
+    );
+    assert_eq!(bad.code, 2, "{}", bad.err);
+}
+
+/// A5: with no policy loaded there is nothing to take back, a number that names nothing is a
+/// usage error, and a prompt that is not there is told before anything is asked or sent.
+fn revoke_and_approve_say_what_is_there_before_they_send(store: &Path, socket: &Path) {
+    let listed = cli(store, socket, &["revoke"], "");
+    assert_eq!(listed.code, 0, "{}", listed.err);
+    assert!(
+        text(&listed).contains("no standing approval"),
+        "{}",
+        text(&listed)
+    );
+    let missing = cli(store, socket, &["revoke", "0"], "");
+    assert_eq!(missing.code, 2, "{}", missing.err);
+    assert!(missing.err.contains("no standing approval of that number"));
+    let none = cli(store, socket, &["approve", "99", "once"], "y\n");
+    assert_eq!(none.code, 1, "{}", none.err);
+    assert!(none.err.contains("no such prompt"), "{}", none.err);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session in order: the order is the test"
+)]
+fn every_command_goes_through_the_daemon_when_it_answers() {
+    if !can_run("every_command_goes_through_the_daemon_when_it_answers") {
+        return;
+    }
+    let (root, socket) = daemon_store("cli-daemon");
+    let daemon = start(&root, &socket);
+    let store = target_dir("cli-unused-store");
+    let work = target_dir("cli-work");
+    let status = cli(&store, &daemon.socket, &["status"], "");
+    assert_eq!(status.code, 0, "{}", status.err);
+    assert!(
+        text(&status).contains("access: daemon"),
+        "{}",
+        text(&status)
+    );
+    assert!(text(&status).contains("unlocked: no"), "{}", text(&status));
+    assert!(
+        text(&status).contains("hardening mode: degraded"),
+        "{}",
+        text(&status)
+    );
+    assert!(
+        text(&status).contains("minimum secret"),
+        "{}",
+        text(&status)
+    );
+    let source = work.join("in.txt");
+    std::fs::write(&source, b"through the daemon").expect("source");
+    let src = source.to_str().expect("utf8");
+    let locked = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
+    assert_eq!(locked.code, 1);
+    assert!(
+        locked.err.contains("locked") && locked.err.contains("crypthix unlock"),
+        "{}",
+        locked.err
+    );
+    let wrong = cli(&store, &daemon.socket, &["unlock"], "not the passphrase\n");
+    assert_eq!(wrong.code, 1, "{}", wrong.err);
+    let unlocked = cli(&store, &daemon.socket, &["unlock"], &common::pass());
+    assert_eq!(unlocked.code, 0, "{}", unlocked.err);
+    assert!(!unlocked.err.contains(PASSPHRASE) && !text(&unlocked).contains(PASSPHRASE));
+    let put = cli(&store, &daemon.socket, &["put", src, "docs/in.txt"], "");
+    assert_eq!(put.code, 0, "{}", put.err);
+    assert!(text(&put).contains("committed root 2"), "{}", text(&put));
+    // Nothing waits for an answer, and an answer to a prompt that is not there is refused.
+    let none = cli(&store, &daemon.socket, &["prompts"], "");
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert!(
+        text(&none).contains("no program is waiting"),
+        "{}",
+        text(&none)
+    );
+    let gone = cli(&store, &daemon.socket, &["approve", "99", "once"], "");
+    assert_eq!(gone.code, 1, "{}", gone.err);
+    // An always answer without presence (a wrong passphrase) changes nothing and says so alike
+    // whatever the reason.
+    let absent = cli(
+        &store,
+        &daemon.socket,
+        &["approve", "99", "always"],
+        "wrong\n",
+    );
+    assert_eq!(absent.code, 1, "{}", absent.err);
+    agent_add_is_refused_for_a_process_that_is_no_approver(&store, &daemon.socket, &work);
+    revoke_and_approve_say_what_is_there_before_they_send(&store, &daemon.socket);
+    let out = work.join("out.txt");
+    let out_path = out.to_str().expect("utf8");
+    let got = cli(
+        &store,
+        &daemon.socket,
+        &["get", "docs/in.txt", out_path],
+        "",
+    );
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert_eq!(std::fs::read(&out).expect("read"), b"through the daemon");
+    // The target exists: refused without --force, replaced with it; a failed get leaves nothing.
+    assert_eq!(
+        cli(
+            &store,
+            &daemon.socket,
+            &["get", "docs/in.txt", out_path],
+            ""
+        )
+        .code,
+        1
+    );
+    assert_eq!(
+        cli(
+            &store,
+            &daemon.socket,
+            &["get", "--force", "docs/in.txt", out_path],
+            ""
+        )
+        .code,
+        0
+    );
+    let missing = work.join("missing.txt");
+    let failed = cli(
+        &store,
+        &daemon.socket,
+        &["get", "nope", missing.to_str().expect("utf8")],
+        "",
+    );
+    assert_eq!(failed.code, 1);
+    assert!(!missing.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&work)
+        .expect("reads")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    let verify = cli(&store, &daemon.socket, &["verify"], "");
+    assert_eq!(verify.code, 0, "{}", verify.err);
+    // The log is read through the same request path (no new privileged one): the whole chain is
+    // checked by the key holder, and the newest entries are listed without any path.
+    let log = cli(&store, &daemon.socket, &["log"], "");
+    assert_eq!(log.code, 0, "{}", log.err);
+    assert!(text(&log).contains("Put"), "{}", text(&log));
+    let log_verify = cli(&store, &daemon.socket, &["log", "--verify"], "");
+    assert_eq!(log_verify.code, 0, "{}", log_verify.err);
+    assert!(
+        text(&log_verify).contains("entries"),
+        "{}",
+        text(&log_verify)
+    );
+    let all = cli(&store, &daemon.socket, &["log", "--all"], "");
+    assert_eq!(all.code, 2, "{}", all.err);
+    let rotate = cli(&store, &daemon.socket, &["rotate"], "");
+    assert_eq!(rotate.code, 0, "{}", rotate.err);
+    assert!(
+        text(&rotate).contains("rotated to epoch 2"),
+        "{}",
+        text(&rotate)
+    );
+    let status = cli(&store, &daemon.socket, &["status"], "");
+    assert!(
+        text(&status).contains("unlocked: yes") && text(&status).contains("active epoch: 2"),
+        "{}",
+        text(&status)
+    );
+    // A command that opens the vault itself cannot take the daemon's writer lock.
+    let direct = run(
+        &root.join(rustix::process::geteuid().as_raw().to_string()),
+        &["--direct", "put", src, "x"],
+        &common::pass(),
+    );
+    assert_eq!(direct.code, 1, "{}", direct.err);
+    assert_eq!(cli(&store, &daemon.socket, &["lock"], "").code, 0);
+    assert!(text(&cli(&store, &daemon.socket, &["status"], "")).contains("unlocked: no"));
+}
+
+#[test]
+fn without_a_daemon_the_command_opens_the_vault_itself_and_says_so() {
+    let store = common::vault("cli-direct");
+    // A short path that names no socket: a long test folder could pass the 107-byte limit.
+    let nowhere = std::path::PathBuf::from("/nonexistent-crypthix-socket/none.sock");
+    let status = cli(&store, &nowhere, &["status"], &common::pass());
+    assert_eq!(status.code, 0, "{}", status.err);
+    assert!(
+        text(&status).contains("access: direct"),
+        "{}",
+        text(&status)
+    );
+    let forced = cli(&store, &nowhere, &["--direct", "status"], &common::pass());
+    assert!(text(&forced).contains("access: direct"));
+}
+
+#[test]
+fn a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error_and_never_a_silent_direct_open() {
+    if !can_run("a_daemon_that_does_not_keep_a_vault_for_the_user_is_an_error") {
+        return;
+    }
+    let base = target_dir("cli-nouser");
+    let root = base.join("store");
+    std::fs::create_dir_all(&root).expect("root");
+    private(&root);
+    let other = root.join((rustix::process::geteuid().as_raw() + 1).to_string());
+    std::fs::create_dir_all(&other).expect("other");
+    private(&other);
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).expect("run");
+    private(&run_dir);
+    let daemon = start(&root, &run_dir.join("s"));
+    let store = common::vault("cli-nouser-direct");
+    let refused = cli(&store, &daemon.socket, &["status"], &common::pass());
+    assert_eq!(refused.code, 1);
+    assert!(refused.err.contains("--direct"), "{}", refused.err);
+    let direct = cli(
+        &store,
+        &daemon.socket,
+        &["--direct", "status"],
+        &common::pass(),
+    );
+    assert_eq!(direct.code, 0, "{}", direct.err);
+}

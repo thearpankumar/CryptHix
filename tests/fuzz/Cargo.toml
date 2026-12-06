@@ -248,3 +248,59 @@ path = "fuzz_targets/job_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "log_segment"
+path = "fuzz_targets/log_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_message"
+path = "fuzz_targets/api_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_toml"
+path = "fuzz_targets/policy_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuse_request"
+path = "fuzz_targets/fuse_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_path"
+path = "fuzz_targets/policy_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_text"
+path = "fuzz_targets/proc_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helper_request"
+path = "fuzz_targets/helper_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_details"
+path = "fuzz_targets/admin_details.rs"
+test = false
+doc = false
+bench = false

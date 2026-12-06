@@ -199,6 +199,7 @@ fn trust() -> Trust {
                 device_id,
                 cert_hash: hash_of(9),
                 status: DeviceStatus::Active,
+                revoked_at: None,
             }],
         }),
         certificates: [VerifiedCertificate::from_verified(
@@ -221,6 +222,7 @@ fn changes() -> Vec<Change<'static>> {
     FILES
         .iter()
         .map(|(name, secret, len, seed)| Change::PutFile {
+            fs_attrs: None,
             path: IndexPath::try_new(name.as_bytes()).expect("path"),
             class: if *secret {
                 ObjectClass::Secret
@@ -260,12 +262,14 @@ fn build(candidates: Option<&[CandidateEntry]>) -> World {
             }],
             keyring_gen: KeyringGen::try_new(1).expect("non-zero"),
             gc_candidates: None,
+            log_head: None,
             device_names: Vec::new(),
             superseded_share_sets: Vec::new(),
         },
         min_format_version: 0,
         features: Features::EMPTY,
         now: 1_700_000_000,
+        log: None,
     };
     let writer = Writer::new(&backend, &trust.ring, &gear, WriterLimits::DEFAULT);
     let outcome = match candidates {

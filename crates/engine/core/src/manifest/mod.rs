@@ -4,11 +4,13 @@
 //! (`merkle_root`); [`seal_manifest`] signs and seals one, [`open_manifest`] checks one back and
 //! [`check_chain`] checks the link between two versions (FS-68).
 
+mod fs_attrs;
 mod manifest_keys;
 mod merkle;
 mod object_manifest;
 mod signed_manifest;
 
+pub use fs_attrs::{FsAttrs, MAX_MODE};
 pub use manifest_keys::ManifestKeys;
 pub use merkle::{ChunkLeaf, merkle_root};
 pub use object_manifest::{Manifest, ManifestChunk};

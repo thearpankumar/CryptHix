@@ -7,7 +7,7 @@
 
 [workspace]
 resolver = "3"
-members = ["fuzz", "fuzz/harness", "test-vectors/gen"]
+members = ["fuzz", "fuzz/harness", "test-vectors/gen", "demo"]
 default-members = ["fuzz/harness", "test-vectors/gen"]
 
 # Keep in sync with [workspace.package] in the root Cargo.toml.

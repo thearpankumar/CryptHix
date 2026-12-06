@@ -320,7 +320,7 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
             .with_data_pack_class(18),
     );
     let backend = MemoryBackend::new();
-    let mut root: Option<OpenedRoot> = None;
+    let mut roots: Vec<OpenedRoot> = Vec::new();
     for batch in 0..4u64 {
         let changes = (0..150u64)
             .map(|n| {
@@ -332,19 +332,19 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
                 )
             })
             .collect();
-        root = Some(commit(&vault, &backend, root.as_ref(), changes));
+        let next = commit(&vault, &backend, roots.last(), changes);
+        roots.push(next);
     }
-    let root = root.expect("committed");
-    let records = vault.pack_records(&backend, &root);
+    let (root, older) = roots.split_last().expect("committed");
+    let records = vault.pack_records(&backend, root);
     let meta = records
         .iter()
         .filter(|record| record.pack_kind == PackKind::Meta)
         .count();
     assert!(meta >= 6, "the nodes of the trees span packs: {meta}");
-    let newest = walk(&vault, &backend, &root);
+    let newest = walk(&vault, &backend, root);
     let stored = all_shards(&backend);
-    let live: BTreeSet<ShardId> = newest.clone();
-    assert!(live.is_subset(&stored));
+    assert!(newest.is_subset(&stored));
     // Everything the newest root references is read; what it leaves out is only what the older
     // roots' superseded nodes took.
     let data: BTreeSet<ShardId> = records
@@ -353,12 +353,20 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
         .flat_map(|record| record.shard_ids.clone())
         .collect();
     assert!(data.is_subset(&newest), "every data pack of kept files");
-    let listed: BTreeSet<ShardId> = records
-        .iter()
-        .flat_map(|record| record.shard_ids.clone())
-        .collect();
-    let unreferenced: Vec<_> = listed.difference(&newest).collect();
+    let unreferenced: BTreeSet<ShardId> = stored.difference(&newest).copied().collect();
+    // Each commit writes the pack table's nodes again (it lists the commit's new packs), so the
+    // packs of the older tables are left behind whatever else a commit keeps. Whether a listed
+    // meta pack is left wholly behind here depends on how the random object IDs spread the key
+    // table and the location tree, so the listed packs are checked after the removal below.
     assert!(!unreferenced.is_empty(), "older nodes were superseded");
+    let used_before: BTreeSet<ShardId> = older
+        .iter()
+        .flat_map(|old| walk(&vault, &backend, old))
+        .collect();
+    assert!(
+        unreferenced.is_subset(&used_before),
+        "a shard no root references was left out"
+    );
     // The most recent commit's own packs are all referenced.
     let latest_meta = records
         .iter()
@@ -366,6 +374,47 @@ fn a_walk_of_a_vault_whose_trees_span_many_packs_references_every_shard() {
         .find(|record| record.pack_kind == PackKind::Meta)
         .expect("a meta pack");
     assert!(latest_meta.shard_ids.iter().all(|s| newest.contains(s)));
+    // A commit that removes every file and changes the candidate list keeps no node of the base
+    // (it writes each tree whole again): each pack the newest table lists from the earlier
+    // commits is left out of the walk, and only the commit's own packs are read.
+    let last_seq = records.last().expect("packs").pack_seq;
+    let marked = CandidateEntry {
+        shard_id: ShardId::try_from_bytes([7; 32]).expect("non-zero"),
+        marked_at_seq: 5,
+        marked_at_time: 1,
+    };
+    let emptied = committed(
+        vault
+            .commit_marked(
+                &backend,
+                Base::After(root),
+                (0..7)
+                    .map(|d| Change::RemoveTree(path(&format!("dir{d}"))))
+                    .collect(),
+                &[marked],
+            )
+            .expect("commits"),
+    );
+    let emptied = vault.open_root(&emptied, &LastAccepted::Nothing);
+    let walked = walk(&vault, &backend, &emptied);
+    let records = vault.pack_records(&backend, &emptied);
+    let (earlier, own): (Vec<_>, Vec<_>) = records
+        .iter()
+        .partition(|record| record.pack_seq <= last_seq);
+    assert_eq!(earlier.len(), usize::try_from(last_seq).expect("fits"));
+    assert!(
+        earlier
+            .iter()
+            .flat_map(|record| &record.shard_ids)
+            .all(|shard| !walked.contains(shard)),
+        "older nodes were superseded"
+    );
+    assert!(
+        own.iter()
+            .flat_map(|record| &record.shard_ids)
+            .all(|shard| walked.contains(shard))
+    );
+    assert!(walked.is_subset(&all_shards(&backend)));
 }
 
 #[test]
@@ -506,163 +555,4 @@ fn the_walk_names_the_packs_of_key_table_and_location_nodes_that_no_file_lookup_
     );
     // And the removed files' data is not named: the walk is not simply everything.
     assert!(walked.len() < all_shards(&backend).len());
-}
-
-/// The kinds of node (`0x02` manifest, `0x03` index, `0x04` key table, `0x05` location) that
-/// each meta pack of the root's pack table holds, read from the pack headers.
-fn node_kinds(
-    vault: &TestVault,
-    backend: &MemoryBackend,
-    root: &OpenedRoot,
-) -> std::collections::BTreeMap<ShardId, BTreeSet<u8>> {
-    use crypthix_core::pack::{PackKeys, PackKind, open_pack_header};
-    use crypthix_core::shard::{ShardExpect, open_shard};
-    let files = backend.files();
-    let mut kinds = std::collections::BTreeMap::new();
-    for record in vault.pack_records(backend, root) {
-        if record.pack_kind != PackKind::Meta {
-            continue;
-        }
-        let key = vault
-            .ring
-            .get(record.wrap_epoch)
-            .expect("epoch held")
-            .unwrap_pack_key(&record.pack_id, &record.wrap)
-            .expect("opens the wrap");
-        let keys = PackKeys::derive(&key, vault.vault_id, record.pack_id).expect("derives");
-        let id = record.shard_ids[0];
-        let file = files.get(&StoreKey::Shard(id)).expect("stored");
-        let expect = ShardExpect::new(id, 0, 1, 0, record.size_class, record.pack_hash);
-        let pack = open_shard(&keys, &expect, file).expect("opens");
-        let set = open_pack_header(&keys, PackKind::Meta, &pack)
-            .expect("header")
-            .map(|entry| entry.loc_key().as_bytes()[0])
-            .collect();
-        kinds.insert(id, set);
-    }
-    kinds
-}
-
-/// A vault in which most files were removed after a first commit of many, so that the old
-/// location entries and key entries of the removed ones stay (nothing removes them before
-/// compaction) in leaves that only a full read of their tree reaches.
-struct Stale {
-    vault: TestVault,
-    backend: MemoryBackend,
-    root: OpenedRoot,
-    /// Packs whose only nodes are location nodes that no lookup of the one live file reaches.
-    location: BTreeSet<ShardId>,
-    /// Likewise for key-table nodes.
-    keys: BTreeSet<ShardId>,
-}
-
-const STALE_FILES: u64 = 24_000;
-
-fn stale_vault() -> Stale {
-    use crypthix_core::write::WriterLimits;
-    let vault = TestVault::new().with_limits(
-        WriterLimits::DEFAULT
-            .with_meta_pack_class(18)
-            .with_data_pack_class(18),
-    );
-    let backend = MemoryBackend::new();
-    let changes = (0..STALE_FILES)
-        .map(|n| put_owned(&format!("f{n:05}"), ObjectClass::Ordinary, noise(200, n)))
-        .collect();
-    let first = commit(&vault, &backend, None, changes);
-    let removals = (1..STALE_FILES)
-        .map(|n| Change::Remove(path(&format!("f{n:05}"))))
-        .collect();
-    let root = commit(&vault, &backend, Some(&first), removals);
-    // What the lookups of the live file and the walk of the index read, and what a full read of
-    // the trees reads: the difference is the packs that only the full reads reach.
-    let all = Log {
-        inner: &backend,
-        read: Mutex::new(BTreeSet::new()),
-    };
-    let reader = VaultReader::open(
-        &all,
-        &vault.ring,
-        TreeRoots::from(&root),
-        ReadMode::Uncached,
-        None,
-    )
-    .expect("opens");
-    reader.verify_trees().expect("every node reads");
-    let trees = all.read.lock().expect("lock").clone();
-    let live = Log {
-        inner: &backend,
-        read: Mutex::new(BTreeSet::new()),
-    };
-    vault
-        .read_file(&live, &root, "f00000", ReadMode::Uncached, None)
-        .expect("reads the live file");
-    let reader = VaultReader::open(
-        &live,
-        &vault.ring,
-        TreeRoots::from(&root),
-        ReadMode::Uncached,
-        None,
-    )
-    .expect("opens");
-    reader.below(b"").expect("the index");
-    let looked_up = live.read.lock().expect("lock").clone();
-    let only_trees: BTreeSet<ShardId> = trees.difference(&looked_up).copied().collect();
-    let kinds = node_kinds(&vault, &backend, &root);
-    let only = |code: u8| -> BTreeSet<ShardId> {
-        only_trees
-            .iter()
-            .filter(|id| kinds.get(id).is_some_and(|k| k.iter().all(|c| *c == code)))
-            .copied()
-            .collect()
-    };
-    let (location, keys) = (only(0x05), only(0x04));
-    Stale {
-        vault,
-        backend,
-        root,
-        location,
-        keys,
-    }
-}
-
-fn walk_result(
-    vault: &TestVault,
-    backend: &dyn Backend,
-    root: &OpenedRoot,
-) -> Result<BTreeSet<ShardId>, ReadError> {
-    let verifying = vault.signer.verifying_key();
-    let signers = [ManifestSigner::from_verified(&verifying, vault.device_id)];
-    referenced_shards(backend, &vault.ring, root, &signers, WalkLimits::DEFAULT)
-}
-
-#[test]
-fn stale_leaves_that_only_the_full_reads_reach_are_named_by_the_walk_and_damage_in_them_fails_it() {
-    // One vault for all of it, since its first commit of 24,000 files takes a while to build.
-    let stale = stale_vault();
-    for (what, packs) in [("location", &stale.location), ("key table", &stale.keys)] {
-        assert!(!packs.is_empty(), "no pack of stale {what} nodes alone");
-    }
-    let walked = walk_result(&stale.vault, &stale.backend, &stale.root).expect("walks");
-    for (what, packs) in [("location", &stale.location), ("key table", &stale.keys)] {
-        assert!(
-            packs.is_subset(&walked),
-            "the walk left out a pack of stale {what} nodes: a sweep would delete it"
-        );
-    }
-    // A damaged stale leaf is an error: nothing may be concluded from a walk that could not
-    // read what it was meant to read.
-    for (what, packs) in [("location", &stale.location), ("key table", &stale.keys)] {
-        for id in packs {
-            let mut stored = stale.backend.files();
-            let file = stored.get_mut(&StoreKey::Shard(*id)).expect("stored");
-            let middle = file.len() / 2;
-            file[middle] ^= 1;
-            let damaged = MemoryBackend::from_files(stored);
-            assert!(
-                walk_result(&stale.vault, &damaged, &stale.root).is_err(),
-                "a damaged pack of stale {what} nodes passed the walk"
-            );
-        }
-    }
 }

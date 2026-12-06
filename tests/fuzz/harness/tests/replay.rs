@@ -27,14 +27,14 @@ fn target(name: &str) -> Target {
 /// deterministically, so a lower count means a generator change stopped feeding a target.
 /// Raise a count when vectors are added. `cbor_structured` gets no seeds of its own: every seed
 /// drives it.
-const MIN_SEEDS: [(&str, usize); 32] = [
+const MIN_SEEDS: [(&str, usize); 40] = [
     ("preamble", 54),
     ("cbor_document", 186),
     ("cbor_differential", 186),
-    ("store_key", 6),
+    ("store_key", 44),
     ("config_toml", 5),
     ("id_text", 30),
-    ("cli_args", 12),
+    ("cli_args", 15),
     ("cx_open", 105),
     ("verifying_key", 3),
     ("inner_plaintext", 19),
@@ -62,23 +62,40 @@ const MIN_SEEDS: [(&str, usize); 32] = [
     ("table_load", 18),
     // The signed vault root: whole files, clear bodies with one rule broken each and sealed
     // plaintexts (the seeds of the generator's `root_seeds`).
-    ("root_open", 91),
+    ("root_open", 92),
     // Edit scripts of a stored vault: one edit of each kind, edits of every shard, and the
     // untouched store.
     ("vault_read", 14),
     // The same edit scripts on a vault whose root names a candidate tree.
     ("candidate_read", 14),
-    // TV-06: the keyring, epoch, vault signing key and device key files with their keys and
+    // TV-06: the keyring, epoch, vault signing key, device key and log key files with their keys and
     // vault IDs, each rule broken once; TV-08: the slot files; TV-16: the recovery texts with
     // their vault IDs; TV-14: the configs, certificates and device sets with their pins.
-    ("key_file_open", 31),
+    ("key_file_open", 40),
     ("slot_parse", 27),
     ("recovery_decode", 22),
     ("trust_open", 60),
     // TV-15: the state files and the maps the target signs itself.
-    ("device_state", 28),
+    ("device_state", 36),
     // TV-18: every job file of the set, and seven covered maps the target gives a MAC itself.
     ("job_open", 89),
+    // TV-19: every segment file of the set, each rule of an entry and of a segment broken once.
+    ("log_segment", 115),
+    // The requests of the API (every method, each limit at its value and one above, and the
+    // mistakes), the answers a caller reads and the messages between the daemon's processes.
+    ("api_message", 104),
+    // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
+    // their own inputs, at their limits and one over.
+    ("policy_toml", 0),
+    ("policy_path", 0),
+    ("proc_text", 0),
+    // Scripts of the kernel's requests (the limits of a name, a size and an offset, the foreign
+    // caller, the life of a file) and the root helper's requests and mount table.
+    ("fuse_request", 17),
+    ("helper_request", 16),
+    // The details of approvals, refused attempts and deny summaries, each limit at its value and
+    // one over, with an unknown critical key and an unknown ordinary one.
+    ("admin_details", 21),
 ];
 
 #[test]
@@ -411,6 +428,7 @@ fn manifest_open_on_inputs_that_open() {
         chunks: vec![chunk(10), chunk(20)],
         author_device_id: DeviceId::try_from_bytes([5; 16]).expect("non-zero"),
         created_at: 1,
+        fs_attrs: None,
     };
     let body = manifest.encode().expect("encodes");
     base_and_flips("manifest", &body, 0..body.len() * 8, manifest_open_accepts);
@@ -525,6 +543,7 @@ fn root_open_on_inputs_that_open() {
     }
     // And the ones that must not: older, forked, damaged.
     for name in [
+        "root-body-log-bit-without-head",
         "root-file-one-rollback",
         "root-file-one-rollback-below-two",
         "root-file-two-fork",
@@ -687,4 +706,70 @@ fn index_entry_on_inputs_that_open() {
     let bytes = encoder.finish(&Limits::FORMAT_0).expect("one item");
     // Every bit of an entry: most flips break a rule, some give another valid entry.
     base_and_flips("index entry", &bytes, 0..bytes.len() * 8, accepts_entry);
+}
+
+#[test]
+fn log_segment_on_inputs_that_open() {
+    use crypthix_fuzz_harness::log_segment_accepts;
+
+    let seeds = seeds();
+    let accepted = |name: &str| {
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("no seed {name}"));
+        log_segment_accepts(&seed.bytes)
+    };
+    // Segments of valid entries, and ones whose only difference is a key a reader ignores or
+    // details at their longest.
+    for name in [
+        "tv-19-0001-segment1",
+        "tv-19-0002-segment3",
+        "tv-19-0003-segment2",
+        "tv-19-0033-segment1",
+        "tv-19-0034-segment1",
+        "tv-19-0039-segment1",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    // And the ones with one rule broken: a changed signature, an unknown critical key, details
+    // one byte too long, a file of another type.
+    for name in [
+        "tv-19-0016-segment1",
+        "tv-19-0032-segment1",
+        "tv-19-0035-segment1",
+        "tv-19-0040-segment1",
+        "tv-19-0048-segment1",
+        "tv-19-0056-segment1",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
+    // The bodies and sealed plaintexts the target signs and seals itself (modes 1 and 2) reach
+    // the decode and the sealed fields: the good ones open, each rule broken once does not.
+    for name in [
+        "tv-19-fuzz-body-good",
+        "tv-19-fuzz-body-non-critical-key",
+        "tv-19-fuzz-plain-good",
+        "tv-19-fuzz-plain-details-at-cap",
+        "tv-19-fuzz-plain-grease-kind",
+        "tv-19-fuzz-plain-approval",
+    ] {
+        assert!(accepted(name), "{name} should open");
+    }
+    for name in [
+        "tv-19-fuzz-body-critical-key",
+        "tv-19-fuzz-body-prev-on-one",
+        "tv-19-fuzz-body-other-vault",
+        "tv-19-fuzz-body-other-device",
+        "tv-19-fuzz-body-sealed-at-cap",
+        "tv-19-fuzz-body-sealed-over-cap",
+        "tv-19-fuzz-plain-details-over-cap",
+        "tv-19-fuzz-plain-details-not-canonical",
+        "tv-19-fuzz-plain-quota-full",
+        "tv-19-fuzz-plain-critical-key",
+        "tv-19-fuzz-plain-no-used",
+        "tv-19-fuzz-plain-kind-text",
+    ] {
+        assert!(!accepted(name), "{name} should not open");
+    }
 }
