@@ -65,7 +65,7 @@ pub struct NewSlot<'a> {
     pub secret: &'a RootSecret,
 }
 
-fn clear_map(body: &[u8], skip_wrap: bool) -> Result<Vec<u8>, FormatError> {
+pub(crate) fn clear_map(body: &[u8], skip_wrap: bool) -> Result<Vec<u8>, FormatError> {
     let document = document(body)?;
     let map = document.root().map()?;
     let mut encoder = Encoder::new();

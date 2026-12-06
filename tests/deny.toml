@@ -57,11 +57,12 @@ deny = [
     { crate = "ed25519-dalek", wrappers = ["crypthix-crypto", "crypthix-fuzz-harness", "crypthix-vector-gen"], reason = "the generator signs TV-13 manifests with its own envelope code, deterministic per RFC 8032" },
     # Randomness comes straight from the kernel through crypthix-crypto (FS-01). The other
     # parents are test or build tools only: rand and tempfile (proptest), ahash, jsonschema,
-    # jsonschema-value and referencing (the vector schema test), jobserver (cc, for libFuzzer).
+    # jsonschema-value and referencing (the vector schema test), jobserver (cc, for libFuzzer),
+    # tss-esapi (the TPM binding of the keys crate, which uses it for no key material).
     # rand itself is banned below, so no product crate can reach getrandom through it.
     { crate = "getrandom", wrappers = [
         "crypthix-crypto", "rand", "tempfile", "ahash", "jsonschema", "jsonschema-value", "referencing",
-        "jobserver",
+        "jobserver", "tss-esapi",
     ], reason = "keys, IDs and nonce randomness come from crypthix-crypto::random (FS-01)" },
     { crate = "hkdf", wrappers = ["crypthix-crypto", "crypthix-vector-gen"] },
     { crate = "hmac", wrappers = ["hkdf"], reason = "only inside HKDF" },

@@ -8,9 +8,17 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# TPM 2.0 sealing of the root share and the device key (O3, M-19). Off by default: it links
+# libtss2 (tpm2-tss), which the default single-binary build does not need.
+tpm = ["dep:tss-esapi", "crypthix-crypto/tpm"]
+
 [dependencies]
 crypthix-crypto.workspace = true
 crypthix-types.workspace = true
+# No default features: `abstraction` would bring in RustCrypto crates that only crypthix-crypto
+# may use. The session, policy and seal calls come from the ESAPI wrapper alone.
+tss-esapi = { version = "7.7.0", default-features = false, optional = true }
 
 [dev-dependencies]
 crypthix-crypto = { workspace = true, features = ["vectors"] }

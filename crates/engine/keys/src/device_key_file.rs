@@ -117,9 +117,13 @@ pub fn open_device_key_file(
     for protector in map.required(-3)?.array()? {
         let mut protector = protector?.map()?;
         let kind = protector.required(-1)?.uint()?;
+        if kind != u64::from(PROTECTOR_ROOT) {
+            // Kinds 2 and 3 (a TPM, `crate::tpm`) have a map of their own: not this opener's.
+            continue;
+        }
         let bytes: [u8; 104] = protector.required(-2)?.bytes_exact()?;
         protector.finish()?;
-        if kind == u64::from(PROTECTOR_ROOT) && wrap.replace(bytes).is_some() {
+        if wrap.replace(bytes).is_some() {
             return Err(FormatError::Schema.into());
         }
     }

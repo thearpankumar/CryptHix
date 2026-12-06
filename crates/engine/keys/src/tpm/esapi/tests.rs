@@ -1,0 +1,410 @@
+//! Tests against swtpm, a software TPM the test starts itself on loopback: never the machine's
+//! own TPM. They are slow and need the `swtpm` program, so they run at the end of a phase.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroU8;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crypthix_crypto::key::KdfKey;
+use crypthix_crypto::recovery::{self, RecoveryMeta};
+use crypthix_crypto::root_secret::RootSecret;
+use crypthix_crypto::tpm_bridge::PolicySigner;
+use crypthix_types::id::{ShareSetId, ShareSetVersion, VaultId};
+use tss_esapi::handles::PcrHandle;
+use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+use tss_esapi::structures::{Digest as TpmDigest, DigestValues};
+use tss_esapi::tcti_ldr::NetworkTPMConfig;
+
+use super::*;
+use crate::tpm::{
+    Pin, RecoveryProof, TpmSlotParams, authorized_policy_digest, open_tpm_slot, parse_tpm_slot,
+    pcr_policy_digest, reseal_tpm_slot, seal_tpm_slot,
+};
+
+const IGNORE: &str = "slow: run at phase end; needs swtpm";
+const _: &str = IGNORE;
+
+/// swtpm and the folder of its state, removed on drop.
+struct Swtpm {
+    child: Child,
+    dir: PathBuf,
+    port: u16,
+}
+
+impl Drop for Swtpm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn free_pair() -> u16 {
+    // Two adjacent ports are needed: data and control.
+    for _ in 0..200 {
+        let first = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = first.local_addr().expect("addr").port();
+        if port < 65000 && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no two adjacent free ports");
+}
+
+fn start(tag: &str) -> Swtpm {
+    let dir = std::env::temp_dir().join(format!("sw{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("state folder");
+    let port = free_pair();
+    let child = Command::new("swtpm")
+        .arg("socket")
+        .arg("--tpm2")
+        .arg("--tpmstate")
+        .arg(format!("dir={}", dir.display()))
+        .arg("--server")
+        .arg(format!("type=tcp,port={port},bindaddr=127.0.0.1"))
+        .arg("--ctrl")
+        .arg(format!("type=tcp,port={},bindaddr=127.0.0.1", port + 1))
+        .arg("--flags")
+        .arg("startup-clear")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("swtpm starts");
+    let swtpm = Swtpm { child, dir, port };
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return swtpm;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("swtpm did not listen");
+}
+
+fn tcti(port: u16) -> TctiNameConf {
+    TctiNameConf::Swtpm(
+        NetworkTPMConfig::from_str(&format!("host=127.0.0.1,port={port}")).expect("conf"),
+    )
+}
+
+fn open(swtpm: &Swtpm) -> EsapiTpm {
+    EsapiTpm::open(tcti(swtpm.port)).expect("opens swtpm")
+}
+
+/// PCR 16 is the one a test may extend and reset: the debug PCR.
+fn extend(tpm: &mut EsapiTpm, what: &[u8]) {
+    let mut values = DigestValues::new();
+    values.set(
+        HashingAlgorithm::Sha256,
+        TpmDigest::try_from(crypthix_crypto::tpm_bridge::sha256(&[what]).to_vec()).expect("digest"),
+    );
+    tpm.context
+        .execute_with_nullauth_session(|context| context.pcr_extend(PcrHandle::Pcr16, values))
+        .expect("extend");
+}
+
+fn pcrs() -> PcrSelection {
+    PcrSelection::new(&[16]).expect("pcrs")
+}
+
+struct World {
+    vault: VaultId,
+    secret: RootSecret,
+    root_key: KdfKey,
+    set: ShareSetId,
+    text: String,
+}
+
+fn world() -> World {
+    let vault = VaultId::try_from_bytes([7; 16]).expect("id");
+    let secret = RootSecret::random().expect("secret");
+    let set = ShareSetId::try_from_bytes([3; 16]).expect("id");
+    let meta = RecoveryMeta {
+        share_set_id: set,
+        version: ShareSetVersion::try_new(1).expect("version"),
+        x: NonZeroU8::new(2).expect("x"),
+        t: NonZeroU8::MIN,
+        n: NonZeroU8::new(3).expect("n"),
+    };
+    let text = recovery::encode(&secret, &meta, &vault).expect("text");
+    let text = String::from_utf8(text.as_slice().to_vec()).expect("words");
+    let root_key = secret.root_key(&vault).expect("key");
+    World {
+        vault,
+        secret,
+        root_key,
+        set,
+        text,
+    }
+}
+
+fn enrol(world: &World, tpm: &mut EsapiTpm, pin: Option<&Pin>) -> Vec<u8> {
+    let proof = RecoveryProof::confirm(&world.text, &world.vault, &world.secret).expect("proof");
+    let pcrs = pcrs();
+    seal_tpm_slot(
+        tpm,
+        &TpmSlotParams {
+            vault_id: &world.vault,
+            share_set_id: world.set,
+            share_set_version: ShareSetVersion::try_new(1).expect("version"),
+            x: NonZeroU8::new(3).expect("x"),
+            share_count: 3,
+            secret: &world.secret,
+            root_key: &world.root_key,
+            pcrs: &pcrs,
+            pin,
+            proof: &proof,
+        },
+    )
+    .expect("enrols")
+    .1
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs swtpm"]
+fn the_chips_policy_digests_and_name_equal_the_offline_ones() {
+    let swtpm = start("dig");
+    let mut tpm = open(&swtpm);
+    let root = KdfKey::random().expect("key");
+    let vault = VaultId::try_from_bytes([7; 16]).expect("id");
+    let id = [9u8; 16];
+    let signer = PolicySigner::derive(&root, &vault, &id).expect("signer");
+    let point = signer.public_point().expect("point");
+    let (approved, authorized, name) = tpm
+        .trial_policy_digests(&pcrs(), &point, &id)
+        .expect("trial");
+    let values = tpm.read_pcrs(&pcrs()).expect("pcrs");
+    assert_eq!(
+        approved,
+        pcr_policy_digest(&pcrs(), &values).expect("digest"),
+        "PolicyPCR"
+    );
+    assert_eq!(name, signer_name(&point), "the Name of the loaded signer");
+    assert_eq!(
+        authorized,
+        authorized_policy_digest(&name, &id, false),
+        "PolicyAuthorize"
+    );
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs swtpm"]
+fn a_slot_seals_opens_follows_a_reseal_and_refuses_a_state_nobody_signed() {
+    let swtpm = start("slot");
+    let mut tpm = open(&swtpm);
+    let world = world();
+    let file = enrol(&world, &mut tpm, None);
+    let (_, opened) = open_tpm_slot(&mut tpm, &file, &world.vault, None).expect("opens");
+    assert_eq!(opened.x.get(), 3);
+    // A new boot state nobody signed: refused before the chip is asked.
+    extend(&mut tpm, b"update");
+    assert_eq!(
+        open_tpm_slot(&mut tpm, &file, &world.vault, None).map(|_| ()),
+        Err(TpmError::NoSignedPolicy)
+    );
+    // The chip refuses it too, if the list is bypassed (T-29): the old signature is valid for the
+    // old digest only.
+    let (info, _) = parse_tpm_slot(&file).expect("parses");
+    let stale = UnsealRequest {
+        public: &info.blob.public,
+        private: &info.blob.private,
+        pcrs: &info.blob.pcrs,
+        signer: &info.blob.signer,
+        policy_ref: &info.blob.policy_ref,
+        signed: &info.blob.signed[0],
+        pin: None,
+    };
+    assert_eq!(tpm.unseal(&stale).map(|_| ()), Err(TpmError::PolicyFailed));
+    // A forged signed entry: the new digest with the old signature.
+    let now = pcr_policy_digest(&pcrs(), &tpm.read_pcrs(&pcrs()).expect("pcrs")).expect("digest");
+    let forged = crate::tpm::SignedPolicy {
+        pcr_digest: now,
+        signature: info.blob.signed[0].signature,
+    };
+    let request = UnsealRequest {
+        signed: &forged,
+        ..stale
+    };
+    assert_eq!(
+        tpm.unseal(&request).map(|_| ()),
+        Err(TpmError::PolicyFailed)
+    );
+    // Back to the signed state, a reseal for the next one, then the update comes.
+    tpm.context
+        .execute_with_nullauth_session(|context| context.pcr_reset(PcrHandle::Pcr16))
+        .expect("reset");
+    // The value an extend with "update" will give, worked out offline: H(old ‖ H(data)).
+    let old = tpm.read_pcrs(&pcrs()).expect("pcrs")[0];
+    let sha = crypthix_crypto::tpm_bridge::sha256;
+    let after = vec![sha(&[&old, &sha(&[b"update"])])];
+    let resealed = reseal_tpm_slot(
+        &mut tpm,
+        &file,
+        &world.vault,
+        &world.root_key,
+        None,
+        &[after],
+    )
+    .expect("reseals");
+    extend(&mut tpm, b"update");
+    let (_, opened) = open_tpm_slot(&mut tpm, &resealed, &world.vault, None).expect("new boot");
+    assert_eq!(opened.x.get(), 3);
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs swtpm"]
+fn another_signer_does_not_open_the_object() {
+    let swtpm = start("sig");
+    let mut tpm = open(&swtpm);
+    let world = world();
+    let file = enrol(&world, &mut tpm, None);
+    let (info, _) = parse_tpm_slot(&file).expect("parses");
+    let other = PolicySigner::derive(&KdfKey::random().expect("key"), &world.vault, &[1; 16])
+        .expect("signer");
+    let point = other.public_point().expect("point");
+    let digest = info.blob.signed[0].pcr_digest;
+    let signature = other
+        .sign_digest(&crate::tpm::signing_hash(&digest, &info.blob.policy_ref))
+        .expect("signs");
+    let signed = crate::tpm::SignedPolicy {
+        pcr_digest: digest,
+        signature,
+    };
+    let request = UnsealRequest {
+        public: &info.blob.public,
+        private: &info.blob.private,
+        pcrs: &info.blob.pcrs,
+        signer: &point,
+        policy_ref: &info.blob.policy_ref,
+        signed: &signed,
+        pin: None,
+    };
+    assert_eq!(
+        tpm.unseal(&request).map(|_| ()),
+        Err(TpmError::PolicyFailed)
+    );
+    // The signer is right but the reference is another: the chip's policy digest differs.
+    let mut moved = info.blob.policy_ref;
+    moved[0] ^= 1;
+    let request = UnsealRequest {
+        signer: &info.blob.signer,
+        policy_ref: &moved,
+        signed: &info.blob.signed[0],
+        ..request
+    };
+    assert_eq!(
+        tpm.unseal(&request).map(|_| ()),
+        Err(TpmError::PolicyFailed)
+    );
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs swtpm"]
+fn a_pin_is_checked_by_the_chip_which_locks_out_guessing() {
+    let swtpm = start("pin");
+    let mut tpm = open(&swtpm);
+    let world = world();
+    let right = Pin::new("271828".to_owned(), &world.vault).expect("pin");
+    let wrong = Pin::new("314159".to_owned(), &world.vault).expect("pin");
+    let file = enrol(&world, &mut tpm, Some(&right));
+    assert!(open_tpm_slot(&mut tpm, &file, &world.vault, Some(&right)).is_ok());
+    let mut wrongs = 0;
+    let outcome = loop {
+        match open_tpm_slot(&mut tpm, &file, &world.vault, Some(&wrong)) {
+            Err(TpmError::PinWrong) => wrongs += 1,
+            other => break other.map(|_| ()),
+        }
+        assert!(wrongs <= 10, "no lockout after ten wrong PINs");
+    };
+    assert_eq!(
+        outcome,
+        Err(TpmError::LockedOut),
+        "after {wrongs} wrong PINs"
+    );
+    assert_eq!(
+        open_tpm_slot(&mut tpm, &file, &world.vault, Some(&right)).map(|_| ()),
+        Err(TpmError::LockedOut),
+        "the right PIN is refused too while locked out"
+    );
+}
+
+/// A relay on two adjacent ports that keeps every byte in both directions.
+fn relay(target: u16) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let port = free_pair();
+    for offset in 0..2u16 {
+        let listener = TcpListener::bind(("127.0.0.1", port + offset)).expect("bind");
+        let log = Arc::clone(&log);
+        thread::spawn(move || {
+            while let Ok((client, _)) = listener.accept() {
+                let Ok(server) = TcpStream::connect(("127.0.0.1", target + offset)) else {
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (
+                        client.try_clone().expect("clone"),
+                        server.try_clone().expect("clone"),
+                    ),
+                    (server, client),
+                ] {
+                    let log = Arc::clone(&log);
+                    thread::spawn(move || {
+                        let mut buffer = [0u8; 4096];
+                        while let Ok(count) = from.read(&mut buffer) {
+                            if count == 0 || to.write_all(&buffer[..count]).is_err() {
+                                break;
+                            }
+                            log.lock().expect("log").extend_from_slice(&buffer[..count]);
+                        }
+                        // swtpm serves one connection at a time: a close must reach it.
+                        let _ = from.shutdown(std::net::Shutdown::Both);
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+    }
+    (port, log)
+}
+
+fn contains(haystack: &[u8], needle: &[u8; 32]) -> bool {
+    haystack.windows(32).any(|window| window == needle)
+}
+
+#[test]
+#[ignore = "slow: run at phase end; needs swtpm"]
+fn the_key_and_the_pin_cross_the_bus_only_inside_encrypted_parameters() {
+    let swtpm = start("bus");
+    let (port, log) = relay(swtpm.port);
+    let world = world();
+    let pin = Pin::new("271828".to_owned(), &world.vault).expect("pin");
+    let mut pin_bytes = [0u8; 32];
+    pin.with_auth(|bytes| pin_bytes = *bytes);
+    for protected in [true, false] {
+        log.lock().expect("log").clear();
+        let mut tpm = EsapiTpm::open(tcti(port)).expect("opens");
+        tpm.wire_protection = protected;
+        let file = enrol(&world, &mut tpm, Some(&pin));
+        let (info, _) = parse_tpm_slot(&file).expect("parses");
+        let key = crate::tpm::object::unseal_object(&mut tpm, &info.blob, Some(&pin)).expect("key");
+        let mut key_bytes = [0u8; 32];
+        key.with_bytes_for_tpm(|bytes| key_bytes = *bytes);
+        let seen = log.lock().expect("log").clone();
+        assert_ne!(seen.len(), 0);
+        let (key_seen, pin_seen) = (contains(&seen, &key_bytes), contains(&seen, &pin_bytes));
+        if protected {
+            assert!(!key_seen, "the key crossed the bus in clear");
+            assert!(!pin_seen, "the PIN crossed the bus in clear");
+        } else {
+            assert!(
+                key_seen && pin_seen,
+                "the check cannot see what it should: {key_seen} {pin_seen}"
+            );
+        }
+    }
+}
