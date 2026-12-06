@@ -737,8 +737,6 @@ pub enum IncidentCommand {
     },
 }
 
-/// `incident list | show <n> | close <n> | rollback <n> | rotate <n> | revoke <n> | unfreeze <n>`,
-/// each with the options of the command it stands for.
 /// A destination's ID as `notify list` shows it: 32 lower-case hex digits.
 fn notify_id(text: &str) -> Result<[u8; 16], CliError> {
     crypthix_api::request::id16_from_hex(text).ok_or_else(|| {
@@ -746,6 +744,8 @@ fn notify_id(text: &str) -> Result<[u8; 16], CliError> {
     })
 }
 
+/// `incident list | show <n> | close <n> | rollback <n> | rotate <n> | revoke <n> | unfreeze <n>`,
+/// each with the options of the command it stands for.
 fn incident_command(positional: &[&String], flags: &[&String]) -> Result<Command, CliError> {
     let has = |name: &str| flags.iter().any(|f| f.as_str() == name);
     let only = |allowed: &[&str]| {

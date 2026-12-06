@@ -1200,6 +1200,26 @@ fn notify_list(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError>
     say(out, text(&a, "lines"))
 }
 
+/// The host of an `https` URL as it is shown before the daemon has checked the URL: only what
+/// follows any `user@` (user information is a secret and is never printed) and only if it is
+/// made of host characters, else `?`, so a URL that the daemon will refuse prints nothing odd.
+fn shown_host(url: &str) -> String {
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .and_then(|authority| authority.rsplit('@').next())
+        .unwrap_or("?");
+    let plain = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    if plain {
+        host.to_owned()
+    } else {
+        "?".to_owned()
+    }
+}
+
 /// The most bytes of the URL read from standard input: the daemon's own limit is lower.
 const MAX_STDIN_URL: u64 = 4096;
 
@@ -1213,13 +1233,30 @@ fn notify_add(
     polkit: bool,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    notify_add_from(
+        client,
+        format,
+        url,
+        polkit,
+        &mut std::io::stdin().lock(),
+        out,
+    )
+}
+
+/// As [`notify_add`], reading a URL that was not given from `input`.
+fn notify_add_from(
+    client: &mut Client,
+    format: &str,
+    url: Option<&str>,
+    polkit: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let url = if let Some(url) = url {
         url.to_owned()
     } else {
         let mut line = String::new();
-        std::io::stdin()
-            .lock()
-            .take(MAX_STDIN_URL)
+        Read::take(&mut *input, MAX_STDIN_URL)
             .read_line(&mut line)
             .map_err(|e| io_failed("standard input", &e))?;
         line.trim_end_matches(['\n', '\r']).to_owned()
@@ -1229,9 +1266,7 @@ fn notify_add(
             "the URL is empty: give it, or pipe it in with `-`".to_owned(),
         ));
     }
-    let host = url.strip_prefix("https://").map_or("?", |rest| {
-        rest.split(['/', '?', '#']).next().unwrap_or("?")
-    });
+    let host = shown_host(&url);
     say(
         out,
         &format!(
@@ -1662,6 +1697,251 @@ mod tests {
             send_frame(&stream, &ok_response(id, &fields), &[]).expect("answer");
         });
         (Client::connect(&path).expect("connects"), server)
+    }
+
+    /// A daemon that answers each request with the next scripted answer and keeps the requests.
+    fn script_daemon(
+        name: &str,
+        answers: Vec<Vec<(&'static str, crypthix_api::request::Field)>>,
+    ) -> (Client, std::thread::JoinHandle<Vec<Request>>) {
+        use crypthix_api::fds::{recv_frame, send_frame};
+        use crypthix_api::request::{MAX_ANSWER, ok_response, parse_request};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the workspace root")
+            .join(format!("target/tmp-tests/sc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            for fields in answers {
+                let Ok((body, _)) = recv_frame(&stream, MAX_ANSWER, 1) else {
+                    break;
+                };
+                let (id, request) = parse_request(&body).expect("parses");
+                seen.push(request);
+                send_frame(&stream, &ok_response(id, &fields), &[]).expect("answer");
+            }
+            seen
+        });
+        (Client::connect(&path).expect("connects"), server)
+    }
+
+    fn run_notify(
+        name: &str,
+        command: &Command,
+        input: &[u8],
+        answers: Vec<Vec<(&'static str, crypthix_api::request::Field)>>,
+    ) -> (Result<(), CliError>, String, Vec<Request>) {
+        let (mut client, server) = script_daemon(name, answers);
+        let mut out = Vec::new();
+        let result = match command {
+            Command::NotifyAdd {
+                format,
+                url,
+                polkit,
+            } => {
+                let mut input = input;
+                notify_add_from(
+                    &mut client,
+                    format,
+                    url.as_deref(),
+                    *polkit,
+                    &mut input,
+                    &mut out,
+                )
+            }
+            other => {
+                let global = Global {
+                    store: PathBuf::new(),
+                    vault: None,
+                    retrust: false,
+                    recovery: false,
+                    socket: None,
+                    direct: false,
+                };
+                run(&mut client, &global, other, &mut out)
+            }
+        };
+        drop(client);
+        let seen = server.join().expect("server");
+        (result, String::from_utf8(out).expect("text"), seen)
+    }
+
+    #[test]
+    fn notify_add_shows_the_host_never_the_user_information_or_the_path_and_sends_the_url_whole() {
+        use crypthix_api::request::Field;
+        let add = |url: &str| Command::NotifyAdd {
+            format: "slack".to_owned(),
+            url: Some(url.to_owned()),
+            polkit: true,
+        };
+        let answer = vec![
+            ("id", Field::Str("ab".repeat(16))),
+            ("count", Field::Int(2)),
+        ];
+        let (result, text, seen) = run_notify(
+            "add-arg",
+            &add("https://hooks.example.com/services/T000/SECRET"),
+            b"",
+            vec![answer.clone()],
+        );
+        result.expect("added");
+        assert!(
+            text.contains("sent to hooks.example.com as slack"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("SECRET") && !text.contains("services"),
+            "{text}"
+        );
+        assert!(text.contains(&format!(
+            "added: destination {} (2 in all)",
+            "ab".repeat(16)
+        )));
+        assert_eq!(
+            seen,
+            vec![Request::NotifyAdd {
+                format: "slack".to_owned(),
+                url: "https://hooks.example.com/services/T000/SECRET".to_owned(),
+                polkit: true,
+            }]
+        );
+        // User information is never printed, though the daemon will refuse the URL after.
+        let (_, text, _) = run_notify(
+            "add-userinfo",
+            &add("https://user:pw@hooks.example.com/x"),
+            b"",
+            vec![answer.clone()],
+        );
+        assert!(!text.contains("user") && !text.contains("pw@"), "{text}");
+        assert!(text.contains("sent to hooks.example.com"), "{text}");
+        // A host with a control character or a space prints a question mark.
+        let (_, text, _) = run_notify(
+            "add-odd",
+            &add("https://exa mple\u{1b}[2J.com/x"),
+            b"",
+            vec![answer.clone()],
+        );
+        assert!(
+            text.contains("sent to ? as slack") && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+        let (_, text, _) = run_notify("add-http", &add("http://example.com/x"), b"", vec![answer]);
+        assert!(text.contains("sent to ? as slack"), "{text}");
+    }
+
+    #[test]
+    fn notify_add_reads_the_url_from_standard_input_for_a_dash_and_refuses_an_empty_one() {
+        use crypthix_api::request::Field;
+        let dash = Command::NotifyAdd {
+            format: "generic".to_owned(),
+            url: None,
+            polkit: true,
+        };
+        let answer = vec![
+            ("id", Field::Str("cd".repeat(16))),
+            ("count", Field::Int(1)),
+            ("started_empty", Field::Bool(true)),
+        ];
+        let (result, text, seen) = run_notify(
+            "add-stdin",
+            &dash,
+            b"https://siem.example.com/in?token=T\n",
+            vec![answer],
+        );
+        result.expect("added");
+        assert_eq!(
+            seen,
+            vec![Request::NotifyAdd {
+                format: "generic".to_owned(),
+                url: "https://siem.example.com/in?token=T".to_owned(),
+                polkit: true,
+            }],
+            "the line without its newline is the URL"
+        );
+        assert!(
+            !text.contains("token"),
+            "the URL is never printed back: {text}"
+        );
+        assert!(
+            text.contains("the old list was not the one the log names"),
+            "{text}"
+        );
+        let (result, text, seen) = run_notify("add-empty", &dash, b"\n", Vec::new());
+        assert!(matches!(result, Err(CliError::Usage(_))), "{result:?}");
+        assert!(
+            seen.is_empty() && text.is_empty(),
+            "nothing is asked or said: {text}"
+        );
+        let (result, _, seen) = run_notify("add-eof", &dash, b"", Vec::new());
+        assert!(matches!(result, Err(CliError::Usage(_))));
+        assert_eq!(seen.len(), 0, "nothing is asked");
+    }
+
+    #[test]
+    fn notify_list_says_none_unusable_or_the_lines_and_remove_and_test_say_what_happened() {
+        use crypthix_api::request::Field;
+        let list = Command::NotifyList;
+        let (result, text, seen) = run_notify(
+            "list-none",
+            &list,
+            b"",
+            vec![vec![
+                ("count", Field::Int(0)),
+                ("lines", Field::Str(String::new())),
+            ]],
+        );
+        result.expect("lists");
+        assert_eq!(seen, vec![Request::NotifyList]);
+        assert!(
+            text.contains("no destinations: no alert leaves the machine"),
+            "{text}"
+        );
+        let (_, text, _) = run_notify(
+            "list-unusable",
+            &list,
+            b"",
+            vec![vec![
+                ("count", Field::Int(0)),
+                ("unusable", Field::Bool(true)),
+                ("lines", Field::Str(String::new())),
+            ]],
+        );
+        assert!(text.contains("not the one the log names"), "{text}");
+        assert!(text.contains("no destinations"), "{text}");
+        let (_, text, _) = run_notify(
+            "list-one",
+            &list,
+            b"",
+            vec![vec![
+                ("count", Field::Int(1)),
+                (
+                    "lines",
+                    Field::Str("abcd generic hooks.example.com\n".to_owned()),
+                ),
+            ]],
+        );
+        assert_eq!(text, "abcd generic hooks.example.com\n");
+        let id = [7_u8; 16];
+        let remove = Command::NotifyRemove { id, polkit: true };
+        let (result, text, seen) = run_notify("remove", &remove, b"", vec![vec![]]);
+        result.expect("removed");
+        assert_eq!(seen, vec![Request::NotifyRemove { id, polkit: true }]);
+        assert!(
+            text.starts_with("removed: the destination gets no more alerts"),
+            "{text}"
+        );
+        let probe = Command::NotifyTest { id: Some(id) };
+        let (result, text, seen) =
+            run_notify("probe", &probe, b"", vec![vec![("queued", Field::Int(1))]]);
+        result.expect("tested");
+        assert_eq!(seen, vec![Request::NotifyTest { id: Some(id) }]);
+        assert!(text.contains("queued 1 test notice(s)"), "{text}");
     }
 
     /// M4: the `notices:` line is the daemon's text as it is, and only a user with destinations
