@@ -8,6 +8,7 @@
 pub mod body;
 pub mod notice;
 pub mod outbox;
+pub mod sender;
 pub mod sign;
 pub mod target;
 pub mod transport;

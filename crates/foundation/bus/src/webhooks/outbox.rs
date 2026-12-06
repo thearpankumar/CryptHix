@@ -81,6 +81,15 @@ pub struct Pending {
     token: AckToken,
 }
 
+impl Pending {
+    /// The queue's sequence number of this notice: unique in its outbox and the same at every
+    /// try and after a restart, so a receiver can tell a retry from a new notice.
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.token.id().seq.get()
+    }
+}
+
 /// What a failed try led to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
