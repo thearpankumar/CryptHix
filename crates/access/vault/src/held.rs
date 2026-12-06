@@ -13,6 +13,7 @@ use std::time::Duration;
 use crypthix_core::blob::ObjectClass;
 use crypthix_core::index::IndexPath;
 use crypthix_core::write::Change;
+use crypthix_crypto::key::KdfKey;
 use crypthix_keys::Credential;
 use crypthix_store::{LocalBackend, RealFs, VaultDir, WriterLock};
 use crypthix_types::id::{VaultId, crockford};
@@ -377,6 +378,28 @@ impl HeldVault {
         f: impl FnOnce(&dyn crypthix_types::backend::Backend, &crypthix_keys::Unlocked) -> R,
     ) -> R {
         f(&self.backend, &self.opened.ctx.unlocked)
+    }
+
+    /// Lends the root key and the vault's ID to `derive` and returns what it makes. The key
+    /// holder derives each destination's keys for the notifier this way (M-164): the root key
+    /// is a key type that is never copied out as bytes, and only a derived key leaves.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`] when the vault is behind the store or the root key cannot be made.
+    pub fn with_root_key<R>(
+        &self,
+        derive: impl FnOnce(&KdfKey, &VaultId) -> R,
+    ) -> Result<R, VaultError> {
+        self.check_current()?;
+        let root = self
+            .opened
+            .ctx
+            .unlocked
+            .root
+            .root_key(&self.opened.ctx.vault_id)
+            .map_err(|error| VaultError::failed("root key", &error))?;
+        Ok(derive(&root, &self.opened.ctx.vault_id))
     }
 
     /// The folder of the vault.

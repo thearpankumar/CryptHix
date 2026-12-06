@@ -266,3 +266,31 @@ fn a_write_that_landed_but_could_not_move_the_state_leaves_a_vault_that_refuses_
         .expect("writes again");
     assert_eq!(seq, 3);
 }
+
+/// M-164: the notifier's keys are derived from the root key, which a closure is lent and nothing
+/// else of the vault leaves with.
+#[test]
+fn the_root_key_is_lent_to_a_closure_that_derives_a_destinations_key() {
+    use crypthix_crypto::kdf::{KdfContext, kdf};
+    use crypthix_crypto::label::MacKeyLabel;
+    let (path, id) = make("lend");
+    let held = open(&path, &id);
+    let derive = |destination: u8| {
+        held.with_root_key(|root, vault| {
+            assert_eq!(vault, &id, "the closure is told the vault");
+            let context = KdfContext::new()
+                .field(vault.as_bytes())
+                .field(&[destination; 16]);
+            kdf(root, None, MacKeyLabel::WebhookSecret, &context).expect("derives")
+        })
+        .expect("lent")
+    };
+    assert!(
+        derive(1).ct_eq(&derive(1)),
+        "the same destination, the same key"
+    );
+    assert!(
+        !derive(1).ct_eq(&derive(2)),
+        "another destination, another key"
+    );
+}
