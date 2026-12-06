@@ -495,7 +495,9 @@ fn keys(ns: &[u64]) -> Vec<u8> {
 }
 
 #[allow(clippy::too_many_lines, reason = "one table of cases")]
-pub(crate) fn tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
+/// The cases of `TreeRead` and the one case of `TreeKind`, a separate group at the end of TV-22 so
+/// that no earlier case changes its tcId.
+pub(crate) fn tree_tests(seed: &[u8; 32]) -> (Vec<TestCase>, TestCase) {
     let mut forest = Forest::labelled(seed, "candidate-tree");
     forest.kind = "gc-candidate";
     let mut tests = Vec::new();
@@ -685,7 +687,7 @@ pub(crate) fn tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         None,
     ));
     let as_snapshot = leaf(&mut forest, &[2, 4, 6], 0x07, 2);
-    tests.push(tree_case(
+    let kind = tree_case(
         &forest,
         (
             "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a candidate node",
@@ -696,6 +698,6 @@ pub(crate) fn tree_tests(seed: &[u8; 32]) -> Vec<TestCase> {
         "iterate",
         "Decrypt",
         None,
-    ));
-    tests
+    );
+    (tests, kind)
 }

@@ -3565,6 +3565,10 @@ pub(crate) fn reads_set() -> VectorSet {
             ("PackResolve", resolve_tests(&seed)),
             ("InlineRecord", table_tests()),
             ("LocatedTree", located_tests(&seed)),
+            (
+                "TreeKind",
+                vec![crate::tv10_candidates::tree_tests(&seed).1],
+            ),
         ],
     }
     .with_used_notes()
@@ -3573,7 +3577,7 @@ pub(crate) fn reads_set() -> VectorSet {
 /// `TreeRead`: the trees of sealed nodes and the sealed-size cases of FS-95.
 fn tree_read_tests(seed: &[u8; 32]) -> Vec<TestCase> {
     let mut tests = tree_tests(seed);
-    tests.extend(crate::tv10_candidates::tree_tests(seed));
+    tests.extend(crate::tv10_candidates::tree_tests(seed).0);
     let forest = Forest::labelled(seed, "sealed-size");
     tests.extend(crate::split::sealed_size_cases(
         &forest.kek,

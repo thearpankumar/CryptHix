@@ -1,6 +1,7 @@
 //! Runs the `SnapshotNode` and `SnapshotSet` groups of TV-23 (format spec 10.5 and 14.1, v0.53):
 //! a node of the snapshot tree (kind 0x07) read on its own at a level, and the count a root names
-//! for the tree against the entries it holds. `SnapshotRecord` and `SnapshotFile` are run by `crypthix-snapshot`.
+//! for the tree against the entries it holds. `SnapshotRecord` and `SnapshotFile` are run by
+//! `crypthix-snapshot`.
 //!
 //! A node of the pattern `snapshot-sequence` has `count` entries, entry `i` (from 1) being
 //! `[i, [i % 250 + 1; 32], 1700000000 + i, i % 5 == 0]`. A set test gives the node and the

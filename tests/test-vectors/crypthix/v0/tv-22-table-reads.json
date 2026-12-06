@@ -1535,30 +1535,6 @@
         },
         {
           "tcId": 49,
-          "comment": "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a candidate node",
-          "flags": [
-            "CandidateKind"
-          ],
-          "inputs": {
-            "kek": "e8f3371408f9e0751af0d3c446be4a69f4ecaa5aa41c258ff07456700845729f",
-            "vaultId": "3ff9573de6fb0908e8a7688e66d81de0",
-            "kind": "gc-candidate",
-            "rootBlobId": "59f7eae16ac844fe9a82cfbd513e7615b9ead242ad3b780ee1eb973150fecbaf",
-            "rootBlobHash": "b3e2841ee2b779e9004932488f787fa065af9cff8ed00c70b334cd7cbaf724dd",
-            "rootEpoch": 2,
-            "rootLevel": 0,
-            "rootCount": "3",
-            "blobIds": "59f7eae16ac844fe9a82cfbd513e7615b9ead242ad3b780ee1eb973150fecbaf",
-            "blobLens": [
-              188
-            ],
-            "blobs": "3bdc1debb52dae793b457b381c0f5d24230879a7a8959e8d3d3a5db50e6d580b1f1146584570069d066dab267be1837bbe40435e8e3f8188d98f9f3afe990b9515bf8577394b8fe631b369560770167ac89b5d93ff2ca5a0d4e38deb304e9b67621b2555994ce4a6e61ba0fedb9fa5d434f36750c51350df866495958af13ccf05cb190834c63486e874a4c3f5bcf01c298977f0a3f65409e3503a993020c552cb5670421ba3f63739ccf8cf98927ffa0e0ce695155b9781db38504f",
-            "mode": "iterate"
-          },
-          "expect": "Decrypt"
-        },
-        {
-          "tcId": 50,
           "comment": "a sealed node of exactly 2,097,224 bytes with its hash is read to the seal, which fails",
           "flags": [
             "SealedSize"
@@ -1581,7 +1557,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 51,
+          "tcId": 50,
           "comment": "a sealed node of 2,097,225 bytes with its hash is Limit, before the seal is opened",
           "flags": [
             "SealedSize"
@@ -1604,7 +1580,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 52,
+          "tcId": 51,
           "comment": "a sealed node of one pack (16 MiB) with its hash is Limit",
           "flags": [
             "SealedSize"
@@ -1627,7 +1603,7 @@
           "expect": "Limit"
         },
         {
-          "tcId": 53,
+          "tcId": 52,
           "comment": "a sealed node of 2,097,225 bytes with a wrong hash is Binding, the hash first",
           "flags": [
             "SealedSize"
@@ -1650,7 +1626,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 54,
+          "tcId": 53,
           "comment": "a sealed node of exactly 2,097,224 bytes with a wrong hash is Binding",
           "flags": [
             "SealedSize"
@@ -1678,7 +1654,7 @@
       "type": "PackResolve",
       "tests": [
         {
-          "tcId": 55,
+          "tcId": 54,
           "comment": "a blob found by its location key",
           "flags": [
             "PackResolve"
@@ -1700,7 +1676,7 @@
           "blob": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
         },
         {
-          "tcId": 56,
+          "tcId": 55,
           "comment": "a located ref's offset and length equal the header's entry",
           "flags": [
             "PackResolve"
@@ -1724,7 +1700,7 @@
           "blob": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
         },
         {
-          "tcId": 57,
+          "tcId": 56,
           "comment": "the located ref's offset is one over the header's",
           "flags": [
             "EntryAgrees"
@@ -1747,7 +1723,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 58,
+          "tcId": 57,
           "comment": "the located ref's offset is one under the header's",
           "flags": [
             "EntryAgrees"
@@ -1770,7 +1746,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 59,
+          "tcId": 58,
           "comment": "the located ref's length is one short of the header's",
           "flags": [
             "EntryAgrees"
@@ -1793,7 +1769,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 60,
+          "tcId": 59,
           "comment": "the located ref's length is one over the header's",
           "flags": [
             "EntryAgrees"
@@ -1816,7 +1792,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 61,
+          "tcId": 60,
           "comment": "the location tree names this pack for a blob its header does not list",
           "flags": [
             "PackResolve"
@@ -1837,7 +1813,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 62,
+          "tcId": 61,
           "comment": "a header that names another pack",
           "flags": [
             "HeaderAgrees"
@@ -1858,7 +1834,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 63,
+          "tcId": 62,
           "comment": "a header that names the data kind in a meta pack",
           "flags": [
             "HeaderAgrees"
@@ -1879,7 +1855,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 64,
+          "tcId": 63,
           "comment": "a header that lists the key twice",
           "flags": [
             "HeaderAgrees"
@@ -1900,7 +1876,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 65,
+          "tcId": 64,
           "comment": "a pack hash in the record that is not the pack's",
           "flags": [
             "RecordAgrees"
@@ -1921,7 +1897,7 @@
           "expect": "ShardHash"
         },
         {
-          "tcId": 66,
+          "tcId": 65,
           "comment": "a shard whose last byte changed, found by its name",
           "flags": [
             "RecordAgrees"
@@ -1944,7 +1920,7 @@
           "expect": "ShardHash"
         },
         {
-          "tcId": 67,
+          "tcId": 66,
           "comment": "a record that says size class 19 for a pack of class 18",
           "flags": [
             "RecordAgrees"
@@ -1965,7 +1941,7 @@
           "expect": "Layout"
         },
         {
-          "tcId": 68,
+          "tcId": 67,
           "comment": "a record that says data pack for a meta pack: the kind is in the header's AAD",
           "flags": [
             "RecordAgrees"
@@ -1986,7 +1962,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 69,
+          "tcId": 68,
           "comment": "a record with k = 2 and m = 1: erasure coding is Phase 4",
           "flags": [
             "ErasureP4"
@@ -2007,7 +1983,7 @@
           "expect": "Layout"
         },
         {
-          "tcId": 70,
+          "tcId": 69,
           "comment": "a pack-key wrap with a changed tag",
           "flags": [
             "PackKeyWrap"
@@ -2028,7 +2004,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 71,
+          "tcId": 70,
           "comment": "a wrap that was made for another pack ID",
           "flags": [
             "PackKeyWrap"
@@ -2049,7 +2025,7 @@
           "expect": "Decrypt"
         },
         {
-          "tcId": 72,
+          "tcId": 71,
           "comment": "a wrap under epoch 9, which the reader holds no key for",
           "flags": [
             "PackKeyWrap"
@@ -2070,7 +2046,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 73,
+          "tcId": 72,
           "comment": "a wrap whose record says epoch 3: the epoch is in its AAD",
           "flags": [
             "PackKeyWrap"
@@ -2097,7 +2073,7 @@
       "type": "InlineRecord",
       "tests": [
         {
-          "tcId": 74,
+          "tcId": 73,
           "comment": "the pack table lists the same record",
           "flags": [
             "InlineRecord"
@@ -2115,7 +2091,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 75,
+          "tcId": 74,
           "comment": "an inline record with another size class",
           "flags": [
             "InlineRecord"
@@ -2133,7 +2109,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 76,
+          "tcId": 75,
           "comment": "an inline record with another pack hash",
           "flags": [
             "InlineRecord"
@@ -2151,7 +2127,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 77,
+          "tcId": 76,
           "comment": "an inline record with another wrap",
           "flags": [
             "InlineRecord"
@@ -2169,7 +2145,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 78,
+          "tcId": 77,
           "comment": "an inline record with another sequence number",
           "flags": [
             "InlineRecord"
@@ -2187,7 +2163,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 79,
+          "tcId": 78,
           "comment": "an inline record of a pack the table does not list",
           "flags": [
             "InlineRecord"
@@ -2205,7 +2181,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 80,
+          "tcId": 79,
           "comment": "a table in pack_seq order with every pack_id once",
           "flags": [
             "PackTable"
@@ -2222,7 +2198,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 81,
+          "tcId": 80,
           "comment": "an empty table",
           "flags": [
             "PackTable"
@@ -2235,7 +2211,7 @@
           "expect": "Ok"
         },
         {
-          "tcId": 82,
+          "tcId": 81,
           "comment": "a pack_seq repeated",
           "flags": [
             "PackTable"
@@ -2251,7 +2227,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 83,
+          "tcId": 82,
           "comment": "pack_seq going down",
           "flags": [
             "PackTable"
@@ -2267,7 +2243,7 @@
           "expect": "Merkle"
         },
         {
-          "tcId": 84,
+          "tcId": 83,
           "comment": "a pack_id twice",
           "flags": [
             "PackTable"
@@ -2288,7 +2264,7 @@
       "type": "LocatedTree",
       "tests": [
         {
-          "tcId": 85,
+          "tcId": 84,
           "comment": "a blob found through a located ref that agrees with the pack table",
           "flags": [
             "LocatedRead"
@@ -2334,7 +2310,7 @@
           "pack": "ec9bc91dc69de0c34fda056d79ac8711"
         },
         {
-          "tcId": 86,
+          "tcId": 85,
           "comment": "the second blob is in another pack",
           "flags": [
             "LocatedRead"
@@ -2380,7 +2356,7 @@
           "pack": "33333333333333333333333333333333"
         },
         {
-          "tcId": 87,
+          "tcId": 86,
           "comment": "a blob the location tree does not list",
           "flags": [
             "MissingKey"
@@ -2425,7 +2401,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 88,
+          "tcId": 87,
           "comment": "the pack table's record of the pack differs from the located ref's",
           "flags": [
             "InlineRecord"
@@ -2470,7 +2446,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 89,
+          "tcId": 88,
           "comment": "the pack table does not list the pack the located ref names",
           "flags": [
             "InlineRecord"
@@ -2514,7 +2490,7 @@
           "expect": "MissingKey"
         },
         {
-          "tcId": 90,
+          "tcId": 89,
           "comment": "a located ref whose reference has no epoch",
           "flags": [
             "LocatedRead"
@@ -2559,7 +2535,7 @@
           "expect": "Schema"
         },
         {
-          "tcId": 91,
+          "tcId": 90,
           "comment": "a located ref whose offset is not the header's",
           "flags": [
             "InlineRecord"
@@ -2604,7 +2580,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 92,
+          "tcId": 91,
           "comment": "a pack table read through located refs",
           "flags": [
             "PackTable"
@@ -2649,7 +2625,7 @@
           "packIds": "414141414141414141414141414141414242424242424242424242424242424243434343434343434343434343434343"
         },
         {
-          "tcId": 93,
+          "tcId": 92,
           "comment": "two located refs of one tree disagree about the pack that holds their nodes",
           "flags": [
             "InlineRecord"
@@ -2693,7 +2669,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 94,
+          "tcId": 93,
           "comment": "the pack table lists the pack of its own nodes with a record that differs from theirs",
           "flags": [
             "InlineRecord"
@@ -2737,7 +2713,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 95,
+          "tcId": 94,
           "comment": "a pack table whose leaves and root share one pack, the root's children in the short form",
           "flags": [
             "SharedPack"
@@ -2777,7 +2753,7 @@
           "packIds": "414141414141414141414141414141414242424242424242424242424242424243434343434343434343434343434343"
         },
         {
-          "tcId": 96,
+          "tcId": 95,
           "comment": "a short child named at the root's own place in the pack",
           "flags": [
             "ShortRef"
@@ -2816,7 +2792,7 @@
           "expect": "Layout"
         },
         {
-          "tcId": 97,
+          "tcId": 96,
           "comment": "a short child that names a blob the pack does not list at that place",
           "flags": [
             "ShortRef"
@@ -2855,7 +2831,7 @@
           "expect": "Binding"
         },
         {
-          "tcId": 98,
+          "tcId": 97,
           "comment": "a short child that lies after its parent in the pack",
           "flags": [
             "ShortRef"
@@ -2894,7 +2870,7 @@
           "expect": "Layout"
         },
         {
-          "tcId": 99,
+          "tcId": 98,
           "comment": "a location tree whose leaves and root share one pack, the root's children in the short form",
           "flags": [
             "SharedPack"
@@ -2940,7 +2916,7 @@
           "pack": "33333333333333333333333333333333"
         },
         {
-          "tcId": 100,
+          "tcId": 99,
           "comment": "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a location node",
           "flags": [
             "LocatedKind"
@@ -2980,6 +2956,35 @@
               209
             ],
             "locKey": "021111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "expect": "Decrypt"
+        }
+      ]
+    },
+    {
+      "type": "TreeKind",
+      "tests": [
+        {
+          "tcId": 100,
+          "comment": "a node sealed as a snapshot node (kind 0x07, the same key K_loc_e) does not open as a candidate node",
+          "flags": [
+            "CandidateKind"
+          ],
+          "inputs": {
+            "kek": "e8f3371408f9e0751af0d3c446be4a69f4ecaa5aa41c258ff07456700845729f",
+            "vaultId": "3ff9573de6fb0908e8a7688e66d81de0",
+            "kind": "gc-candidate",
+            "rootBlobId": "59f7eae16ac844fe9a82cfbd513e7615b9ead242ad3b780ee1eb973150fecbaf",
+            "rootBlobHash": "b3e2841ee2b779e9004932488f787fa065af9cff8ed00c70b334cd7cbaf724dd",
+            "rootEpoch": 2,
+            "rootLevel": 0,
+            "rootCount": "3",
+            "blobIds": "59f7eae16ac844fe9a82cfbd513e7615b9ead242ad3b780ee1eb973150fecbaf",
+            "blobLens": [
+              188
+            ],
+            "blobs": "3bdc1debb52dae793b457b381c0f5d24230879a7a8959e8d3d3a5db50e6d580b1f1146584570069d066dab267be1837bbe40435e8e3f8188d98f9f3afe990b9515bf8577394b8fe631b369560770167ac89b5d93ff2ca5a0d4e38deb304e9b67621b2555994ce4a6e61ba0fedb9fa5d434f36750c51350df866495958af13ccf05cb190834c63486e874a4c3f5bcf01c298977f0a3f65409e3503a993020c552cb5670421ba3f63739ccf8cf98927ffa0e0ce695155b9781db38504f",
+            "mode": "iterate"
           },
           "expect": "Decrypt"
         }
