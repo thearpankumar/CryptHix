@@ -13,7 +13,7 @@ use crypthix_types::id::Epoch;
 fn notice(n: u64) -> Notice {
     let mut raw = RawEvent::new(NoticeKind::GuardAlert, 1_000 + n);
     raw.count = n;
-    raw.programs = vec![[u8::try_from(n).expect("small"); 32]];
+    raw.programs = vec![[u8::try_from(n % 200).expect("small"); 32]];
     raw.incident = Some(n);
     redact(&raw)
 }

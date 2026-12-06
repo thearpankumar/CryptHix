@@ -22,6 +22,24 @@ pub struct SignedHeaders {
     pub signature: String,
 }
 
+impl SignedHeaders {
+    /// The headers of a request as a receiver reads them off the wire, or `None` for a
+    /// timestamp that is not a decimal number.
+    #[must_use]
+    pub fn from_wire(id: &str, timestamp: &str, signature: &str) -> Option<Self> {
+        let timestamp = timestamp
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| timestamp.parse::<u64>().ok())
+            .flatten()?;
+        Some(Self {
+            id: id.to_owned(),
+            timestamp,
+            signature: signature.to_owned(),
+        })
+    }
+}
+
 /// Why a receiver refused a request.
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
