@@ -38,6 +38,9 @@ pub const OP_RESPONSE_FREEZE_VAULT: u8 = 23;
 pub const OP_RESPONSE_ROTATE: u8 = 24;
 /// The approvals of a program were withdrawn by the playbook.
 pub const OP_RESPONSE_REVOKE: u8 = 25;
+/// The operation code of a summary that counts the times the BPF guard was lost: the hardening
+/// mode went from Full to Degraded (O4, M-28, v0.65). `program` and `path` are zero.
+pub const OP_GUARD_LOST: u8 = 26;
 /// The operation code of a summary that counts an agent tree's writes to a lockfile (M-6)
 /// instead of denials: a guard signal.
 pub const OP_SIGNAL_LOCKFILE: u8 = 7;
@@ -606,6 +609,34 @@ fn short(hash: &[u8; 32]) -> String {
     })
 }
 
+/// What a summary of operation `operation` counts; none for the loss of the guard, which has no
+/// program or path.
+fn summary_text(operation: u8) -> Option<&'static str> {
+    Some(match operation {
+        OP_SIGNAL_LOCKFILE => "lockfile writes by agent program",
+        OP_SIGNAL_MANIFEST => "manifest writes by agent program",
+        OP_SIGNAL_STEERING => "refused steering file writes by agent program",
+        OP_SIGNAL_CANARY_READ => "reads of a trap file by program",
+        OP_SIGNAL_CANARY_CHANGED => "renames, overwrites or removals of a trap file by program",
+        OP_SIGNAL_HONEY_KEY => "uses of a trap key by program",
+        13 => "alerts for many reads by program",
+        14 => "alerts for many high-entropy writes by program",
+        15 => "alerts for many writes by program",
+        16 => "alerts for many renames by program",
+        17 => "alerts for many removals by program",
+        18 => "alerts for files that changed format by program",
+        19 => "alerts for an agent tree's signals by program",
+        20 => "alerts for other signals by program",
+        OP_RESPONSE_THROTTLE => "throttles of program",
+        OP_RESPONSE_FREEZE_TREE => "freezes of the tree of program",
+        OP_RESPONSE_FREEZE_VAULT => "freezes of the vault by program",
+        OP_RESPONSE_ROTATE => "emergency rotations after program",
+        OP_RESPONSE_REVOKE => "withdrawn approvals of program",
+        OP_GUARD_LOST => return None,
+        _ => "denials of program",
+    })
+}
+
 /// One line for a list, or `None` if `kind`'s details are not of this module's forms.
 ///
 /// The line starts with the name of the entry's kind and never with a name that the details
@@ -619,29 +650,11 @@ pub fn describe_admin(kind: u64, details: &[u8]) -> Option<String> {
             if kind == KIND_GUARD_ALERT
                 && let Ok(d) = DenySummary::decode(details)
             {
-                let what = match d.operation {
-                    OP_SIGNAL_LOCKFILE => "lockfile writes by agent program",
-                    OP_SIGNAL_MANIFEST => "manifest writes by agent program",
-                    OP_SIGNAL_STEERING => "refused steering file writes by agent program",
-                    OP_SIGNAL_CANARY_READ => "reads of a trap file by program",
-                    OP_SIGNAL_CANARY_CHANGED => {
-                        "renames, overwrites or removals of a trap file by program"
-                    }
-                    OP_SIGNAL_HONEY_KEY => "uses of a trap key by program",
-                    13 => "alerts for many reads by program",
-                    14 => "alerts for many high-entropy writes by program",
-                    15 => "alerts for many writes by program",
-                    16 => "alerts for many renames by program",
-                    17 => "alerts for many removals by program",
-                    18 => "alerts for files that changed format by program",
-                    19 => "alerts for an agent tree's signals by program",
-                    20 => "alerts for other signals by program",
-                    OP_RESPONSE_THROTTLE => "throttles of program",
-                    OP_RESPONSE_FREEZE_TREE => "freezes of the tree of program",
-                    OP_RESPONSE_FREEZE_VAULT => "freezes of the vault by program",
-                    OP_RESPONSE_ROTATE => "emergency rotations after program",
-                    OP_RESPONSE_REVOKE => "withdrawn approvals of program",
-                    _ => "denials of program",
+                let Some(what) = summary_text(d.operation) else {
+                    return Some(format!(
+                        "{} losses of the BPF guard from {} to {}",
+                        d.count, d.since, d.until
+                    ));
                 };
                 return Some(format!(
                     "{} {what} {} on path {} from {} to {}",
@@ -1071,6 +1084,7 @@ mod tests {
             (OP_RESPONSE_FREEZE_VAULT, "freezes of the vault by program"),
             (OP_RESPONSE_ROTATE, "emergency rotations after program"),
             (OP_RESPONSE_REVOKE, "withdrawn approvals of program"),
+            (OP_GUARD_LOST, "losses of the BPF guard"),
         ] {
             let line = describe_admin(KIND_GUARD_ALERT, &make(op)).expect("described");
             assert!(line.contains(text), "{line}");
