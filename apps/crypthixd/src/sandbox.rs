@@ -50,13 +50,56 @@ pub enum Role {
 /// rules let it run.
 const DECIDER_CALLS: &[Extra] = &[Extra::DescriptorAttributes, Extra::StartProgram];
 
-/// The dynamic loader `pkcheck` names, which the kernel opens for execution with it.
-/// shortcut: the usual glibc path of each architecture, not the one `pkcheck` names; read its
-/// `PT_INTERP` if a distribution puts the loader elsewhere (the check is then `Unavailable`).
-#[cfg(target_arch = "x86_64")]
-const ELF_INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
-#[cfg(target_arch = "aarch64")]
-const ELF_INTERPRETER: &str = "/lib/ld-linux-aarch64.so.1";
+/// The most of an executable read to find its program headers.
+const ELF_HEAD: u64 = 1 << 20;
+
+/// The `PT_INTERP` of a 64-bit little-endian ELF image: the dynamic loader the kernel opens for
+/// execution with the program. `None` for anything else, a name that is not an absolute path
+/// ending in a NUL, or a header that points outside `image`: no loader is then granted, and a
+/// program that needs one cannot be run (the check is `Unavailable`).
+fn elf_interpreter(image: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let number = |at: usize, size: usize| -> Option<u64> {
+        let bytes = image.get(at..at.checked_add(size)?)?;
+        Some(
+            bytes
+                .iter()
+                .rev()
+                .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte)),
+        )
+    };
+    if image.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let table = usize::try_from(number(0x20, 8)?).ok()?;
+    let size = usize::try_from(number(0x36, 2)?).ok()?;
+    for index in 0..usize::try_from(number(0x38, 2)?).ok()? {
+        let header = table.checked_add(index.checked_mul(size)?)?;
+        if number(header, 4)? != 3 {
+            continue;
+        }
+        let from = usize::try_from(number(header.checked_add(8)?, 8)?).ok()?;
+        let length = usize::try_from(number(header.checked_add(32)?, 8)?).ok()?;
+        let name = image
+            .get(from..from.checked_add(length)?)?
+            .strip_suffix(&[0])?;
+        return (name.first() == Some(&b'/') && !name.contains(&0))
+            .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+    }
+    None
+}
+
+/// The dynamic loader that `program` names, which Landlock asks the execute right on as well.
+fn program_loader(program: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(program)
+        .ok()?
+        .take(ELF_HEAD)
+        .read_to_end(&mut head)
+        .ok()?;
+    elf_interpreter(&head)
+}
 
 /// The calls the notifier adds: the resolver's parallel queries.
 const NOTIFIER_CALLS: &[Extra] = &[Extra::Network];
@@ -154,9 +197,12 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
             disk.read.push(PathBuf::from("/"));
             disk.read_execute
                 .push(PathBuf::from(crate::polkit::PKCHECK));
-            // Landlock asks for the execute right on the ELF interpreter too. Through it any
-            // file the decider can read can be run, under the same filter and rules.
-            disk.read_execute.push(PathBuf::from(ELF_INTERPRETER));
+            // Landlock asks for the execute right on the ELF interpreter too, the one the
+            // program names (`PT_INTERP`). Through it any file the decider can read can be run
+            // as `loader <file>`, under the same filter and rules and with no capability
+            // (R-55 (4)); none is granted when the program names none.
+            disk.read_execute
+                .extend(program_loader(Path::new(crate::polkit::PKCHECK)));
             disk.read_write.extend(vault_configs(store_root));
             ("the decider", DECIDER_CALLS, true)
         }
@@ -318,6 +364,65 @@ mod tests {
         assert!(disk.read.iter().any(|p| p == helper), "{:?}", disk.read);
         assert!(!disk.read_write.iter().any(|p| p == helper));
         assert!(!front.unix_sockets, "and still no socket of its own");
+    }
+
+    /// A 64-bit little-endian ELF header with one program header of `kind` that holds `text`.
+    fn elf_with(kind: u32, text: &[u8]) -> Vec<u8> {
+        let mut file = vec![0_u8; 64 + 56];
+        file[..4].copy_from_slice(b"\x7fELF");
+        file[4] = 2; // 64-bit
+        file[5] = 1; // little-endian
+        file[0x20..0x28].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff
+        file[0x36..0x38].copy_from_slice(&56_u16.to_le_bytes()); // e_phentsize
+        file[0x38..0x3a].copy_from_slice(&1_u16.to_le_bytes()); // e_phnum
+        file[64..68].copy_from_slice(&kind.to_le_bytes());
+        file[64 + 8..64 + 16].copy_from_slice(&120_u64.to_le_bytes()); // p_offset
+        file[64 + 32..64 + 40].copy_from_slice(&(text.len() as u64).to_le_bytes()); // p_filesz
+        file.extend_from_slice(text);
+        file
+    }
+
+    #[test]
+    fn the_loader_is_the_one_the_program_names_and_anything_unreadable_names_none() {
+        let named = elf_with(3, b"/opt/lib/ld-x.so.1\0");
+        assert_eq!(
+            elf_interpreter(&named),
+            Some(PathBuf::from("/opt/lib/ld-x.so.1"))
+        );
+        // Another kind of header, no terminating NUL, a relative name, an empty name, a
+        // header past the end, and bytes that are no ELF at all.
+        assert_eq!(elf_interpreter(&elf_with(1, b"/opt/ld.so\0")), None);
+        assert_eq!(elf_interpreter(&elf_with(3, b"/opt/ld.so")), None);
+        assert_eq!(elf_interpreter(&elf_with(3, b"ld.so\0")), None);
+        assert_eq!(elf_interpreter(&elf_with(3, b"\0")), None);
+        assert_eq!(elf_interpreter(&named[..100]), None);
+        assert_eq!(elf_interpreter(b"#!/bin/sh\n"), None);
+        assert_eq!(elf_interpreter(&[]), None);
+        // A real dynamic program: this test's own executable.
+        let own = std::fs::read(std::env::current_exe().expect("exe")).expect("read");
+        if let Some(loader) = elf_interpreter(&own) {
+            assert!(loader.is_absolute() && loader.exists(), "{loader:?}");
+        }
+    }
+
+    #[test]
+    fn the_decider_may_execute_the_loader_of_pkcheck_and_no_loader_it_does_not_name() {
+        let disk = profile(
+            Role::Decider,
+            Path::new("/nonexistent/store"),
+            None,
+            Require::default(),
+        )
+        .disk
+        .expect("a disk profile");
+        let pkcheck = Path::new(crate::polkit::PKCHECK);
+        assert!(disk.read_execute.iter().any(|p| p == pkcheck));
+        let named = program_loader(pkcheck);
+        let others = disk.read_execute.iter().filter(|p| *p != pkcheck);
+        assert_eq!(
+            others.cloned().collect::<Vec<_>>(),
+            named.into_iter().collect::<Vec<_>>()
+        );
     }
 
     fn refused(error: &std::io::Error) -> bool {
