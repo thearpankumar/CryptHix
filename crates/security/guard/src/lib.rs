@@ -3,8 +3,10 @@
 //! This part builds the signal pipeline (A6): the [`Signal`] type of the vision's section 5.7,
 //! per-program scores that decay ([`Scoreboard`]), an alert threshold and a rate bound
 //! ([`AlertLimiter`]), and the canaries and honey keys ([`canary`], [`registry`]). The guard holds
-//! no state on disk and takes no action beyond producing alerts: the response playbook is a later
-//! item. Time is always an argument, so tests move it by hand.
+//! no state on disk and takes no action itself. The [`playbook`] (A8) turns an alert into the actions
+//! a process should apply (throttle, freeze a tree or the vault, rotate, revoke) within a budget;
+//! it only returns them and the daemon applies them. Time is always an argument, so tests move it
+//! by hand.
 
 pub mod alert;
 pub mod behaviour;
