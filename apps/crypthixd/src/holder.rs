@@ -2771,6 +2771,60 @@ mod tests {
         })
     }
 
+    /// The key holder tells the decider that a get, a put or a restore touched a path, with the
+    /// caller's process and the path as a hash, and says nothing for any other request (A6, A7).
+    #[test]
+    fn a_get_a_put_and_a_restore_are_told_to_the_decider_as_touches() {
+        use crypthix_api::admin_channel::{AdminAsk, ApiTouch, MAX_ADMIN};
+        let shared = shared_with(false);
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        assert!(shared.admin.attach(ours));
+        let asked = |request: Request| {
+            note_touch(
+                &shared,
+                &HolderRequest {
+                    uid: 1000,
+                    gid: 100,
+                    pid: 77,
+                    start_ticks: 5,
+                    request,
+                },
+            );
+        };
+        let told = || {
+            let (body, _) = recv_frame(&theirs, MAX_ADMIN, 0).expect("a touch");
+            AdminAsk::decode(&body).expect("an ask")
+        };
+        let path = crypthix_guard::Guard::hash_of(b"docs/a.txt");
+        let expect = |touch| AdminAsk::GuardApi {
+            uid: 1000,
+            pid: 77,
+            start_ticks: 5,
+            path,
+            touch,
+        };
+        asked(Request::Status);
+        asked(Request::Get {
+            path: "docs/a.txt".into(),
+        });
+        assert_eq!(told(), expect(ApiTouch::Get));
+        asked(Request::Put {
+            path: "docs/a.txt".into(),
+            secret: false,
+        });
+        assert_eq!(told(), expect(ApiTouch::Put));
+        asked(Request::SnapshotRestore {
+            path: "docs/a.txt".into(),
+            at: crypthix_api::request::SnapshotAt::Seq(1),
+        });
+        assert_eq!(told(), expect(ApiTouch::Restore));
+        theirs.set_nonblocking(true).expect("nonblocking");
+        assert!(
+            recv_frame(&theirs, MAX_ADMIN, 0).is_err(),
+            "the status request told nothing"
+        );
+    }
+
     fn dummy_summary() -> Summary {
         Summary {
             vault: "V".into(),
