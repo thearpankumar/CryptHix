@@ -17,17 +17,18 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 
-use aya::maps::{Array, HashMap as BpfHash, Map, MapError};
-use aya::programs::Lsm;
+use aya::maps::{Array, HashMap as BpfHash, Map, MapData, MapError, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
+use aya::programs::{BtfTracePoint, Lsm};
 use aya::{Btf, Ebpf, EbpfLoader};
 
 use super::heartbeat::Observation;
 use super::layout::{
     EXEC_RECORD_SIZE, ExecRecord, FileKey, HB_FILE_OPEN, HB_HELPER, HB_PTRACE, HB_TASK_ALLOC,
-    HB_TASK_KILL, MAP_NAMES, PROGRAM_NAMES,
+    HB_TASK_KILL, MAP_NAMES, PROGRAM_NAMES, TELE_PROGRAMS, TeleKind,
 };
 use super::object::GUARD;
+use super::telemetry::{Event, MAX_EVENTS_PER_TICK, RATES_SIZE, Rate};
 
 /// Where the pins go.
 pub const PIN_DIR: &str = "/sys/fs/bpf/crypthix";
@@ -60,6 +61,19 @@ pub struct LoadConfig {
     pub helper_tgid: u32,
 }
 
+/// What one read of the telemetry found.
+#[derive(Debug)]
+pub struct TelemetryRead {
+    /// The events taken from the ring, oldest first.
+    pub events: Vec<Event>,
+    /// The counts of the live processes.
+    pub rates: Vec<Rate>,
+    /// The events the ring buffer could not take, since the programs were loaded.
+    pub drops: u64,
+    /// 1 when the read stopped at its cap with events left (at least that many), else 0.
+    pub left_in_ring: u64,
+}
+
 /// One attached program.
 struct Attached {
     name: &'static str,
@@ -72,6 +86,8 @@ struct Attached {
 /// The loaded guard.
 pub struct Guard {
     ebpf: Ebpf,
+    /// The telemetry's ring buffer, once [`Guard::start_telemetry`] has run.
+    ring: Option<RingBuf<MapData>>,
     attached: Vec<Attached>,
     pin_dir: PathBuf,
 }
@@ -213,6 +229,7 @@ impl Guard {
         }
         Ok(Self {
             ebpf,
+            ring: None,
             attached,
             pin_dir: dir.clone(),
         })
@@ -408,6 +425,93 @@ impl Guard {
             }
         }
         Ok(newest)
+    }
+
+    /// Loads and attaches the telemetry programs (O6, M-148). They only count and never refuse,
+    /// are not pinned (they end with the helper, which is when their counts stop meaning
+    /// anything) and are held by this value.
+    ///
+    /// # Errors
+    ///
+    /// The reason a program does not load or attach (no BTF, a tracepoint the kernel lacks).
+    pub fn start_telemetry(&mut self) -> Result<(), String> {
+        let btf = Btf::from_sys_fs().map_err(text("the kernel's BTF cannot be read"))?;
+        for (name, kind, hook) in TELE_PROGRAMS {
+            let program = self
+                .ebpf
+                .program_mut(name)
+                .ok_or_else(|| format!("the object has no program {name}"))?;
+            match kind {
+                TeleKind::Lsm => {
+                    let lsm: &mut Lsm = program.try_into().map_err(text("not an LSM program"))?;
+                    lsm.load(hook, &btf)
+                        .map_err(|e| format!("cannot load {name} on {hook}: {e}"))?;
+                    lsm.attach()
+                        .map_err(|e| format!("cannot attach {name}: {e}"))?;
+                }
+                TeleKind::Tracepoint => {
+                    let tp: &mut BtfTracePoint = program
+                        .try_into()
+                        .map_err(text("not a tracepoint program"))?;
+                    tp.load(hook, &btf)
+                        .map_err(|e| format!("cannot load {name} on {hook}: {e}"))?;
+                    tp.attach()
+                        .map_err(|e| format!("cannot attach {name}: {e}"))?;
+                }
+            }
+        }
+        let map = self
+            .ebpf
+            .take_map("tele_ring")
+            .ok_or("the object has no tele_ring")?;
+        self.ring = Some(RingBuf::try_from(map).map_err(text("the ring buffer"))?);
+        Ok(())
+    }
+
+    /// What the telemetry has now: at most [`MAX_EVENTS_PER_TICK`] events from the ring (the CPU
+    /// bound of one read), the counts of the live processes and the number of events the ring
+    /// could not take. Malformed records are skipped.
+    ///
+    /// # Errors
+    ///
+    /// The system's reason, or that the telemetry was not started.
+    pub fn read_telemetry(&mut self) -> Result<TelemetryRead, String> {
+        let ring = self.ring.as_mut().ok_or("the telemetry is not started")?;
+        let mut events = Vec::new();
+        let mut capped = false;
+        while let Some(item) = ring.next() {
+            if events.len() >= MAX_EVENTS_PER_TICK {
+                capped = true;
+                break;
+            }
+            if let Ok(event) = Event::parse(&item) {
+                events.push(event);
+            }
+        }
+        let rates = {
+            let map = self.map("tele_rates")?;
+            let hash: BpfHash<_, u32, [u8; RATES_SIZE]> =
+                BpfHash::try_from(map).map_err(text("map"))?;
+            let mut out = Vec::new();
+            for entry in &hash {
+                let (tgid, bytes) = entry.map_err(text("the rates"))?;
+                if let Ok(rate) = Rate::parse(tgid, &bytes) {
+                    out.push(rate);
+                }
+            }
+            out
+        };
+        let drops = {
+            let map = self.map("tele_drops")?;
+            let array: Array<_, u64> = Array::try_from(map).map_err(text("map"))?;
+            array.get(&0, 0).map_err(text("the drop counter"))?
+        };
+        Ok(TelemetryRead {
+            events,
+            rates,
+            drops,
+            left_in_ring: u64::from(capped),
+        })
     }
 
     /// Takes every pin away and drops the descriptors: the programs go. A test uses it to leave

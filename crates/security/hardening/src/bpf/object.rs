@@ -31,7 +31,20 @@ mod tests {
         ] {
             assert!(contains(GUARD, hook), "{hook}");
         }
-        for name in MAP_NAMES.iter().chain(PROGRAM_NAMES.iter()) {
+        for hook in [
+            "lsm/path_rename",
+            "lsm/path_unlink",
+            "tp_btf/sched_process_exec",
+            "tp_btf/sched_process_fork",
+            "tp_btf/sched_process_exit",
+        ] {
+            assert!(contains(GUARD, hook), "{hook}");
+        }
+        for name in MAP_NAMES
+            .iter()
+            .chain(PROGRAM_NAMES.iter())
+            .chain(crate::bpf::layout::TELE_MAP_NAMES.iter())
+        {
             assert!(contains(GUARD, name), "{name}");
         }
         assert!(contains(GUARD, ".BTF.ext"), "CO-RE needs the relocations");

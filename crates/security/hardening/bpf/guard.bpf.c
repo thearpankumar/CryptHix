@@ -350,7 +350,8 @@ int guard_bprm_committed_creds(unsigned long long *ctx)
 		rec.kind = now;
 		rec.cgroup = task_cgroup(task);
 		rec.uid = (__u32)bpf_get_current_uid_gid();
-		rec.at_ns = bpf_ktime_get_ns();
+		/* The boot clock, as the start time of /proc is: a suspend moves it with the process's. */
+		rec.at_ns = bpf_ktime_get_boot_ns();
 		bpf_map_update_elem(&exec_records, &ek, &rec, 0);
 	}
 	return 0;
@@ -449,4 +450,182 @@ int guard_task_kill(unsigned long long *ctx)
 		walk = up;
 	}
 	return -EPERM;
+}
+
+/* ---- Telemetry (O6): process context for the guard. Nothing below ever refuses anything: each
+ * program returns 0, counts, and costs a constant number of map operations. Counts are kept for
+ * each process in tele_rates (bounded, least recently used out); exec, fork and exit leave an
+ * event in the ring buffer, which counts what it could not take in tele_drops. ---- */
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, TELE_RING_BYTES);
+} tele_ring SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, TELE_RATE_SLOTS);
+	__type(key, __u32);
+	__type(value, struct tele_rates);
+} tele_rates SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} tele_drops SEC(".maps");
+
+/* The start time of a process as /proc shows it: its leader's, on the boot clock. */
+static __attribute__((always_inline)) __u64 task_start(struct task_struct *task)
+{
+	struct task_struct *leader = 0;
+	__u64 start = 0;
+	CORE_READ(leader, task, group_leader);
+	if (!leader)
+		return 0;
+	CORE_READ(start, leader, start_boottime);
+	return start;
+}
+
+static __attribute__((always_inline)) __u32 task_parent(struct task_struct *task)
+{
+	struct task_struct *up = 0;
+	int tgid = 0;
+	CORE_READ(up, task, real_parent);
+	if (!up)
+		return 0;
+	CORE_READ(tgid, up, tgid);
+	return (__u32)tgid;
+}
+
+static __attribute__((always_inline)) void tele_event(__u32 kind, struct task_struct *task,
+						      struct tele_rates *old)
+{
+	struct file_key exe = {};
+	struct tele_event *ev;
+	int tgid = 0;
+	__u32 zero = 0;
+	__u64 *drops;
+
+	ev = bpf_ringbuf_reserve(&tele_ring, sizeof(*ev), 0);
+	if (!ev) {
+		drops = bpf_map_lookup_elem(&tele_drops, &zero);
+		if (drops)
+			__sync_fetch_and_add(drops, 1);
+		return;
+	}
+	CORE_READ(tgid, task, tgid);
+	task_exe_key(task, &exe);
+	ev->kind = kind;
+	ev->tgid = (__u32)tgid;
+	ev->ptgid = task_parent(task);
+	ev->pad0 = 0;
+	ev->start_ns = task_start(task);
+	ev->exe_dev = exe.dev;
+	ev->pad1 = 0;
+	ev->exe_ino = exe.ino;
+	ev->opens = old ? old->opens : 0;
+	ev->renames = old ? old->renames : 0;
+	ev->unlinks = old ? old->unlinks : 0;
+	ev->pad2 = 0;
+	bpf_ringbuf_submit(ev, 0);
+}
+
+/* The counts of the current process; made at its first count under its program. A kernel
+ * thread has no executable and is not counted. */
+static __attribute__((always_inline)) struct tele_rates *rates_of_current(void)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct tele_rates fresh = {};
+	struct file_key exe;
+	__u32 tgid = current_tgid();
+	struct tele_rates *rates = bpf_map_lookup_elem(&tele_rates, &tgid);
+	if (rates)
+		return rates;
+	if (!task_exe_key(task, &exe))
+		return 0;
+	fresh.ptgid = task_parent(task);
+	fresh.start_ns = task_start(task);
+	fresh.exe_dev = exe.dev;
+	fresh.exe_ino = exe.ino;
+	bpf_map_update_elem(&tele_rates, &tgid, &fresh, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&tele_rates, &tgid);
+}
+
+SEC("lsm/file_open")
+int tele_file_open(unsigned long long *ctx)
+{
+	struct tele_rates *rates = rates_of_current();
+	if (rates)
+		__sync_fetch_and_add(&rates->opens, 1);
+	return 0;
+}
+
+SEC("lsm/path_rename")
+int tele_path_rename(unsigned long long *ctx)
+{
+	struct tele_rates *rates = rates_of_current();
+	if (rates)
+		__sync_fetch_and_add(&rates->renames, 1);
+	return 0;
+}
+
+SEC("lsm/path_unlink")
+int tele_path_unlink(unsigned long long *ctx)
+{
+	struct tele_rates *rates = rates_of_current();
+	if (rates)
+		__sync_fetch_and_add(&rates->unlinks, 1);
+	return 0;
+}
+
+/* sched_process_exec(task, old_pid, bprm): the new image counts from zero. */
+SEC("tp_btf/sched_process_exec")
+int tele_exec(unsigned long long *ctx)
+{
+	struct task_struct *task = (struct task_struct *)ctx[0];
+	__u32 tgid = current_tgid();
+	struct tele_rates *old = bpf_map_lookup_elem(&tele_rates, &tgid);
+	tele_event(TELE_EXEC, task, old);
+	if (old)
+		bpf_map_delete_elem(&tele_rates, &tgid);
+	return 0;
+}
+
+/* sched_process_fork(parent, child): a new process, not a new thread. */
+SEC("tp_btf/sched_process_fork")
+int tele_fork(unsigned long long *ctx)
+{
+	struct task_struct *child = (struct task_struct *)ctx[1];
+	struct task_struct *parent = (struct task_struct *)ctx[0];
+	int ctgid = 0;
+	int ptgid = 0;
+	CORE_READ(ctgid, child, tgid);
+	CORE_READ(ptgid, parent, tgid);
+	if (ctgid == ptgid)
+		return 0;
+	tele_event(TELE_FORK, child, 0);
+	return 0;
+}
+
+/* sched_process_exit(task): the leader's end is the process's. */
+SEC("tp_btf/sched_process_exit")
+int tele_exit(unsigned long long *ctx)
+{
+	struct task_struct *task = (struct task_struct *)ctx[0];
+	int pid = 0;
+	int tgid = 0;
+	__u32 key;
+	struct tele_rates *old;
+	CORE_READ(pid, task, pid);
+	CORE_READ(tgid, task, tgid);
+	if (pid != tgid)
+		return 0;
+	key = (__u32)tgid;
+	old = bpf_map_lookup_elem(&tele_rates, &key);
+	tele_event(TELE_EXIT, task, old);
+	if (old)
+		bpf_map_delete_elem(&tele_rates, &key);
+	return 0;
 }

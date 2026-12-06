@@ -130,6 +130,33 @@ pub const PROGRAM_NAMES: [&str; 8] = [
     "guard_task_kill",
 ];
 
+/// The telemetry's maps (O6), as the C file names them.
+pub const TELE_MAP_NAMES: [&str; 3] = ["tele_ring", "tele_rates", "tele_drops"];
+
+/// The telemetry's programs: the name, its kind and the hook or tracepoint it attaches to.
+pub const TELE_PROGRAMS: [(&str, TeleKind, &str); 6] = [
+    ("tele_file_open", TeleKind::Lsm, "file_open"),
+    ("tele_path_rename", TeleKind::Lsm, "path_rename"),
+    ("tele_path_unlink", TeleKind::Lsm, "path_unlink"),
+    ("tele_exec", TeleKind::Tracepoint, "sched_process_exec"),
+    ("tele_fork", TeleKind::Tracepoint, "sched_process_fork"),
+    ("tele_exit", TeleKind::Tracepoint, "sched_process_exit"),
+];
+
+/// What a telemetry program attaches to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TeleKind {
+    /// A BPF-LSM hook (it only counts and never refuses).
+    Lsm,
+    /// A BTF tracepoint.
+    Tracepoint,
+}
+
+/// The size of the ring buffer in bytes: fixed, a power of two and a multiple of the page size.
+pub const TELE_RING_BYTES: u32 = 262_144;
+/// The most processes the kernel keeps counts for (least recently used out).
+pub const TELE_RATE_SLOTS: u32 = 4096;
+
 /// The kernel's number of a device from the `st_dev` of `stat` (glibc's encoding: the major's
 /// low 12 bits at bit 8, the minor's low 8 bits at 0, the rest of each above bit 32 and bit 12).
 /// `None` for a device the kernel's 12-bit major and 20-bit minor cannot hold.
@@ -230,6 +257,68 @@ mod tests {
             .expect("a number");
             assert_eq!(parsed, value, "{name}");
         }
+    }
+
+    #[test]
+    fn the_telemetry_constants_names_and_hooks_are_the_ones_of_the_c_files() {
+        let header = include_str!("../../bpf/guard.h");
+        for (name, value) in [
+            ("TELE_EXEC", super::super::telemetry::EVENT_EXEC),
+            ("TELE_FORK", super::super::telemetry::EVENT_FORK),
+            ("TELE_EXIT", super::super::telemetry::EVENT_EXIT),
+            ("TELE_RING_BYTES", TELE_RING_BYTES),
+            ("TELE_RATE_SLOTS", TELE_RATE_SLOTS),
+        ] {
+            let line = header
+                .lines()
+                .find(|l| l.starts_with(&format!("#define {name} ")))
+                .unwrap_or_else(|| panic!("{name} is not in guard.h"));
+            assert_eq!(
+                line.split_whitespace()
+                    .nth(2)
+                    .and_then(|t| t.parse::<u32>().ok()),
+                Some(value),
+                "{name}"
+            );
+        }
+        assert!(TELE_RING_BYTES.is_power_of_two() && TELE_RING_BYTES.is_multiple_of(4096));
+        let source = include_str!("../../bpf/guard.bpf.c");
+        for map in TELE_MAP_NAMES {
+            assert!(
+                source.contains(&format!("{map} SEC(\".maps\")")),
+                "map {map}"
+            );
+        }
+        for (program, kind, hook) in TELE_PROGRAMS {
+            let section = match kind {
+                TeleKind::Lsm => format!("SEC(\"lsm/{hook}\")\nint {program}("),
+                TeleKind::Tracepoint => format!("SEC(\"tp_btf/{hook}\")\nint {program}("),
+            };
+            assert!(source.contains(&section), "program {program} on {hook}");
+        }
+    }
+
+    /// The structs of the C header are the sizes the reader parses (the offsets are tied by the
+    /// virtual-machine test, which reads the real bytes).
+    #[test]
+    fn the_telemetry_structs_have_the_sizes_the_parsers_take() {
+        let header = include_str!("../../bpf/guard.h");
+        let size = |name: &str| -> usize {
+            let start = header.find(&format!("struct {name} {{")).expect("struct");
+            let body = &header[start..header[start..].find("};").expect("end") + start];
+            body.lines()
+                .filter(|l| l.trim_start().starts_with("__u"))
+                .map(|l| {
+                    if l.trim_start().starts_with("__u64") {
+                        8
+                    } else {
+                        4
+                    }
+                })
+                .sum()
+        };
+        assert_eq!(size("tele_event"), super::super::telemetry::EVENT_SIZE);
+        assert_eq!(size("tele_rates"), super::super::telemetry::RATES_SIZE);
     }
 
     #[test]

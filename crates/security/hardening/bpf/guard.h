@@ -68,19 +68,64 @@ struct learned_key {
 	__u64 ino;
 };
 
+/* Telemetry (O6): the kinds of ring buffer event and the sizes of what the helper reads. They
+ * must equal bpf/telemetry.rs; a test reads this file. */
+#define TELE_EXEC 1
+#define TELE_FORK 2
+#define TELE_EXIT 3
+#define TELE_RING_BYTES 262144
+#define TELE_RATE_SLOTS 4096
+#define BPF_NOEXIST 1
+
+/* One record of the ring buffer (56 bytes): an exec, a fork of a new process, or an exit. The
+ * counts are those of the image that ends. */
+struct tele_event {
+	__u32 kind;
+	__u32 tgid;
+	__u32 ptgid;
+	__u32 pad0;
+	__u64 start_ns;
+	__u32 exe_dev;
+	__u32 pad1;
+	__u64 exe_ino;
+	__u32 opens;
+	__u32 renames;
+	__u32 unlinks;
+	__u32 pad2;
+};
+
+/* The counts of one live process, from the first thing it did under its program (48 bytes). */
+struct tele_rates {
+	__u32 ptgid;
+	__u32 pad0;
+	__u64 start_ns;
+	__u32 exe_dev;
+	__u32 pad1;
+	__u64 exe_ino;
+	__u32 opens;
+	__u32 renames;
+	__u32 unlinks;
+	__u32 pad2;
+};
+
 #define SEC(name) __attribute__((section(name), used))
 #define __uint(name, val) int(*name)[val]
 #define __type(name, val) __typeof__(val) *name
 #define BPF_MAP_TYPE_HASH 1
 #define BPF_MAP_TYPE_ARRAY 2
 #define BPF_MAP_TYPE_LRU_HASH 9
+#define BPF_MAP_TYPE_RINGBUF 27
 #define BPF_MAP_TYPE_TASK_STORAGE 29
 #define BPF_F_NO_PREALLOC 1
 
 static void *(*const bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*const bpf_map_update_elem)(void *map, const void *key, const void *value,
 					 __u64 flags) = (void *)2;
+static long (*const bpf_map_delete_elem)(void *map, const void *key) = (void *)3;
 static __u64 (*const bpf_ktime_get_ns)(void) = (void *)5;
+static __u64 (*const bpf_ktime_get_boot_ns)(void) = (void *)125;
+static void *(*const bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) = (void *)131;
+static void (*const bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 static __u64 (*const bpf_get_current_pid_tgid)(void) = (void *)14;
 static __u64 (*const bpf_get_current_uid_gid)(void) = (void *)15;
 static long (*const bpf_probe_read_kernel)(void *dst, __u32 size, const void *unsafe_ptr) =
@@ -124,9 +169,11 @@ struct mm_struct {
 };
 struct task_struct {
 	int tgid;
+	int pid;
 	unsigned int ptrace;
 	struct mm_struct *mm;
 	struct task_struct *real_parent;
+	struct task_struct *group_leader;
 	__u64 start_boottime;
 	struct css_set *cgroups;
 };
