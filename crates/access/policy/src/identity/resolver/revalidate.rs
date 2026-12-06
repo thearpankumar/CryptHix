@@ -21,7 +21,7 @@ use crate::identity::{
 
 use rustix::fs::{self, Mode, OFlags};
 
-use super::{Held, read_at};
+use super::{Held, ProcFile, read_at};
 
 /// The most processes the cache holds descriptors for.
 pub(super) const MAX_LIVE_PROCS: usize = 128;
@@ -87,7 +87,12 @@ impl Live {
             stat: open("stat")?,
             status: open("status")?,
             cgroup: open("cgroup").filter(|_| held.cgroup_raw.is_some()),
-            environ: open("environ").filter(|_| held.environ.is_some()),
+            environ: held
+                .target
+                .open_file(ProcFile::Environ)
+                .ok()
+                .map(File::from)
+                .filter(|_| held.environ.is_some()),
             cmdline: open("cmdline").filter(|_| held.cmdline.is_some()),
             held,
             last_full: Instant::now(),
@@ -133,8 +138,7 @@ impl Live {
     /// Same executable file.
     fn exe_same(&self) -> bool {
         let held = &self.held;
-        fs::statat(&held.target.dir, "exe", fs::AtFlags::empty())
-            .is_ok_and(|exe| (exe.st_dev, exe.st_ino) == (held.exe.dev, held.exe.ino))
+        held.target.exe_file_id().is_ok_and(|exe| exe == held.exe)
     }
 
     /// Same control group, command line and environment, and for the caller namespaces.
@@ -426,9 +430,10 @@ mod tests {
         let mut held = None;
         while held.is_none() {
             assert!(Instant::now() < end, "the process did not settle");
-            if let Ok(inspected) =
-                resolver.inspect(Target::open(child.0.id()).expect("opens"), true)
-                && inspected.held.exe_stat.size > 0
+            if let Ok(inspected) = resolver.inspect(
+                Target::open(child.0.id(), &resolver.opener).expect("opens"),
+                true,
+            ) && inspected.held.exe_stat.size > 0
                 && Resolver::recheck(&inspected.held).is_ok()
             {
                 held = Some(inspected.held);

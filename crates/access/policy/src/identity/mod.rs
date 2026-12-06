@@ -30,6 +30,6 @@ pub use process_identity::{Ancestor, Ancestry, HardeningMode, ProcessIdentity};
 pub use program_id::{ExeHash, FileId, ProgramId};
 #[cfg(target_os = "linux")]
 pub use resolver::{
-    MAX_ANCESTORS, MAX_EXE_BYTES, MAX_HASH_BYTES_PER_RESOLVE, Resolver, ResolverStats,
-    hash_executable,
+    DirectOpener, MAX_ANCESTORS, MAX_EXE_BYTES, MAX_HASH_BYTES_PER_RESOLVE, ProcFile, ProcOpener,
+    Resolver, ResolverStats, hash_executable, own_namespaces,
 };

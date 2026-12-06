@@ -13,7 +13,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::Read;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +25,7 @@ use rustix::process::{self, Pid, PidfdFlags};
 use crypthix_crypto::hash::Hasher;
 use crypthix_crypto::label::HashLabel;
 use crypthix_hardening::bpf::exec_check::{ExecRecords, RecordVerdict};
+pub use crypthix_hardening::proc_inspect::ProcFile;
 
 mod revalidate;
 
@@ -77,6 +78,8 @@ pub struct Resolver {
     remaining: u64,
     /// Where the root helper's exec-time records are read (M-20), if there is a helper.
     records: Option<Records>,
+    /// Who opens the files the ptrace check guards.
+    opener: Opener,
 }
 
 /// The source of exec-time records, in a type that can be printed.
@@ -154,11 +157,50 @@ impl SearchCache {
     }
 }
 
+/// Opens the `/proc` files of a process that the kernel guards with the ptrace check
+/// ([`ProcFile`]): the program file, the environment, the namespaces and the input's place.
+///
+/// The resolver reads everything else through the process's directory itself. A process that
+/// Landlock confines cannot pass the check for another process's files, whatever its
+/// capabilities, so the daemon's decider has the descriptors opened by the inspector
+/// ([`crypthix_hardening::proc_inspect`]) and every other caller opens them itself
+/// ([`DirectOpener`]). Whoever opens, the resolver checks the process is still running after the
+/// open, so a PID that was reused in between is never read as the process.
+pub trait ProcOpener: Send + Sync {
+    /// Opens `file` of the process `pid`, whose `/proc` directory is `dir`.
+    ///
+    /// # Errors
+    ///
+    /// The error the open gave, `ENOENT` for a process that is gone.
+    fn open(&self, dir: BorrowedFd<'_>, pid: u32, file: ProcFile) -> std::io::Result<OwnedFd>;
+}
+
+/// Opens the file through the process's directory, as the calling process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectOpener;
+
+impl ProcOpener for DirectOpener {
+    fn open(&self, dir: BorrowedFd<'_>, _pid: u32, file: ProcFile) -> std::io::Result<OwnedFd> {
+        Ok(fs::openat(dir, file.name(), file.flags(), Mode::empty())?)
+    }
+}
+
+/// The opener a resolver and the processes it holds share, in a type that can be printed.
+#[derive(Clone)]
+struct Opener(Arc<dyn ProcOpener>);
+
+impl std::fmt::Debug for Opener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opener")
+    }
+}
+
 /// A process held by its pidfd, with its `/proc` directory opened after it.
 struct Target {
     pid: u32,
     pidfd: OwnedFd,
     dir: OwnedFd,
+    opener: Opener,
 }
 
 /// What was read of a process the first time, and is read again at the end.
@@ -190,7 +232,7 @@ struct Inspected {
 }
 
 impl Target {
-    fn open(pid: u32) -> Result<Self, IdentityError> {
+    fn open(pid: u32, opener: &Opener) -> Result<Self, IdentityError> {
         let raw = i32::try_from(pid).map_err(|_| IdentityError::NoSuchProcess)?;
         let process = Pid::from_raw(raw).ok_or(IdentityError::NoSuchProcess)?;
         let pidfd = process::pidfd_open(process, PidfdFlags::empty()).map_err(no_such_process)?;
@@ -200,7 +242,12 @@ impl Target {
             Mode::empty(),
         )
         .map_err(no_such_process)?;
-        let target = Self { pid, pidfd, dir };
+        let target = Self {
+            pid,
+            pidfd,
+            dir,
+            opener: opener.clone(),
+        };
         // The directory was opened after the pidfd: if the process has not exited, nothing else
         // can have been given its PID, so the directory is this process's.
         target.ensure_running()?;
@@ -231,23 +278,47 @@ impl Target {
         ProcStat::parse(&self.read("stat", MAX_STAT_LEN)?)
     }
 
+    /// Opens `file` of the process through the opener, and fails unless the process is still
+    /// running afterwards: the pidfd has not signalled, so the PID was not given to another and
+    /// whoever opened by PID opened this process's file.
+    fn open_file(&self, file: ProcFile) -> Result<OwnedFd, IdentityError> {
+        let fd = self
+            .opener
+            .0
+            .open(self.dir.as_fd(), self.pid, file)
+            .map_err(|e| match e.raw_os_error() {
+                Some(3 | 2) => IdentityError::NoSuchProcess,
+                Some(other) => io_error(other),
+                None => IdentityError::Denied,
+            });
+        self.ensure_running()?;
+        fd
+    }
+
+    /// Reads `file` of the process, at most `max` bytes. A longer file is a
+    /// [`IdentityError::Limit`].
+    fn read_file(&self, file: ProcFile, max: usize) -> Result<Vec<u8>, IdentityError> {
+        let mut bytes = Vec::new();
+        File::from(self.open_file(file)?)
+            .take(max as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max {
+            return Err(IdentityError::Limit);
+        }
+        Ok(bytes)
+    }
+
     fn open_exe(&self) -> Result<File, IdentityError> {
-        let fd = fs::openat(
-            &self.dir,
-            "exe",
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| io_error(e.raw_os_error()))?;
-        Ok(File::from(fd))
+        self.open_file(ProcFile::Exe).map(File::from)
     }
 
     fn exe_file_id(&self) -> Result<FileId, IdentityError> {
         Ok(file_id(&self.open_exe()?.metadata()?))
     }
 
-    fn namespace(&self, name: &str) -> Option<FileId> {
-        let stat = fs::statat(&self.dir, name, fs::AtFlags::empty()).ok()?;
+    /// The device and inode of a namespace, from the descriptor of its file.
+    fn namespace(&self, file: ProcFile) -> Option<FileId> {
+        let stat = fs::fstat(self.open_file(file).ok()?).ok()?;
         Some(FileId {
             dev: stat.st_dev,
             ino: stat.st_ino,
@@ -256,11 +327,38 @@ impl Target {
 
     fn namespaces(&self) -> Option<NamespaceIds> {
         Some(NamespaceIds {
-            mnt: self.namespace("ns/mnt")?,
-            pid: self.namespace("ns/pid")?,
-            user: self.namespace("ns/user")?,
+            mnt: self.namespace(ProcFile::NsMnt)?,
+            pid: self.namespace(ProcFile::NsPid)?,
+            user: self.namespace(ProcFile::NsUser)?,
         })
     }
+
+    /// Whether the process's standard input is a terminal: the link of its place, read from the
+    /// descriptor that stands for it. An input that cannot be read is not a terminal.
+    fn input_is_terminal(&self) -> bool {
+        self.open_file(ProcFile::Fd0)
+            .and_then(|fd| path_of(fd.as_fd()))
+            .is_ok_and(|link| link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty"))
+    }
+}
+
+/// The namespaces of the running process, read by itself.
+///
+/// # Errors
+///
+/// [`IdentityError`] when they cannot be read.
+pub fn own_namespaces() -> Result<NamespaceIds, IdentityError> {
+    Target::open(std::process::id(), &Opener(Arc::new(DirectOpener)))?
+        .namespaces()
+        .ok_or(IdentityError::Denied)
+}
+
+/// Where the open file `fd` is, as `/proc/self/fd/N` says: the link the process's own `exe` or
+/// `fd/0` would give, read through a descriptor of this process, which needs no ptrace check.
+fn path_of(fd: BorrowedFd<'_>) -> Result<Vec<u8>, IdentityError> {
+    fs::readlink(format!("/proc/self/fd/{}", fd.as_raw_fd()), Vec::new())
+        .map(std::ffi::CString::into_bytes)
+        .map_err(|e| io_error(e.raw_os_error()))
 }
 
 /// Reads `name` in the directory `dir`, at most `max` bytes.
@@ -464,10 +562,17 @@ impl Resolver {
     ///
     /// [`IdentityError`] when the daemon's own namespaces cannot be read.
     pub fn new() -> Result<Self, IdentityError> {
-        let own = Target::open(std::process::id())?
-            .namespaces()
-            .ok_or(IdentityError::Denied)?;
-        Ok(Self {
+        Ok(Self::with_opener(Arc::new(DirectOpener), own_namespaces()?))
+    }
+
+    /// A resolver for the running process that has the files the ptrace check guards opened by
+    /// `opener` (the daemon's decider, which Landlock confines), and `own` as this process's
+    /// namespaces, read before the confinement by [`own_namespaces`]: a confined process cannot
+    /// open its own namespace files either.
+    #[must_use]
+    pub fn with_opener(opener: Arc<dyn ProcOpener>, own: NamespaceIds) -> Self {
+        let opener = Opener(opener);
+        Self {
             cache: HashCache::new(),
             homes: HomeCache::default(),
             search: SearchCache::default(),
@@ -478,7 +583,8 @@ impl Resolver {
             allowance: MAX_HASH_BYTES_PER_RESOLVE,
             remaining: MAX_HASH_BYTES_PER_RESOLVE,
             records: None,
-        })
+            opener,
+        }
     }
 
     /// Reads the root helper's exec-time record of each caller from `source` (M-20): an identity
@@ -603,7 +709,7 @@ impl Resolver {
     ) -> Result<(ProcessIdentity, Vec<Held>, Option<OwnedFd>), IdentityError> {
         self.remaining = self.allowance;
         let (pid, thread) = thread_group(id)?;
-        let target = Target::open(pid)?;
+        let target = Target::open(pid, &self.opener)?;
         let watcher = target
             .pidfd
             .try_clone()
@@ -701,9 +807,9 @@ impl Resolver {
         let exe_meta = exe_file.metadata()?;
         let exe_id = file_id(&exe_meta);
         let trusted_fs = on_trusted_file_system(&exe_file);
-        let exe_path = fs::readlinkat(&target.dir, "exe", Vec::new())
-            .map_err(|e| io_error(e.raw_os_error()))?
-            .into_bytes();
+        // The link of the descriptor just opened: the file the kernel runs, not a path read
+        // again that an `exec` could have changed.
+        let exe_path = path_of(exe_file.as_fd())?;
         let exe_stat = stat_of(&exe_file)?;
         // Through the descriptor the hash is read from, and only where the kernel keeps the file
         // system itself: a FUSE or network file system answers any `ioctl` (O5, R-34 (12)).
@@ -727,7 +833,7 @@ impl Resolver {
             launch.insert(LaunchFlag::UntrustedFileSystem);
         }
         let uid = status.uids[0];
-        let environ = target.read("environ", MAX_ENVIRON_LEN).ok();
+        let environ = target.read_file(ProcFile::Environ, MAX_ENVIRON_LEN).ok();
         match &environ {
             Some(environ) => {
                 launch.add_environ(environ, uid, || self.homes.home(uid));
@@ -737,13 +843,9 @@ impl Resolver {
         }
         let cmdline = target.read("cmdline", MAX_CMDLINE_LEN).ok();
         match &cmdline {
-            Some(cmdline) => launch.add_cmdline(&exe_path, cmdline, || {
-                // An input that cannot be read is not a terminal.
-                fs::readlinkat(&target.dir, "fd/0", Vec::new()).is_ok_and(|link| {
-                    let link = link.as_bytes();
-                    link.starts_with(b"/dev/pts/") || link.starts_with(b"/dev/tty")
-                })
-            }),
+            Some(cmdline) => {
+                launch.add_cmdline(&exe_path, cmdline, || target.input_is_terminal());
+            }
             None => launch.insert(LaunchFlag::EnvironmentUnreadable),
         }
         let cgroup_raw = target.read("cgroup", MAX_CGROUP_LEN).ok();
@@ -844,7 +946,9 @@ impl Resolver {
                 Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
                 Hop::Follow => {}
             }
-            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(target, false)) else {
+            let Ok(link) =
+                Target::open(ppid, &self.opener).and_then(|target| self.inspect(target, false))
+            else {
                 return Ok((ancestors, Ancestry::Unreadable));
             };
             ancestors.push(Ancestor {
@@ -878,7 +982,11 @@ impl Resolver {
             && link.target.exe_file_id()? == link.exe
             && status.tracer_pid == link.status.tracer_pid
             && status.uids == link.status.uids
-            && link.target.read("environ", MAX_ENVIRON_LEN).ok() == link.environ
+            && link
+                .target
+                .read_file(ProcFile::Environ, MAX_ENVIRON_LEN)
+                .ok()
+                == link.environ
             && link.target.read("cmdline", MAX_CMDLINE_LEN).ok() == link.cmdline;
         if same {
             Ok(())
@@ -901,6 +1009,10 @@ mod tests {
     use crate::identity::{Ancestry, FileId, HardeningMode, LaunchFlag, Placement};
     use crypthix_hardening::bpf::exec_check::{ExecRecords, NS_PER_TICK, RecordVerdict};
     use crypthix_hardening::bpf::layout::{ExecRecord, kernel_dev};
+
+    fn direct() -> Opener {
+        Opener(Arc::new(DirectOpener))
+    }
 
     struct Reaped(Child);
     impl Drop for Reaped {
@@ -1554,12 +1666,12 @@ mod tests {
         let child = sleeper();
         let mut resolver = Resolver::new().expect("resolver");
         let first = resolver
-            .inspect(Target::open(child.0.id()).expect("opens"), true)
+            .inspect(Target::open(child.0.id(), &direct()).expect("opens"), true)
             .expect("inspects")
             .held;
         let (stat, exe) = (first.stat, first.exe);
         let held = |stat: ProcStat, exe: FileId| Held {
-            target: Target::open(child.0.id()).expect("opens"),
+            target: Target::open(child.0.id(), &direct()).expect("opens"),
             stat,
             status: first.status,
             exe,
@@ -1713,7 +1825,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(Target::open(pid).map(|_| ()), Err(IdentityError::Exited));
+        assert_eq!(
+            Target::open(pid, &direct()).map(|_| ()),
+            Err(IdentityError::Exited)
+        );
     }
 
     #[test]
@@ -1795,7 +1910,7 @@ mod tests {
     fn a_thread_that_left_its_group_fails_closed() {
         // The thread's directory is read again at the end: a group that is not the one found
         // first is a changed caller.
-        let own = Target::open(std::process::id()).expect("opens");
+        let own = Target::open(std::process::id(), &direct()).expect("opens");
         let dir = fs::open(
             "/proc/self",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
