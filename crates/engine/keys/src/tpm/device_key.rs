@@ -449,49 +449,10 @@ mod tests {
             Err(KeysError::Format(FormatError::Binding))
         );
         // A key beside -1, -2 and -3 that no AAD covers.
-        let extra = with_protector_entry(&file, 7);
+        let extra = crate::frame::with_protector_entry(&file, 7);
         assert_eq!(
             parse_tpm_protector(&extra).map(|_| ()),
             Err(KeysError::Format(FormatError::Schema))
         );
-    }
-
-    /// `file` with `key: h'aa'` added to its first protector's map.
-    fn with_protector_entry(file: &[u8], key: i32) -> Vec<u8> {
-        use crypthix_types::cbor::Document;
-        let body = crate::frame::unframe(file, FileType::DeviceKey).expect("a key file");
-        let document = Document::parse(body, &Limits::FORMAT_0).expect("document");
-        let map = document.root().map().expect("map");
-        let mut encoder = Encoder::new();
-        encoder
-            .map(|out| {
-                for (existing, value) in map.iter() {
-                    if existing == -3 {
-                        out.entry(-3, |e| {
-                            e.array(|list| {
-                                for protector in value.array().expect("array") {
-                                    let protector = protector.expect("item").map().expect("map");
-                                    list.map(|inner| {
-                                        for (k, v) in protector.iter() {
-                                            inner.raw_entry(k, v.raw());
-                                        }
-                                        inner.entry(key, |e| {
-                                            e.bytes(&[0xaa]);
-                                            Ok(())
-                                        })
-                                    })?;
-                                }
-                                Ok(())
-                            })
-                        })?;
-                    } else {
-                        out.raw_entry(existing, value.raw());
-                    }
-                }
-                Ok(())
-            })
-            .expect("encodes");
-        let body = encoder.finish(&Limits::FORMAT_0).expect("body");
-        frame(FileType::DeviceKey, &body).expect("frames")
     }
 }

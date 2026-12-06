@@ -216,6 +216,12 @@ mod tests {
             open_device_key_file(&extra, &root, &vault()).map(|_| ()),
             Err(KeysError::Format(FormatError::Schema))
         );
+        let in_protector = crate::frame::with_protector_entry(&file, 7);
+        assert_eq!(
+            open_device_key_file(&in_protector, &root, &vault()).map(|_| ()),
+            Err(KeysError::Format(FormatError::Schema)),
+            "a key in a protector's map that no AAD covers"
+        );
         let kem = crate::frame::with_extra_entry(&file, FileType::DeviceKey, 1);
         assert!(
             open_device_key_file(&kem, &root, &vault()).is_ok(),

@@ -34,6 +34,9 @@ pub enum TpmError {
     /// in 2^32): a slot is made again with a new ID, and a device cannot be sealed under that
     /// device ID.
     SignerInvalid,
+    /// A slot with no PIN was asked for without the user's consent: at t = 1 the TPM alone would
+    /// be the whole root (FS-97).
+    SingleFactor,
     /// No TPM could be reached.
     Unavailable,
     /// A TPM response code that none of the above names.
@@ -52,6 +55,7 @@ impl fmt::Display for TpmError {
             TpmError::PinTooShort => "the PIN is too short",
             TpmError::RecoveryMismatch => "the recovery text is not this vault's",
             TpmError::SignerInvalid => "the policy signer derived for this ID is not a valid key",
+            TpmError::SingleFactor => "a TPM slot with no PIN needs the user's consent",
             TpmError::Unavailable => "no TPM could be reached",
             TpmError::Device(_) => "the TPM returned an error",
         })

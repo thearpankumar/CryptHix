@@ -830,7 +830,9 @@ fn a_root_rotation_makes_a_new_log_key() {
 #[test]
 fn a_tpm_slot_in_the_store_touches_no_other_way_in() {
     use crate::tpm::fake::FakeTpm;
-    use crate::tpm::{PcrSelection, RecoveryProof, TpmSlotParams, seal_tpm_slot};
+    use crate::tpm::{
+        PcrSelection, RecoveryProof, SingleFactorConsent, TpmSlotParams, seal_tpm_slot,
+    };
 
     let backend = MemoryBackend::new();
     let (vault, pass) = made(&backend);
@@ -856,6 +858,7 @@ fn a_tpm_slot_in_the_store_touches_no_other_way_in() {
                 pcrs: &pcrs,
                 pin: None,
                 proof: &proof,
+                consent: Some(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault()),
             },
         )
         .expect("enrols");

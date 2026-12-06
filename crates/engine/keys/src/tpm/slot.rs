@@ -64,6 +64,24 @@ pub struct TpmSlotParams<'a> {
     pub pin: Option<&'a Pin>,
     /// Proof that the recovery text is in the user's hands (M-16).
     pub proof: &'a RecoveryProof,
+    /// The user's consent to a slot with no PIN, which at t = 1 is the whole root (FS-97).
+    /// Without it a slot with no PIN is refused; with a PIN it is not needed.
+    pub consent: Option<SingleFactorConsent>,
+}
+
+/// The user's explicit consent that a TPM slot with no PIN opens the whole vault to anyone who
+/// can run the TPM in an approved boot state: at t = 1 every share is the root secret (FS-42), so
+/// without a PIN the TPM is the only factor of that slot (security finding, R-4, T-28). Only a
+/// caller that has shown the user that and been told yes makes one; there is no `Default`.
+#[derive(Clone, Copy, Debug)]
+pub struct SingleFactorConsent(());
+
+impl SingleFactorConsent {
+    /// Records that the user was told the TPM alone opens the vault and agreed.
+    #[must_use]
+    pub fn user_agreed_the_tpm_alone_opens_the_vault() -> Self {
+        Self(())
+    }
 }
 
 /// `slot_kind` is part of the AAD, with every clear field (FS-40).
@@ -182,7 +200,8 @@ fn wrap_of(bytes: Vec<u8>) -> Result<[u8; 106], TpmError> {
 ///
 /// # Errors
 ///
-/// [`TpmError`]: the TPM's, and [`TpmError::RecoveryMismatch`] if the proof is for another vault.
+/// [`TpmError`]: the TPM's, [`TpmError::RecoveryMismatch`] if the proof is for another vault or
+/// another secret, and [`TpmError::SingleFactor`] for a slot with no PIN and no consent.
 pub fn seal_tpm_slot(
     tpm: &mut impl TpmDevice,
     params: &TpmSlotParams<'_>,
@@ -190,6 +209,10 @@ pub fn seal_tpm_slot(
     // M-16: the recovery text must have been shown back, for this vault.
     if params.proof.vault_id() != params.vault_id {
         return Err(TpmError::RecoveryMismatch);
+    }
+    // At t = 1 the share is the root: without a PIN the TPM alone is the whole vault (FS-97).
+    if params.pin.is_none() && params.consent.is_none() {
+        return Err(TpmError::SingleFactor);
     }
     // ... and for the secret that is sealed, not another one of the same vault.
     params
@@ -370,6 +393,7 @@ mod tests {
                 pcrs: &pcrs,
                 pin,
                 proof: &proof,
+                consent: Some(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault()),
             },
         )
         .expect("enrols")
@@ -682,6 +706,7 @@ mod tests {
                 pcrs: &pcrs,
                 pin: None,
                 proof: &proof,
+                consent: Some(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault()),
             },
         );
         assert_eq!(elsewhere.map(|_| ()), Err(TpmError::RecoveryMismatch));
@@ -715,9 +740,50 @@ mod tests {
                 pcrs: &pcrs,
                 pin: None,
                 proof: &proof_of_another,
+                consent: Some(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault()),
             },
         );
         assert_eq!(wrong_secret.map(|_| ()), Err(TpmError::RecoveryMismatch));
+    }
+
+    #[test]
+    fn a_slot_with_no_pin_is_the_whole_root_and_needs_the_users_consent() {
+        let world = world();
+        let proof =
+            RecoveryProof::confirm(&world.text, &world.vault, &world.secret).expect("proof");
+        let pcrs = PcrSelection::new(&[4, 7]).expect("pcrs");
+        let seal = |tpm: &mut FakeTpm, pin: Option<&Pin>, consent: bool| {
+            seal_tpm_slot(
+                tpm,
+                &TpmSlotParams {
+                    vault_id: &world.vault,
+                    share_set_id: world.set,
+                    share_set_version: ShareSetVersion::try_new(1).expect("version"),
+                    x: NonZeroU8::new(3).expect("x"),
+                    share_count: 3,
+                    secret: &world.secret,
+                    root_key: &world.root_key,
+                    pcrs: &pcrs,
+                    pin,
+                    proof: &proof,
+                    consent: consent
+                        .then(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault),
+                },
+            )
+        };
+        let mut tpm = FakeTpm::new();
+        assert_eq!(
+            seal(&mut tpm, None, false).map(|_| ()),
+            Err(TpmError::SingleFactor),
+            "no PIN and no consent"
+        );
+        assert!(tpm.bus.is_empty(), "refused before the TPM is asked");
+        assert!(seal(&mut tpm, None, true).is_ok(), "no PIN, with consent");
+        let pin = pin(&world, "271828");
+        assert!(
+            seal(&mut tpm, Some(&pin), false).is_ok(),
+            "a PIN needs none"
+        );
     }
 
     #[test]

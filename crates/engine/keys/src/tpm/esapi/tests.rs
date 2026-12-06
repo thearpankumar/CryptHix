@@ -24,9 +24,9 @@ use tss_esapi::tcti_ldr::NetworkTPMConfig;
 
 use super::*;
 use crate::tpm::{
-    Pin, RecoveryProof, TpmSlotParams, authorized_policy_digest, open_device_key_file_tpm,
-    open_tpm_slot, parse_tpm_slot, pcr_policy_digest, reseal_device_key_file_tpm, reseal_tpm_slot,
-    seal_device_key_file_tpm, seal_tpm_slot,
+    Pin, RecoveryProof, SingleFactorConsent, TpmSlotParams, authorized_policy_digest,
+    open_device_key_file_tpm, open_tpm_slot, parse_tpm_slot, pcr_policy_digest,
+    reseal_device_key_file_tpm, reseal_tpm_slot, seal_device_key_file_tpm, seal_tpm_slot,
 };
 
 /// swtpm and the folder of its state, removed on drop.
@@ -164,6 +164,7 @@ fn enrol(world: &World, tpm: &mut EsapiTpm, pin: Option<&Pin>) -> Vec<u8> {
             pcrs: &pcrs,
             pin,
             proof: &proof,
+            consent: Some(SingleFactorConsent::user_agreed_the_tpm_alone_opens_the_vault()),
         },
     )
     .expect("enrols")
