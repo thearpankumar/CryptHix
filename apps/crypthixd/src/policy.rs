@@ -995,6 +995,18 @@ mod tests {
     fn writes_that_look_encrypted_and_overwrite_formats_raise_an_alert_without_changing_a_verdict()
     {
         let (decision, prompts) = with_prompts();
+        // Another user's caller adds nothing, asked first so that nothing else has scored.
+        let other = Caller {
+            uid: me().uid.wrapping_add(1),
+            ..me()
+        };
+        let programs = prompts.guard_status().programs;
+        let summaries = trap_ops(&prompts).len();
+        for _ in 0..8 {
+            decision.observe_content(&other, b"docs/b.txt", 4096, 4096, true);
+        }
+        assert_eq!(prompts.guard_status().programs, programs);
+        assert_eq!(trap_ops(&prompts).len(), summaries);
         let before = decision.decide(&me(), b"docs/a.txt", Operation::Write);
         for _ in 0..4 {
             decision.observe_content(&me(), b"docs/a.txt", 4096, 4096, true);
@@ -1012,18 +1024,6 @@ mod tests {
             before,
             "the verdict is the policy's alone"
         );
-        // A caller that is gone or another user adds nothing.
-        let other = Caller {
-            uid: me().uid.wrapping_add(1),
-            ..me()
-        };
-        let programs = prompts.guard_status().programs;
-        let summaries = trap_ops(&prompts).len();
-        for _ in 0..8 {
-            decision.observe_content(&other, b"docs/b.txt", 4096, 4096, true);
-        }
-        assert_eq!(prompts.guard_status().programs, programs);
-        assert_eq!(trap_ops(&prompts).len(), summaries);
     }
 
     #[test]
