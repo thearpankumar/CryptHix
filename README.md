@@ -128,7 +128,7 @@ Built-in patterns make `.env*`, `.ssh/**`, key files, cloud credentials and pack
 | Core use cases | AI coding agent guard, secrets never on disk in plaintext | MVP (0.1) |
 | Engine | Chunking, compression, padding, authenticated encryption, signed manifests, automatic KEK rotation | MVP (0.1) |
 | Immune system | Canaries, behaviour detection, response playbook, incident workflow, ransomware rollback | Beta (0.5) |
-| Hardening | `memfd_secret` key memory, Landlock and seccomp sandbox, BPF-LSM injection blocking, TPM sealing | MVP to beta |
+| Hardening | `memfd_secret` key memory, Landlock and seccomp sandbox, BPF-LSM injection blocking (the guard is built; the shipped unit does not turn it on), TPM sealing | MVP to beta |
 | Durability | Erasure coding, self-repair, immutable cloud copies, anti-rollback, restore drills | 1.0 |
 | Sync | Encrypted git remote, multi-device vault, t-of-n emergency access, disaster recovery | 1.0 |
 | Teams and platforms | Team folders with revocation, RabbitMQ event bus, Windows, macOS, KMS plugins, S3 gateway | After 1.0 |
