@@ -372,6 +372,12 @@ impl Run<'_> {
             return false;
         };
         set_summary(self.summary, Some(summed));
+        if let Ok(rolled) = &done {
+            self.duty.notice(&crate::notify::Event::Rollback {
+                incident: None,
+                files: rolled.plan.paths.len() as u64,
+            });
+        }
         let _ = self.reply.send(done.map_or_else(
             |error| from_vault_error(&error),
             |done| {

@@ -43,8 +43,12 @@ pub mod mountproc;
 #[cfg(all(target_os = "linux", feature = "webhooks"))]
 /// The process that sends notices (M4).
 pub mod notifier;
-#[cfg(all(target_os = "linux", feature = "webhooks"))]
 /// The key holder's side of the notices (M4).
+#[cfg(all(target_os = "linux", feature = "webhooks"))]
+pub mod notify;
+/// The same, in a build without a notifier: it does nothing.
+#[cfg(all(target_os = "linux", not(feature = "webhooks")))]
+#[path = "notify_off.rs"]
 pub mod notify;
 #[cfg(target_os = "linux")]
 pub mod notify_event;

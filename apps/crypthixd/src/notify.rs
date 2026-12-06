@@ -22,8 +22,13 @@ use crypthix_log::{
     OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE,
 };
 
+use crate::holder::with_vault;
 use crate::notifier::{read_message, write_message};
 pub use crate::notify_event::Event;
+use crypthix_bus::queue_key;
+use crypthix_bus::webhooks::key::webhook_key;
+use crypthix_fs::vault_backend::SharedVault;
+use crypthix_types::id::DeviceId;
 
 /// A notice of at most this severity waits in the urgent lane (a freeze, an emergency, an
 /// incident, a rollback, the loss of the guard).
@@ -229,7 +234,9 @@ struct State {
     lists: HashMap<u32, ToNotifier>,
     asks: Vec<Sender<Vec<UserStatus>>>,
     /// Users whose vault is open and has destinations, with the vault: only they get notices.
-    served: HashMap<u32, [u8; 16]>,
+    served: HashMap<u32, ([u8; 16], u64)>,
+    /// The last token given: a lock of an older unlock must not close a newer one.
+    tokens: u64,
     /// What each user's drops were when the log was last told.
     told: HashMap<u32, (u64, u64)>,
 }
@@ -240,7 +247,7 @@ const MAX_ASKS: usize = 8;
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 /// How long a status call waits for the answer.
 #[cfg(not(test))]
-const STATUS_WAIT: Duration = Duration::from_secs(3);
+const STATUS_WAIT: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const STATUS_WAIT: Duration = Duration::from_millis(200);
 
@@ -302,17 +309,55 @@ impl Notify {
         self.state().attached
     }
 
+    /// The key holder's call at an unlock: reads the destinations in the vault's `config` folder
+    /// and hands the notifier each destination's keys, made from the vault's root key, which
+    /// never leaves the closure. A list that cannot be read gives no destination and is told on
+    /// standard error. Returns the token for [`Notify::vault_closed`].
+    pub fn opened(&self, uid: u32, vault: &SharedVault, path: &Path) -> u64 {
+        if !self.attached() {
+            return 0;
+        }
+        let list = load_list(&path.join("config")).unwrap_or_else(|why| {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "crypthixd: the notice destinations of user {uid} were not read ({why:?}); none are used"
+            );
+            Vec::new()
+        });
+        let Some(Ok(id)) = with_vault(vault, |v| {
+            v.with_root_key(|_, vault_id| *vault_id.as_bytes())
+        }) else {
+            return 0;
+        };
+        let mut derive = |dest: &[u8; 16]| {
+            with_vault(vault, |v| {
+                v.with_root_key(|root, vault_id| {
+                    Some((
+                        webhook_key(root, vault_id, dest).ok()?,
+                        queue_key(root, vault_id, &DeviceId::try_from_bytes(*dest).ok()?).ok()?,
+                    ))
+                })
+                .ok()
+                .flatten()
+            })
+            .flatten()
+        };
+        self.vault_opened(uid, id, &list, &mut derive)
+    }
+
     /// `uid`'s vault is open: gives the notifier its destinations, each with the keys `derive`
-    /// makes for it. A destination `derive` cannot make keys for is left out.
+    /// makes for it. A destination `derive` cannot make keys for is left out. Returns the token
+    /// of this unlock, 0 when there is no notifier.
     pub fn vault_opened(
         &self,
         uid: u32,
         vault: [u8; 16],
         list: &[DestinationSpec],
         derive: &mut Derive<'_>,
-    ) {
+    ) -> u64 {
         if !self.attached() {
-            return;
+            return 0;
         }
         let handouts: Vec<Handout> = list
             .iter()
@@ -326,10 +371,12 @@ impl Notify {
             })
             .collect();
         let mut state = self.state();
+        state.tokens += 1;
+        let token = state.tokens;
         if handouts.is_empty() {
             state.served.remove(&uid);
         } else {
-            state.served.insert(uid, vault);
+            state.served.insert(uid, (vault, token));
         }
         state.lists.insert(
             uid,
@@ -340,12 +387,18 @@ impl Notify {
             },
         );
         self.inner.wake.notify_one();
+        token
     }
 
-    /// `uid`'s vault is closed: the notifier forgets its keys.
-    pub fn vault_closed(&self, uid: u32) {
+    /// The unlock that `token` was given for is over: the notifier forgets its keys, unless a
+    /// newer unlock of the user has already replaced them.
+    pub fn vault_closed(&self, uid: u32, token: u64) {
         let mut state = self.state();
-        if let Some(vault) = state.served.remove(&uid) {
+        let current = state.served.get(&uid).copied();
+        if let Some((vault, held)) = current
+            && held == token
+        {
+            state.served.remove(&uid);
             state.lists.insert(
                 uid,
                 ToNotifier::Destinations {
@@ -428,10 +481,8 @@ impl Notify {
             c.corrupt,
             c.waiting
         );
-        vec![
-            ("notify".to_owned(), Field::Str(text)),
-            ("notify_dropped".to_owned(), Field::Int(c.dropped())),
-        ]
+        // One field, since an answer holds at most 32 and the daemon's own status is near it.
+        vec![("notify".to_owned(), Field::Str(text))]
     }
 
     /// Adds to `backlog` one summary of operation 27 for the notices dropped since the last one,
@@ -792,7 +843,7 @@ mod tests {
         let (stream, seen) = fake(done);
         let notify = Notify::new();
         assert!(notify.attach(stream));
-        notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
+        let token = notify.vault_opened(1000, [9; 16], &specs(1), &mut keys);
         assert!(matches!(next(&seen), ToNotifier::Destinations { .. }));
         notify.event(1000, &Event::KekRotation, 7);
         let ToNotifier::Notice { uid, only, notice } = next(&seen) else {
@@ -800,7 +851,7 @@ mod tests {
         };
         assert_eq!((uid, only), (1000, None));
         assert_eq!((notice.kind, notice.time), (NoticeKind::KekRotation, 7));
-        notify.vault_closed(1000);
+        notify.vault_closed(1000, token);
         let ToNotifier::Destinations { uid, list, .. } = next(&seen) else {
             panic!("a lock");
         };
@@ -877,7 +928,6 @@ mod tests {
                 "2 destinations, 10 queued, 6 delivered, 2 retries, 6 dropped (full 4, tries 2, unreadable 0, waiting 0)"
             )
         );
-        assert!(fields.contains(&("notify_dropped".to_owned(), Field::Int(6))));
         // The other user's counters are not this user's.
         assert_eq!(notify.status_fields(2000).len(), 0);
     }

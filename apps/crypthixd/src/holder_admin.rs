@@ -350,6 +350,7 @@ pub fn flush_denials(
     vault: &SharedVault,
     now: u64,
     backlog: &mut Vec<Vec<u8>>,
+    told: &mut dyn FnMut(&DenySummary),
 ) -> bool {
     if let Ok(AdminReply::Summaries(list)) = link.call(&AdminAsk::Summaries { uid }) {
         // The decider is a process that may be confused or taken over (M-56): only bytes that
@@ -359,6 +360,9 @@ pub fn flush_denials(
             .iter()
             .filter_map(|bytes| DenySummary::decode(bytes).ok())
             .collect();
+        // shortcut: a response is told when the decider counts it, before the key holder has
+        // applied it (a rotation can still fail); upgrade when notices must follow the log only.
+        summaries.iter().for_each(&mut *told);
         let (responses, plain): (Vec<_>, Vec<_>) = summaries
             .into_iter()
             .partition(|s| (OP_RESPONSE_THROTTLE..=OP_RESPONSE_REVOKE).contains(&s.operation));
@@ -403,13 +407,19 @@ pub fn flush_denials(
 /// one program, that no open incident covers. Only the signed log decides, so nothing the
 /// decider or a caller says can open one, and opening one takes nothing from the response
 /// budget. A vault that keeps no snapshots, or a failure, opens nothing and says nothing: the
-/// next flush looks again. Returns whether an incident was opened.
-pub fn open_incidents(vault: &SharedVault, now: u64) -> bool {
+/// next flush looks again. Returns the numbers of the incidents opened.
+pub fn open_incidents_numbered(vault: &SharedVault, now: u64) -> Vec<u64> {
     vault
         .lock()
         .ok()
         .and_then(|mut guard| guard.as_mut().map(|v| v.incident_open_due(now)))
-        .is_some_and(|result| result.is_ok_and(|opened| !opened.is_empty()))
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// [`open_incidents_numbered`], told as whether one was opened.
+pub fn open_incidents(vault: &SharedVault, now: u64) -> bool {
+    !open_incidents_numbered(vault, now).is_empty()
 }
 
 /// Withdraws the approvals of the program an emergency named, through the policy path: the log
@@ -1570,7 +1580,14 @@ mod tests {
         });
         let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
         let mut backlog = Vec::new();
-        assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            5,
+            &mut backlog,
+            &mut |_| {}
+        ));
         decider.join().expect("decider");
         assert_eq!(backlog, vec![summary(1)], "only the summary, as encoded");
     }
@@ -1692,16 +1709,44 @@ mod tests {
         // A vault that was given up takes no entry.
         let vault: SharedVault = std::sync::Arc::new(Mutex::new(None));
         let mut backlog = Vec::new();
-        assert!(!flush_denials(&link, 1, &vault, 5, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            5,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), 100, "kept, not lost");
-        assert!(!flush_denials(&link, 1, &vault, 6, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            6,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), 200);
-        assert!(!flush_denials(&link, 1, &vault, 7, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            7,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), 200, "nothing new and nothing lost");
         decider.join().expect("decider");
         backlog.resize(MAX_BACKLOG + 50, summary(9));
         link.attach(UnixStream::pair().expect("pair").0);
-        assert!(!flush_denials(&link, 1, &vault, 8, &mut backlog));
+        assert!(!flush_denials(
+            &link,
+            1,
+            &vault,
+            8,
+            &mut backlog,
+            &mut |_| {}
+        ));
         assert_eq!(backlog.len(), MAX_BACKLOG, "bounded to the newest");
     }
 
@@ -1867,7 +1912,7 @@ mod tests {
             asked
         });
         let mut backlog = Vec::new();
-        let changed = flush_denials(&link, 1, vault, 5, &mut backlog);
+        let changed = flush_denials(&link, 1, vault, 5, &mut backlog, &mut |_| {});
         drop(link);
         (decider.join().expect("decider"), backlog, changed)
     }

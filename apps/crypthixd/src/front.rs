@@ -65,6 +65,8 @@ pub struct Config {
     pub require: crate::sandbox::Require,
     /// The TCTI of the TPM the key holder opens (`--tpm-device`), if the operator gives one (O3).
     pub tpm_device: Option<String>,
+    /// A CA file the notifier trusts: set only by a build with the `test-tls` feature.
+    pub test_ca: Option<PathBuf>,
 }
 
 /// Who holds the connection slots: one pool for all connections and a share of it for each user.
@@ -260,10 +262,12 @@ fn start_child(
     require: crate::sandbox::Require,
     peers: &[u32],
     tpm_device: Option<&str>,
+    test_ca: Option<&Path>,
 ) -> Result<Started, String> {
     let name = match role {
         "key-holder" => "the key holder",
         "decider" => "the decider",
+        "notifier" => "the notifier",
         _ => "the mount process",
     };
     let (mine, theirs) = UnixStream::pair().map_err(|e| format!("socket pair: {}", e.kind()))?;
@@ -283,6 +287,9 @@ fn start_child(
     // Only the key holder holds keys and opens the chip; no other process is given the name.
     if let (Some(name), "key-holder") = (tpm_device, role) {
         command.arg("--tpm-device").arg(name);
+    }
+    if let (Some(ca), "notifier") = (test_ca, role) {
+        command.arg("--test-ca").arg(ca);
     }
     let mut child = command
         .env_clear()
@@ -690,8 +697,9 @@ fn start_admin(decider_channel: &UnixStream) -> Result<UnixStream, String> {
     Ok(holder_end)
 }
 
-/// Any process lost stops the daemon: a mount cannot be served without all three.
-fn start_watchers(front: &Arc<Front>, processes: [(&'static str, Child); 3]) -> Result<(), String> {
+/// Any process lost stops the daemon: a mount cannot be served without its processes, and a
+/// notifier that is gone would silence every notice without a word (M-31), so it is no exception.
+fn start_watchers(front: &Arc<Front>, processes: Vec<(&'static str, Child)>) -> Result<(), String> {
     for (name, mut process) in processes {
         let watcher = Arc::clone(front);
         std::thread::Builder::new()
@@ -725,7 +733,7 @@ fn front_sandbox(config: &Config) -> Result<Posture, String> {
 
 /// The lines of `status` for the sandboxes and for the executables, the helper's last.
 fn status_entries(
-    postures: [(&'static str, Posture); 4],
+    postures: Vec<(&'static str, Posture)>,
     helper: crate::binary::Finding,
 ) -> (Vec<Entry>, Vec<Entry>) {
     let (mut sandboxes, mut binaries) = (Vec::new(), Vec::new());
@@ -777,12 +785,15 @@ fn accept_loop(front: &Arc<Front>, listener: &UnixListener) {
     }
 }
 
-/// Starts the decider, the mount process and the key holder, in that order, and passes each the
-/// channels it has to the others. Returns the key holder, with the front's channel to it, and
-/// the decider and the mount process; on an error the ones started are stopped.
-fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), String> {
-    let require = config.require;
-    let mut decider = start_child("decider", &config.store_root, require, &[], None)?;
+/// A process the front watches: its status name, the process and how it is bound.
+type Watched = (&'static str, Child, Posture);
+
+/// Starts the decider, the mount process, the notifier and the key holder, in that order, and
+/// passes each the channels it has to the others. Returns the key holder, with the front's
+/// channel to it, and the other processes; on an error the ones started are stopped.
+fn start_children(config: &Config) -> Result<(Started, Vec<Watched>), String> {
+    let (root, require) = (&config.store_root, config.require);
+    let mut decider = start_child("decider", root, require, &[], None, None)?;
     if let Err(reason) = crypthix_hardening::process::drop_all_capabilities() {
         stop_all(&mut [&mut decider.child]);
         return Err(reason);
@@ -794,7 +805,7 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
             return Err(reason);
         }
     };
-    let mut mounter = match start_child("mount-server", &config.store_root, require, &[], None) {
+    let mut mounter = match start_child("mount-server", root, require, &[], None, None) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child]);
@@ -811,19 +822,29 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
         return Err(format!("passing on the decider: {}", e.kind()));
     }
     drop(decider.channel);
-    // The key holder is told which processes are the daemon's: the front (this one), the decider
-    // and the mount process, which the decider checks against the helper's records (M-20).
-    let peers = [std::process::id(), decider.child.id(), mounter.child.id()];
-    let tpm = config.tpm_device.as_deref();
-    let mut holder = match start_child("key-holder", &config.store_root, require, &peers, tpm) {
+    #[cfg(feature = "webhooks")]
+    let mut notifier = match start_notifier(config) {
         Ok(started) => started,
         Err(reason) => {
             stop_all(&mut [&mut decider.child, &mut mounter.child]);
             return Err(reason);
         }
     };
-    // The key holder's channels to the mount process and to the decider; the front keeps no end
-    // of either.
+    // The key holder is told which processes are the daemon's: the front (this one), the decider
+    // and the mount process, which the decider checks against the helper's records (M-20).
+    let peers = [std::process::id(), decider.child.id(), mounter.child.id()];
+    let tpm = config.tpm_device.as_deref();
+    let mut holder = match start_child("key-holder", root, require, &peers, tpm, None) {
+        Ok(started) => started,
+        Err(reason) => {
+            stop_all(&mut [&mut decider.child, &mut mounter.child]);
+            #[cfg(feature = "webhooks")]
+            stop_all(&mut [&mut notifier.child]);
+            return Err(reason);
+        }
+    };
+    // The key holder's channels to the mount process, to the decider and to the notifier; the
+    // front keeps no end of any of them.
     let passed = send_frame(&holder.channel, MOUNT_MARKER, &[mounter.channel.as_fd()])
         .map_err(|e| format!("passing on the mount process: {}", e.kind()))
         .and_then(|()| {
@@ -834,19 +855,55 @@ fn start_children(config: &Config) -> Result<(Started, [(Child, Posture); 2]), S
             )
             .map_err(|e| format!("passing on the admin channel: {}", e.kind()))
         });
+    #[cfg(feature = "webhooks")]
+    let passed = passed.and_then(|()| {
+        send_frame(
+            &holder.channel,
+            crate::holder::NOTIFY_MARKER,
+            &[notifier.channel.as_fd()],
+        )
+        .map_err(|e| format!("passing on the notifier: {}", e.kind()))
+    });
     if let Err(reason) = passed {
         stop_all(&mut [&mut decider.child, &mut mounter.child, &mut holder.child]);
+        #[cfg(feature = "webhooks")]
+        stop_all(&mut [&mut notifier.child]);
         return Err(reason);
     }
     drop(mounter.channel);
     drop(admin_holder);
-    Ok((
-        holder,
-        [
-            (decider.child, decider.posture),
-            (mounter.child, mounter.posture),
-        ],
-    ))
+    #[cfg_attr(not(feature = "webhooks"), expect(unused_mut))]
+    let mut others = vec![
+        ("decider", decider.child, decider.posture),
+        ("mount_process", mounter.child, mounter.posture),
+    ];
+    #[cfg(feature = "webhooks")]
+    {
+        drop(notifier.channel);
+        others.push(("notifier", notifier.child, notifier.posture));
+    }
+    Ok((holder, others))
+}
+
+/// Starts the notifier, with the folder of its queues made first: the one part of the store it
+/// reaches (M-164).
+#[cfg(feature = "webhooks")]
+fn start_notifier(config: &Config) -> Result<Started, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let outbox = crate::sandbox::outbox_dir(&config.store_root);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&outbox)
+        .map_err(|e| format!("the notifier's folder: {}", e.kind()))?;
+    start_child(
+        "notifier",
+        &config.store_root,
+        config.require,
+        &[],
+        None,
+        config.test_ca.as_deref(),
+    )
 }
 
 /// Runs the daemon until the key holder, the mount process or the decider is lost.
@@ -867,20 +924,25 @@ pub fn run(config: &Config) -> Result<(), String> {
     // (capabilities are per thread), so the mount process, which parses the kernel's protocol,
     // and the key holder are started without it.
     let require = config.require;
-    let (mut holder, [mut decider, mut mounter]) = start_children(config)?;
+    let (mut holder, mut others) = start_children(config)?;
+    let stop = |holder: &mut Started, others: &mut Vec<Watched>| {
+        let mut all: Vec<&mut Child> = others.iter_mut().map(|(_, child, _)| child).collect();
+        all.push(&mut holder.child);
+        stop_all(&mut all);
+    };
     // The helper's executable is read here, before the front's own sandbox, whose rules do not
     // reach it (a read of a file outside them is refused, which is not "not installed").
     let helper = match crate::binary::helper(&config.helper_exe, require.binary) {
         Ok(found) => found,
         Err(reason) => {
-            stop_all(&mut [&mut decider.0, &mut mounter.0, &mut holder.child]);
+            stop(&mut holder, &mut others);
             return Err(reason);
         }
     };
     let listener = match bind(&config.socket, daemon_uid) {
         Ok(listener) => listener,
         Err(reason) => {
-            stop_all(&mut [&mut decider.0, &mut mounter.0, &mut holder.child]);
+            stop(&mut holder, &mut others);
             return Err(reason);
         }
     };
@@ -891,20 +953,25 @@ pub fn run(config: &Config) -> Result<(), String> {
     let front_posture = match front_sandbox(config) {
         Ok(posture) => posture,
         Err(reason) => {
-            stop_all(&mut [&mut decider.0, &mut mounter.0, &mut holder.child]);
+            stop(&mut holder, &mut others);
             let _ = std::fs::remove_file(&config.socket);
             return Err(reason);
         }
     };
-    let (sandboxes, binaries) = status_entries(
-        [
-            ("front", front_posture),
-            ("key_holder", holder.posture),
-            ("mount_process", mounter.1),
-            ("decider", decider.1),
-        ],
-        helper,
-    );
+    let mut postures = vec![("front", front_posture), ("key_holder", holder.posture)];
+    let mut watched = vec![("holder-watch", holder.child)];
+    for (name, child, posture) in others {
+        postures.push((name, posture));
+        watched.push((
+            match name {
+                "mount_process" => "mount-watch",
+                "decider" => "decider-watch",
+                _ => "notifier-watch",
+            },
+            child,
+        ));
+    }
+    let (sandboxes, binaries) = status_entries(postures, helper);
     let front = Arc::new(Front {
         root,
         socket: config.socket.clone(),
@@ -913,14 +980,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         sandboxes,
         binaries,
     });
-    start_watchers(
-        &front,
-        [
-            ("holder-watch", holder.child),
-            ("mount-watch", mounter.0),
-            ("decider-watch", decider.0),
-        ],
-    )?;
+    start_watchers(&front, watched)?;
     accept_loop(&front, &listener);
     Ok(())
 }

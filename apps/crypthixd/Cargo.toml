@@ -12,6 +12,13 @@ publish.workspace = true
 # The real chip behind the TPM slot, through libtss2 (O3): `--tpm-device` then names the TCTI to
 # open. Off by default: a build without it answers every TPM request that the build has no TPM.
 tpm-device = ["crypthix-keys/tpm-device"]
+# Outbound notices of alerts and reports: the notifier process, the one with the network (M4).
+default = ["webhooks"]
+webhooks = ["dep:crypthix-bus", "crypthix-bus/webhooks"]
+# Test only: the notifier trusts the CA in a file named on its command line and may dial
+# loopback, so the end-to-end tests can use a TLS server of their own. `check-features` refuses it
+# in a release build.
+test-tls = ["webhooks"]
 
 [dependencies]
 crypthix-types.workspace = true
@@ -34,15 +41,6 @@ crypthix-store.workspace = true
 crypthix-keys = { workspace = true, features = ["test-support"] }
 crypthix-policy = { workspace = true, features = ["test-support"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process", "pipe"] }
-
-[features]
-# Outbound notices of alerts and reports: the notifier process, the one with the network (M4).
-default = ["webhooks"]
-webhooks = ["dep:crypthix-bus", "crypthix-bus/webhooks"]
-# Test only: the notifier trusts the CA in a file named on its command line and may dial
-# loopback, so the end-to-end tests can use a TLS server of their own. `check-features` refuses it
-# in a release build.
-test-tls = ["webhooks", "crypthix-crypto/test-tls"]
 
 [lints]
 workspace = true

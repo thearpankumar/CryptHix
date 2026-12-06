@@ -12,17 +12,24 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
+use crypthix_api::fds::send_frame;
+use crypthix_api::internal::HolderReply;
+use crypthix_api::request::ErrorCode;
 use crypthix_bus::webhooks::body::hex;
 use crypthix_bus::webhooks::notice::{Notice, RawEvent};
 use crypthix_bus::webhooks::outbox::{Outbox, RetryPolicy, Route};
 use crypthix_bus::webhooks::sender::{Destination, DestinationConfig, Sender, TickReport};
 use crypthix_bus::webhooks::target::{AddrPolicy, parse_https_url};
-use crypthix_bus::webhooks::transport::{Limits, TlsTrust};
-use crypthix_bus::webhooks::wire::{FromNotifier, Handout, MAX_MESSAGE, ToNotifier, UserStatus};
-use crypthix_bus::{EmbeddedQueue, QueueIdentity, QueueLimits, RealQueueFs, SystemClock};
+use crypthix_bus::webhooks::transport::{Limits, Timeouts, TlsTrust};
+use crypthix_bus::webhooks::wire::{
+    FromNotifier, Handout, MAX_MESSAGE, ToNotifier, UserStatus, decode_to_notifier,
+    encode_from_notifier,
+};
+use crypthix_bus::{Clock, EmbeddedQueue, QueueIdentity, QueueLimits, RealQueueFs, SystemClock};
 use crypthix_crypto::secure_mem::SecretBuf;
 use crypthix_types::id::{Epoch, SenderId, VaultId};
 
@@ -192,6 +199,107 @@ fn raw_of(notice: &Notice) -> RawEvent {
     raw.programs.clone_from(&notice.programs);
     raw.incident = notice.incident;
     raw
+}
+
+/// The roots the notifier trusts: the web's, and in a test build the CA in `test_ca`.
+fn trust_for(test_ca: Option<&Path>) -> Result<TlsTrust, String> {
+    #[cfg(feature = "test-tls")]
+    if let Some(path) = test_ca {
+        let der = fs::read(path).map_err(|e| format!("the test CA: {}", e.kind()))?;
+        return TlsTrust::with_roots(&[der])
+            .map_err(|_| "the test CA is not a certificate".to_owned());
+    }
+    match test_ca {
+        None => Ok(TlsTrust::web_pki()),
+        Some(_) => Err("a test CA is given to a build that has no test feature".to_owned()),
+    }
+}
+
+/// How often due notices are tried again with no message to wake the sender.
+const TICK_EVERY: Duration = Duration::from_secs(1);
+
+/// The notifier's main. Its channel to the key holder is its standard input; it returns when
+/// that closes.
+///
+/// The order is the property (M-75): no capability and no dump, protected memory for the keys it
+/// is handed, the roots it trusts (the one file it reads), then the sandbox, and only then the
+/// first message or thread.
+///
+/// # Errors
+///
+/// The reason it could not start, also sent on the channel.
+pub fn run(
+    store_root: &Path,
+    require: crate::sandbox::Require,
+    test_ca: Option<&Path>,
+) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    let control = UnixStream::from(
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| format!("no control channel: {}", e.kind()))?,
+    );
+    let started = crypthix_hardening::process::drop_all_capabilities()
+        .and_then(|()| crate::startup::begin().map(|_| ()).map_err(|e| e.0))
+        .and_then(|()| trust_for(test_ca))
+        .and_then(|trust| {
+            crate::sandbox::settle(crate::sandbox::Role::Notifier, store_root, require)
+                .map(|fields| (fields, trust))
+        });
+    let ready = match &started {
+        Ok((fields, _)) => HolderReply {
+            ok: true,
+            code: None,
+            message: String::new(),
+            fields: fields.clone(),
+        },
+        Err(reason) => HolderReply::failure(ErrorCode::Startup, reason),
+    };
+    let body = ready
+        .encode()
+        .map_err(|_| "the start reply is over a limit".to_owned())?;
+    send_frame(&control, &body, &[]).map_err(|e| format!("channel: {}", e.kind()))?;
+    let (_, trust) = started?;
+    let notifier = Arc::new(Notifier::new(Settings {
+        dir: crate::sandbox::outbox_dir(store_root),
+        trust,
+        limits: Limits {
+            policy: crate::notify::POLICY,
+            timeouts: Timeouts::default(),
+        },
+        policy: crate::notify::POLICY,
+    }));
+    let wake = Arc::new((Mutex::new(()), Condvar::new()));
+    let (ticker, signal) = (Arc::clone(&notifier), Arc::clone(&wake));
+    std::thread::Builder::new()
+        .name("notify-tick".to_owned())
+        .spawn(move || {
+            let (lock, condvar) = &*signal;
+            loop {
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(condvar.wait_timeout(guard, TICK_EVERY));
+                let _ = ticker.tick(SystemClock.now());
+            }
+        })
+        .map_err(|e| format!("cannot start the sender: {}", e.kind()))?;
+    loop {
+        // The key holder is gone: leave, and the keys with the process.
+        let Ok(bytes) = read_message(&control) else {
+            return Ok(());
+        };
+        let answer = match decode_to_notifier(bytes.as_slice()) {
+            Ok(message) => notifier.handle(message),
+            Err(_) => FromNotifier::Refused,
+        };
+        drop(bytes);
+        let reply = encode_from_notifier(&answer)
+            .map_err(|_| "an answer over its limit; this is a bug".to_owned())?;
+        write_message(&control, &reply).map_err(|e| format!("channel: {}", e.kind()))?;
+        wake.1.notify_one();
+    }
 }
 
 /// Writes one message to the channel: four bytes of length and the body.

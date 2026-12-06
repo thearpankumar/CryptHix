@@ -534,12 +534,9 @@ dependencies = [
  "crypthix-crypto",
  "crypthix-testkit",
  "crypthix-types",
- "rcgen",
  "rustix",
- "rustls",
  "serde",
  "serde_json",
- "webpki-roots",
 ]
 
 [[package]]

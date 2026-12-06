@@ -39,7 +39,9 @@ fn can_run(test: &str) -> bool {
 }
 
 /// Builds `crypthixd` (the daemon is another package, so its binary is not built for these
-/// tests) and returns its path.
+/// tests) and returns its path. It is built with the daemon's own test feature: the daemon's tests
+/// share this file in the target folder when a whole workspace is tested, and a build without
+/// the feature would replace the binary that they need.
 fn daemon_binary() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -50,7 +52,14 @@ fn daemon_binary() -> &'static Path {
             .expect("target dir");
         let profile_dir = target.join(if release { "release" } else { "debug" });
         let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "-p", "crypthixd", "--offline"]);
+        build.args([
+            "build",
+            "-p",
+            "crypthixd",
+            "--features",
+            "test-tls",
+            "--offline",
+        ]);
         if release {
             build.arg("--release");
         }
@@ -216,7 +225,13 @@ fn every_command_goes_through_the_daemon_when_it_answers() {
         text(&status)
     );
     // O2, O5: each process's sandbox and each executable are shown (M-77, M-78).
-    for name in ["front", "key_holder", "mount_process", "decider"] {
+    for name in [
+        "front",
+        "key_holder",
+        "mount_process",
+        "decider",
+        "notifier",
+    ] {
         assert!(
             text(&status).contains(&format!("sandbox {name}: no_new_privs, ")),
             "{name}: {}",

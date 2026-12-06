@@ -40,8 +40,8 @@ fn a_killed_key_holder_stops_the_daemon_and_removes_its_socket() {
     let started = children(front);
     assert_eq!(
         started.len(),
-        3,
-        "the front has three children, the key holder, the mount process and the decider: {started:?}"
+        4,
+        "the front has four children, the key holder, the mount process, the decider and the notifier: {started:?}"
     );
     // SAFETY-free kill: the shell's kill, since the crates forbid `unsafe` here.
     assert!(
@@ -111,6 +111,16 @@ fn a_killed_decider_stops_the_daemon_and_removes_its_socket() {
     killed_child_stops_the_daemon("deciderkill", "decider");
 }
 
+/// Nor without the notifier: a notifier that was gone would silence every notice without a word
+/// (M-31).
+#[test]
+fn a_killed_notifier_stops_the_daemon_and_removes_its_socket() {
+    if !common::can_run("a_killed_notifier_stops_the_daemon_and_removes_its_socket") {
+        return;
+    }
+    killed_child_stops_the_daemon("notifierkill", "notifier");
+}
+
 fn killed_child_stops_the_daemon(name: &str, role: &str) {
     let env = make_store(name, me());
     let mut daemon = spawn(&env);
@@ -171,10 +181,9 @@ fn a_limit_too_low_for_secret_memory_is_a_clear_startup_error() {
 /// seccomp filter that takes away `ptrace` and `process_vm_readv`, and the mount process holds
 /// no capability.
 #[test]
-fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() {
-    if !common::can_run(
-        "the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three",
-    ) {
+fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_four() {
+    if !common::can_run("the_key_holder_has_no_child_process_after_the_work_and_the_front_has_four")
+    {
         return;
     }
     let env = make_store("nochild", me());
@@ -188,14 +197,14 @@ fn the_key_holder_has_no_child_process_after_the_work_and_the_front_has_three() 
     let started = children(daemon.child.id());
     assert_eq!(
         started.len(),
-        3,
-        "the front started three processes: {started:?}"
+        4,
+        "the front started four processes: {started:?}"
     );
     assert!(
         children(child_as(daemon.child.id(), "key-holder")).is_empty(),
         "the key holder has a child process"
     );
-    for role in ["mount-server", "decider"] {
+    for role in ["mount-server", "decider", "notifier"] {
         let pid = child_as(daemon.child.id(), role);
         assert!(children(pid).is_empty(), "the {role} has a child process");
         assert_eq!(status_field(pid, "Seccomp"), "2", "the {role}'s filter");
@@ -281,6 +290,12 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
     let run = decider.split("pub fn run(").nth(1).expect("run");
     before(run, "drop_inherited_capabilities", "crate::sandbox::settle");
     before(run, "crate::sandbox::settle", "recv_frame");
+    let notifier = include_str!("../src/notifier.rs");
+    let run = notifier.split("pub fn run(").nth(1).expect("run");
+    before(run, "drop_all_capabilities", "startup::begin");
+    before(run, "startup::begin", "crate::sandbox::settle");
+    before(run, "crate::sandbox::settle", "read_message(&control)");
+    before(run, "crate::sandbox::settle", "thread::Builder");
     let front = include_str!("../src/front.rs");
     let children = front
         .split("fn start_children(")
@@ -289,6 +304,11 @@ fn every_process_sets_its_sandbox_after_its_setup_and_before_its_input_and_threa
     before(
         children,
         "start_child(\"decider\"",
+        "start_child(\"key-holder\"",
+    );
+    before(
+        children,
+        "start_notifier(config)",
         "start_child(\"key-holder\"",
     );
     let run = front.split("pub fn run(").nth(1).expect("run");
@@ -561,15 +581,21 @@ fn the_key_holder_has_no_fuse_code_path_and_only_the_mount_process_serves_the_ke
         "MAX_WAITING is one fewer than the session's threads"
     );
     // Each role runs its own main; only the key holder is given the daemon's processes and the
-    // TPM's name.
+    // TPM's name, and only the notifier the CA file of a test build.
+    assert!(main.contains(
+        "Some(\"decider\") => Some(|root, require, _, _, _| decider::run(root, require))"
+    ));
+    assert!(main.contains("Some(\"key-holder\") =>"));
     assert!(
         main.contains(
-            "Some(\"decider\") => Some(|root, require, _, _| decider::run(root, require))"
+            "Some(|root, require, peers, tpm, _| holder::run(root, require, peers, tpm))"
         )
     );
-    assert!(main.contains("Some(\"key-holder\") => Some(holder::run)"));
     assert!(main.contains(
-        "Some(\"mount-server\") => Some(|root, require, _, _| mountproc::run(root, require))"
+        "Some(\"mount-server\") => Some(|root, require, _, _, _| mountproc::run(root, require))"
+    ));
+    assert!(main.contains(
+        "Some(|root, require, _, _, test_ca| notifier::run(&root, require, test_ca.as_deref()))"
     ));
 }
 

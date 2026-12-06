@@ -247,6 +247,9 @@ fn act(
     if let Some(summed) = with_vault(vault, |v| v.summary()) {
         set_summary(summary, Some(summed));
     }
+    if act == Act::Close && answer.ok {
+        duty.notice(&crate::notify::Event::IncidentClosed(incident));
+    }
     let _ = reply.send(answer);
     !behind
 }

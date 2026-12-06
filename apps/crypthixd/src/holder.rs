@@ -74,6 +74,9 @@ pub const SESSION_MARKER: &[u8] = b"s";
 /// What the front sends on the control channel, once, with the channel to the mount process.
 pub const MOUNT_MARKER: &[u8] = b"m";
 
+/// The front's one message that carries the channel to the notifier (M4).
+pub const NOTIFY_MARKER: &[u8] = b"n";
+
 /// The longest credential, in bytes, without the line ends a script adds after it.
 pub const MAX_SECRET: usize = 1024;
 /// The most bytes read from a credential pipe, line ends included.
@@ -358,6 +361,8 @@ pub(crate) struct Shared {
     /// Set from the sleep wipe until the resume: no vault opens meanwhile, and one that was
     /// opening is locked again when it finishes, so no key crosses the sleep (T-30).
     pub(crate) asleep: std::sync::atomic::AtomicBool,
+    /// The link to the notifier: the notices and the keys that go to it (M4).
+    pub(crate) notify: crate::notify::Notify,
 }
 
 /// One look at the guard (O4, M-13, M-20): what the root helper says of it and, only while it
@@ -552,6 +557,28 @@ fn summary_fields(summary: &Summary) -> Vec<(String, Field)> {
 /// The owner of one open vault: it opens it, then does what the sessions ask, one thing at a
 /// time. Puts that wait together are one commit (FS-59): the files share packs, and the commit
 /// is read back and checked whole (FS-88) as any commit is.
+/// What the notifier was given for one unlock, taken back when the owner thread ends.
+struct NoticeKeys<'a> {
+    duty: &'a Duty,
+    token: u64,
+}
+
+impl Drop for NoticeKeys<'_> {
+    fn drop(&mut self) {
+        self.duty
+            .shared
+            .notify
+            .vault_closed(self.duty.uid, self.token);
+    }
+}
+
+impl Duty {
+    /// Queues a notice for the event, for this user's destinations. Never waits.
+    pub(crate) fn notice(&self, event: &crate::notify::Event) {
+        self.shared.notify.event(self.uid, event, now());
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one loop that answers each kind of request"
@@ -576,6 +603,12 @@ fn owner_thread(
     set_summary(summary, Some(opened_vault.summary()));
     let _ = opened.send(Ok(opened_vault.summary()));
     let vault: SharedVault = Arc::new(Mutex::new(Some(opened_vault)));
+    // The notifier gets this user's destinations and keys now, and forgets them on every way out
+    // of this function: a lock, a give-up and a disconnect alike.
+    let _notices = NoticeKeys {
+        duty,
+        token: duty.shared.notify.opened(duty.uid, &vault, path),
+    };
     let (mut canaries, mut learned) = tell_decider(duty, &vault);
     refresh_summary(&vault, summary);
     // The canaries wait for enough real files to imitate; the owner thread asks again until
@@ -679,7 +712,7 @@ fn owner_thread(
                 }
             }
             Cmd::Rotate(reply) => {
-                if !serve_rotate(&vault, summary, &reply) {
+                if !serve_rotate(duty, &vault, summary, &reply) {
                     return give_up(summary, &vault);
                 }
             }
@@ -757,6 +790,7 @@ fn serve_puts(
 
 /// A rotation, with its reply; false when the vault must be given up.
 fn serve_rotate(
+    duty: &Duty,
     vault: &SharedVault,
     summary: &Arc<Mutex<Option<Summary>>>,
     reply: &Sender<HolderReply>,
@@ -769,6 +803,9 @@ fn serve_rotate(
         return false;
     };
     set_summary(summary, Some(summed));
+    if result.is_ok() {
+        duty.notice(&crate::notify::Event::KekRotation);
+    }
     let _ = reply.send(rotate_reply(&result));
     !behind
 }
@@ -1227,10 +1264,22 @@ fn flush_denials(
     summary: &Arc<Mutex<Option<Summary>>>,
     backlog: &mut Vec<Vec<u8>>,
 ) {
-    let written = holder_admin::flush_denials(&duty.shared.admin, duty.uid, vault, now(), backlog);
+    // What was dropped on the way to the notifier is an entry like any alert (M-31).
+    duty.shared.notify.drop_summary(duty.uid, now(), backlog);
+    let written = holder_admin::flush_denials(
+        &duty.shared.admin,
+        duty.uid,
+        vault,
+        now(),
+        backlog,
+        &mut |summary| duty.notice(&crate::notify::Event::Summary(summary.clone())),
+    );
     // An incident opens from what the log shows now, a freeze applied just before included.
-    let opened = holder_admin::open_incidents(vault, now());
-    if !written && !opened {
+    let opened = holder_admin::open_incidents_numbered(vault, now());
+    for incident in &opened {
+        duty.notice(&crate::notify::Event::IncidentOpened(*incident));
+    }
+    if !written && opened.is_empty() {
         return;
     }
     if let Some(summed) = with_vault(vault, |v| v.summary()) {
@@ -1307,7 +1356,14 @@ impl Flushes {
             self.guard_primed = true;
             self.guard.observe(Look::Whole, clocks.monotonic);
         }
+        let before = self.denials.len();
         if holder_admin::guard_heartbeat(&mut self.guard, &look.view, clocks, &mut self.denials) {
+            // The loss of the guard is told at once too (M-31).
+            for bytes in &self.denials[before..] {
+                if let Ok(lost) = crypthix_log::DenySummary::decode(bytes) {
+                    duty.notice(&crate::notify::Event::Summary(lost));
+                }
+            }
             flush_denials(duty, vault, summary, &mut self.denials);
         }
     }
@@ -2279,6 +2335,7 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
             fields.push(field("unlocked", Field::Bool(held.is_some())));
             if let Some(s) = held {
                 fields.extend(summary_fields(&s));
+                fields.extend(shared.notify.status_fields(uid));
             }
         }
         None => fields.push(field("unlocked", Field::Bool(false))),
@@ -3403,6 +3460,7 @@ pub fn run_with(
         lock_unresolved: std::sync::atomic::AtomicU64::new(0),
         arenas_kept: std::sync::atomic::AtomicU64::new(0),
         asleep: std::sync::atomic::AtomicBool::new(false),
+        notify: crate::notify::Notify::new(),
     });
     watch_guard(&shared)?;
     crate::holder_sleep::start(&shared);
@@ -3421,6 +3479,13 @@ pub fn run_with(
                 if body == MOUNT_MARKER {
                     if !shared.mounter.attach(UnixStream::from(fd)) {
                         return Err("the front sent a second mount process".to_owned());
+                    }
+                    continue;
+                }
+                #[cfg(feature = "webhooks")]
+                if body == NOTIFY_MARKER {
+                    if !shared.notify.attach(UnixStream::from(fd)) {
+                        return Err("the front sent a second notifier".to_owned());
                     }
                     continue;
                 }
@@ -3570,6 +3635,7 @@ mod tests {
             lock_unresolved: std::sync::atomic::AtomicU64::new(0),
             arenas_kept: std::sync::atomic::AtomicU64::new(0),
             asleep: std::sync::atomic::AtomicBool::new(false),
+            notify: crate::notify::Notify::new(),
         })
     }
 
@@ -4410,6 +4476,7 @@ mod tests {
             lock_unresolved: std::sync::atomic::AtomicU64::new(0),
             arenas_kept: std::sync::atomic::AtomicU64::new(0),
             asleep: std::sync::atomic::AtomicBool::new(false),
+            notify: crate::notify::Notify::new(),
         });
         let _owners = (
             open_slot(&shared, 1000, true),
@@ -4824,6 +4891,7 @@ mod tests {
             lock_unresolved: std::sync::atomic::AtomicU64::new(0),
             arenas_kept: std::sync::atomic::AtomicU64::new(0),
             asleep: std::sync::atomic::AtomicBool::new(false),
+            notify: crate::notify::Notify::new(),
         });
         let start = || {
             let (mine, theirs) = UnixStream::pair().expect("pair");

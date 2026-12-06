@@ -756,6 +756,11 @@ fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
             out,
             &format!("files and folders: {}\n", number(&a, "entries")),
         )?;
+        // Only a user with destinations has the line: the counters of the notices, with what
+        // was dropped before it was sent (M4).
+        if let Some(Value::Str(what)) = a.fields.get("notify") {
+            say(out, &format!("notices: {what}\n"))?;
+        }
         say(
             out,
             &format!(
@@ -789,7 +794,13 @@ fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
         ),
     )?;
     // What each process is bound by (O2) and what each executable is (O5), where the daemon says.
-    for name in ["front", "key_holder", "mount_process", "decider"] {
+    for name in [
+        "front",
+        "key_holder",
+        "mount_process",
+        "decider",
+        "notifier",
+    ] {
         if let Some(Value::Str(what)) = a.fields.get(&format!("sandbox_{name}")) {
             say(out, &format!("sandbox {name}: {what}\n"))?;
         }
