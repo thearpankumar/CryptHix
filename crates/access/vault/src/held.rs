@@ -312,6 +312,18 @@ impl HeldVault {
         crate::log::latest_policy(&self.backend, &self.opened)
     }
 
+    /// The hash of the accepted `guard.toml` the log names (A8), after a check of the whole
+    /// chain: `None` when it was never changed, `Some(None)` when the newest change went back to
+    /// the defaults.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError`]: damage naming the entry, or a vault with no log.
+    pub fn latest_guard_settings(&self) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+        self.check_current()?;
+        crate::log::latest_guard_settings(&self.backend, &self.opened)
+    }
+
     /// The tainted projects the log names (M-24), after a check of the whole chain.
     ///
     /// # Errors

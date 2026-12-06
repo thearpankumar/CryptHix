@@ -462,6 +462,33 @@ pub fn latest_taint(
     Ok(newest)
 }
 
+/// The hash of the accepted `guard.toml` the log names (A8): the text hash of the newest approval
+/// whose action is a guard settings change, after a check of the whole chain. `None`: no change
+/// was ever made, so the safe defaults hold; `Some(None)`: the newest change went back to the
+/// defaults. A policy change (kind 15) or another protected action is never read for it.
+///
+/// # Errors
+///
+/// As [`verify_log`].
+pub fn latest_guard_settings(
+    backend: &dyn Backend,
+    opened: &Opened,
+) -> Result<Option<Option<[u8; 32]>>, VaultError> {
+    use crypthix_log::ProtectedAction;
+    let mut newest: Option<Option<[u8; 32]>> = None;
+    walk_chain(backend, opened, &mut |entry| {
+        if newest.is_some() || entry.kind != crypthix_log::KIND_APPROVAL {
+            return;
+        }
+        if let Ok(record) = crypthix_log::AdminRecord::decode(&entry.details)
+            && record.action == ProtectedAction::GuardSettings
+        {
+            newest = Some(record.policy);
+        }
+    })?;
+    Ok(newest)
+}
+
 /// The newest set of canaries the log names (kind 8, subtype 2), if any.
 ///
 /// # Errors

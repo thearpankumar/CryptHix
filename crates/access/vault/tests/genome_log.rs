@@ -613,3 +613,80 @@ fn the_newest_policy_change_names_the_policy_and_a_wrong_credential_is_not_confi
         .expect("passphrase");
     assert!(vault.confirm(&Credential::Passphrase(&wrong)).is_err());
 }
+
+#[test]
+fn the_newest_guard_settings_approval_names_the_text_and_a_policy_change_is_never_read_for_it() {
+    use crypthix_log::{
+        AdminRecord, Draft, KIND_APPROVAL, KIND_POLICY_CHANGE, Presence, ProtectedAction,
+    };
+    let (path, id) = make("guardsettings");
+    let mut vault = held(&path, &id);
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        None
+    );
+    let entry = |kind, action, hash: Option<u8>| {
+        let record = AdminRecord {
+            action,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: hash.map(|h| [h; 32]),
+            previous_policy: None,
+            taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
+        };
+        Draft {
+            kind,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    let settings = |hash| entry(KIND_APPROVAL, ProtectedAction::GuardSettings, hash);
+    vault
+        .append_log(vec![settings(Some(1))], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A policy change and another protected action name hashes too; neither is guard.toml.
+    vault
+        .append_log(
+            vec![
+                entry(KIND_POLICY_CHANGE, ProtectedAction::PolicyLoosen, Some(7)),
+                entry(KIND_APPROVAL, ProtectedAction::Unfreeze, Some(8)),
+            ],
+            NOW + 2,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([1; 32]))
+    );
+    vault
+        .append_log(vec![settings(Some(2))], NOW + 3)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([2; 32])),
+        "the newest wins"
+    );
+    // A change back to the defaults names no hash and is not skipped for the older one.
+    vault
+        .append_log(vec![settings(None)], NOW + 4)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        vault
+            .latest_guard_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(None)
+    );
+}
