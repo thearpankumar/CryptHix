@@ -761,7 +761,8 @@ fn the_newest_notify_approval_names_the_list_and_no_other_action_is_read_for_it(
         Some(Some([2; 32])),
         "the newest wins"
     );
-    // Removing the last destination names no list: no destination, never the older list.
+    // A record that names no hash (the daemon writes the hash of an empty text instead) is read
+    // as no list, never as the older one.
     vault
         .append_log(vec![entry(ProtectedAction::NotifyConfig, None)], NOW + 4)
         .unwrap_or_else(|e| panic!("{e}"));
@@ -770,5 +771,61 @@ fn the_newest_notify_approval_names_the_list_and_no_other_action_is_read_for_it(
             .latest_notify_settings()
             .unwrap_or_else(|e| panic!("{e}")),
         Some(None)
+    );
+}
+
+#[test]
+fn reading_the_newest_settings_hash_stops_at_the_first_match_and_reads_no_older_segment() {
+    use crypthix_log::{AdminRecord, Draft, KIND_APPROVAL, Presence, ProtectedAction};
+    let (path, id) = make("settingsstop");
+    let mut vault = held(&path, &id);
+    let entry = |action, hash: u8| {
+        let record = AdminRecord {
+            action,
+            answer: None,
+            presence: Presence::Passphrase,
+            approver_uid: 1000,
+            approver_program: [1; 32],
+            subject_program: None,
+            subject_path: None,
+            operation: None,
+            policy: Some([hash; 32]),
+            previous_policy: None,
+            taint: None,
+            snapshot_seq: None,
+            pending_id: None,
+            windows: None,
+        };
+        Draft {
+            kind: KIND_APPROVAL,
+            details: record.encode().expect("encodes"),
+        }
+    };
+    vault
+        .append_log(vec![entry(ProtectedAction::NotifyConfig, 1)], NOW + 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    vault
+        .append_log(vec![entry(ProtectedAction::Unfreeze, 2)], NOW + 2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The segment of entry 1 (the first of the log) is lost: a walk of the whole chain fails on
+    // it, one that stops at the newest list never opens it.
+    let mut names: Vec<PathBuf> = fs::read_dir(path.join("store/log"))
+        .expect("log folder")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3, "init's segment and the two appended");
+    let oldest = &names[0];
+    fs::remove_file(oldest).expect("removes the oldest segment");
+    assert_eq!(
+        vault
+            .latest_notify_settings()
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(Some([1; 32])),
+        "the walk stops at the newest list"
+    );
+    assert!(
+        vault.latest_guard_settings().is_err(),
+        "a reader that finds no match must go on to the oldest segment and meet the loss"
     );
 }

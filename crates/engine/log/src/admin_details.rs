@@ -119,9 +119,9 @@ pub enum ProtectedAction {
     /// needed, since it decides which boot states open the vault.
     TpmReseal,
     /// The list of notice destinations changed (M4, M-163): a destination added would carry the
-    /// alerts away, and one removed would silence them, so both need presence. Key -9 is the hash
-    /// of the new list's text, key -10 the hash of the one before (absent for no list); the
-    /// text, which may hold a secret URL, is never in the log.
+    /// alerts away, and one removed would silence them, so both need presence. Only key -9 is
+    /// written: the hash of the new list's text (the hash of an empty text when the last
+    /// destination was removed). The text, which may hold a secret URL, is never in the log.
     NotifyConfig,
 }
 

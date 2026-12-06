@@ -496,8 +496,9 @@ pub fn latest_guard_settings(
 }
 
 /// The hash the newest approval of the notice destinations names (M4, M-163), as
-/// [`latest_guard_settings`] reads the guard's: `Some(None)` is a list removed whole, and no
-/// other action is ever read for it.
+/// [`latest_guard_settings`] reads the guard's: `None` is a log that never named a list, and no
+/// other action is ever read for it. A change that removes the last destination names the hash
+/// of an empty list, never no hash, so `Some(None)` is not written by the daemon.
 ///
 /// # Errors
 ///
@@ -519,14 +520,19 @@ fn latest_settings_hash(
     action: crypthix_log::ProtectedAction,
 ) -> Result<Option<Option<[u8; 32]>>, VaultError> {
     let mut newest: Option<Option<[u8; 32]>> = None;
-    walk_chain(backend, opened, &mut |entry| {
-        if newest.is_some() || entry.kind != crypthix_log::KIND_APPROVAL {
-            return;
+    // The walk stops at the newest match: the entries from the head to it are checked and linked
+    // to the signed head, and no older segment is read (a request that anyone admitted can repeat
+    // must not cost a walk of the whole log).
+    walk_chain_until(backend, opened, &mut |entry| {
+        if entry.kind != crypthix_log::KIND_APPROVAL {
+            return ControlFlow::Continue(());
         }
-        if let Ok(record) = crypthix_log::AdminRecord::decode(&entry.details)
-            && record.action == action
-        {
-            newest = Some(record.policy);
+        match crypthix_log::AdminRecord::decode(&entry.details) {
+            Ok(record) if record.action == action => {
+                newest = Some(record.policy);
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
         }
     })?;
     Ok(newest)
