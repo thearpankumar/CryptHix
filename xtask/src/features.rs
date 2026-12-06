@@ -63,7 +63,7 @@ use crate::process::{cargo, repo_root};
 
 /// The guarded crates, each with its features that a release build must never enable.
 const GUARDED: [(&str, &[&str]); 3] = [
-    ("crypthix-crypto", &["test-rng", "vectors"]),
+    ("crypthix-crypto", &["test-rng", "vectors", "test-tls"]),
     ("crypthix-core", &["vectors"]),
     // `test-support` takes the agent profiles out of a policy, so a test that runs inside a
     // developer's own coding agent sees plain rules: a release build must not have it (M-85).

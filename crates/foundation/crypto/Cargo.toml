@@ -19,6 +19,10 @@ crypthix-types.workspace = true
 curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4.3"
+# The TLS client of the webhook sender (M4), behind the `tls` feature: rustls with the `ring`
+# provider and the compiled-in web PKI roots, so the sender reads no certificate file. Here and
+# nowhere else, so an audit of cryptography covers it (backlog rule 3, deny.toml).
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 # hkdf has no `zeroize` feature and hmac may only come in through it (deny.toml), so HMAC's
 # state is wiped on drop through `digest/zeroize`, which sha2's `zeroize` enables below.
 # kdf/derive.rs fails the build if it stops being on.
@@ -29,7 +33,10 @@ sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
 # NFKC of passphrases (section 9.1), the only normalization the format asks for.
 unicode-normalization = { version = "0.1.26", default-features = false }
+webpki-roots = { version = "1.0.12", optional = true }
 zeroize = "1.9.1"
+# Certificates for the loopback TLS server of the sender's tests (`test-tls`).
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 # Only for libzstd's symbols and its opaque types, so the protected-memory allocator and the
 # contexts that use it (secure_mem::zstd_*) link the same static, vendored libzstd that
 # crypthix-core builds through zstd-safe. No feature: the `experimental` one, which binds the
@@ -49,6 +56,11 @@ vectors = []
 # What the TPM sealing of `crypthix-keys` needs: SHA-256 for policy digests, the P-256 signer of
 # the PolicyAuthorize policy, and the key bytes handed to a TPM for sealing (O3).
 tpm = ["dep:p256"]
+# The TLS client of the webhook sender (M4): `tls::TlsTrust` and `tls::TlsStream`.
+tls = ["dep:rustls", "dep:webpki-roots"]
+# A loopback TLS server and its certificates, for the sender's tests only. Same rule as
+# `test-rng`: `cargo xtask check-features` fails if a release build enables it.
+test-tls = ["tls", "dep:rcgen"]
 
 [dev-dependencies]
 chacha20 = { version = "0.10.2", features = ["xchacha"] }

@@ -83,10 +83,15 @@ deny = [
     { crate = "oorandom", wrappers = ["criterion"], reason = "user-space RNG (FS-01); benchmarks only" },
     { crate = "nanorand", reason = "user-space RNG (FS-01)" },
     { crate = "rand_core", wrappers = ["chacha20", "getrandom", "rand", "rand_xorshift"], reason = "RNG traits only for test tooling" },
-    # TLS for the webhook sender (M4, crypthix-bus feature `webhooks`): rustls with the `ring`
-    # provider, and rcgen and x509-parser for the test certificates of its loopback server. Only
-    # these may name ring; crypthix-bus itself never does, so no code of ours calls it.
-    { crate = "ring", wrappers = ["rustls", "rustls-webpki", "rcgen", "x509-parser"], reason = "the TLS provider of rustls, for the webhook sender only (M4)" },
+    # TLS for the webhook sender (M4): rustls with the `ring` provider, the web PKI roots and,
+    # for the loopback server of the sender's tests, rcgen. Only crypthix-crypto (features `tls`
+    # and `test-tls`) names them, so an audit of cryptography still covers one crate; ring itself
+    # is reached through rustls, rustls-webpki and rcgen only.
+    { crate = "ring", wrappers = ["rustls", "rustls-webpki", "rcgen"], reason = "the TLS provider of rustls, for the webhook sender only (M4)" },
+    { crate = "rustls", wrappers = ["crypthix-crypto"], reason = "the webhook sender's TLS client lives in crypthix-crypto (M4)" },
+    { crate = "rustls-webpki", wrappers = ["rustls"], reason = "certificate checks inside rustls" },
+    { crate = "webpki-roots", wrappers = ["crypthix-crypto"], reason = "the compiled-in web PKI roots of the webhook sender (M4)" },
+    { crate = "rcgen", wrappers = ["crypthix-crypto"], reason = "test certificates of the webhook sender's loopback server (feature test-tls)" },
     { crate = "constant_time_eq", wrappers = ["blake3"], reason = "constant-time comparisons live in crypthix-crypto (FS-15)" },
     { crate = "sha2", wrappers = ["crypthix-crypto", "ed25519-dalek", "crypthix-vector-gen"] },
     { crate = "subtle", wrappers = ["crypthix-crypto", "ed25519-dalek", "curve25519-dalek", "rustls"], reason = "constant-time comparisons live in crypthix-crypto (FS-15)" },

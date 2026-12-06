@@ -69,30 +69,28 @@ mod tests {
     }
 
     #[test]
-    fn rfc_4231_keys_of_every_length() {
-        // RFC 4231 sections 4.2 to 4.8: 20-byte, 4-byte, 20-byte, 25-byte and 131-byte keys, so
-        // the zero padding of a short key and the hashing of a key over 64 bytes are both met.
-        let cases: [(Vec<u8>, Vec<u8>, &str); 6] = [
-            (vec![0x0b; 20], b"Hi There".to_vec(),
-             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
-            (b"Jefe".to_vec(), b"what do ya want for nothing?".to_vec(),
-             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
-            (vec![0xaa; 20], vec![0xdd; 50],
-             "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"),
-            (hex("0102030405060708090a0b0c0d0e0f10111213141516171819"), vec![0xcd; 50],
-             "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"),
-            (vec![0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(),
-             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
-            (vec![0xaa; 131],
-             b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.".to_vec(),
-             "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"),
-        ];
-        for (key, data, expected) in cases {
+    fn rfc_4231_cases_of_the_vendored_file() {
+        // Sections 4.2 to 4.8 (tests/test-vectors/external/rfc4231): keys of 4, 20, 25 and 131
+        // bytes, so the zero padding of a short key and the hashing of a key over 64 bytes are
+        // both met, and the truncated tag of case 5. The count is pinned, so an emptied or
+        // trimmed file fails here as `check-vendored` fails a changed one.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/test-vectors/external/rfc4231/hmac_sha256.json");
+        let text = std::fs::read_to_string(&path).expect("the vendored file");
+        let file: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(file["numberOfTests"], 7);
+        let cases = file["tests"].as_array().expect("tests");
+        assert_eq!(cases.len(), 7);
+        for case in cases {
+            let field = |name: &str| hex(case[name].as_str().expect("a string"));
+            let tag_bytes =
+                usize::try_from(case["tagBytes"].as_u64().expect("a number")).expect("small");
+            let tag = hmac_raw(&field("key"), &field("data"));
             assert_eq!(
-                hmac_raw(&key, &data).as_slice(),
-                hex(expected).as_slice(),
-                "key of {} bytes",
-                key.len()
+                &tag[..tag_bytes],
+                field("hmac").as_slice(),
+                "case {}",
+                case["tcId"]
             );
         }
     }
