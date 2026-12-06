@@ -57,6 +57,7 @@ pub mod argon2id;
 pub mod canary;
 pub mod config_seal;
 pub mod cx_aead;
+pub mod handout;
 pub mod hash;
 pub mod hmac;
 pub mod kdf;
