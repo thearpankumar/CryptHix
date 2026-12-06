@@ -179,7 +179,7 @@ impl<'a> Cursor<'a> {
 /// # Errors
 ///
 /// [`ParseError::Malformed`] for a bad endian byte or version, [`ParseError::Limit`] past
-/// [`MAX_MESSAGE`] or [`MAX_FIELDS`].
+/// [`MAX_MESSAGE`] or `MAX_FIELDS`.
 pub fn message_len(head: &[u8; 16]) -> Result<usize, ParseError> {
     let little = match head[0] {
         b'l' => true,
@@ -212,7 +212,7 @@ pub fn message_len(head: &[u8; 16]) -> Result<usize, ParseError> {
 
 /// Reads one whole message.
 ///
-/// The limits come first: no length is trusted past [`MAX_MESSAGE`] and [`MAX_FIELDS`]. Header
+/// The limits come first: no length is trusted past [`MAX_MESSAGE`] and `MAX_FIELDS`. Header
 /// fields of a kind this client does not use are skipped when their type is one of the simple
 /// ones the spec gives them; a known field with the wrong type, a serial of zero, a second copy
 /// of a field and non-zero padding are `Malformed`.

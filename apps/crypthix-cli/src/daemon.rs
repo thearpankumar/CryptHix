@@ -808,15 +808,6 @@ fn status(client: &mut Client, out: &mut dyn Write) -> Result<(), CliError> {
     if let Some(Value::Str(state)) = a.fields.get("sleep_wipe") {
         say(out, &format!("keys wiped before sleep: {state}\n"))?;
     }
-    if a.fields.contains_key("tpm_device") {
-        say(
-            out,
-            &format!(
-                "TPM in the daemon: {}\n",
-                if flag(&a, "tpm_device") { "yes" } else { "no" }
-            ),
-        )?;
-    }
     Ok(())
 }
 

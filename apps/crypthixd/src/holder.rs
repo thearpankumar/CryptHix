@@ -2162,20 +2162,18 @@ fn status(shared: &Shared, uid: u32) -> HolderReply {
             DAEMON_RECORDS_FIELD,
             Field::Str(process_gap_for_status(shared)),
         ),
-        field("tpm_device", Field::Bool(shared.tpm.is_some())),
-        field(
-            "key_wipes",
-            Field::Int(shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed)),
-        ),
+        // One field, to stay within the answer's field limit: the state of the listener and
+        // how many times the key arenas were released.
         field(
             "sleep_wipe",
-            Field::Str(
-                (*shared
+            Field::Str(format!(
+                "{}, {} wipes",
+                *shared
                     .sleep_wipe
                     .lock()
-                    .expect("the sleep state lock is never poisoned"))
-                .to_owned(),
-            ),
+                    .expect("the sleep state lock is never poisoned"),
+                shared.key_wipes.load(std::sync::atomic::Ordering::Relaxed)
+            )),
         ),
     ];
     // What the mount process holds, which is no key: only the fields it is asked for are taken.
