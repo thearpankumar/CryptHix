@@ -69,6 +69,15 @@ pub fn exec_record(
     decode_record(&payload).map_err(|_| ClientError::Garbled)
 }
 
+/// Registers the calling process as the key holder, the one the helper takes mounts from.
+///
+/// # Errors
+///
+/// [`ClientError`]: the helper cannot be reached, or another key holder is alive.
+pub fn register_holder(socket: &Path) -> Result<(), ClientError> {
+    ask(socket, &Query::RegisterHolder).map(|_| ())
+}
+
 /// What the telemetry saw since the last question.
 ///
 /// # Errors

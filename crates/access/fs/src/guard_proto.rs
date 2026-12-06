@@ -4,7 +4,7 @@
 //! The questions travel on the helper's socket, after the same check of the peer as a mount
 //! (the daemon's user, a pidfd of the process and its executable): the daemon never calls
 //! `bpf()` and never reads a pinned map. A question is two bytes, `version` and `operation`
-//! (3, 4 or 5), and the exec-time record's has the process and its start time after them. The
+//! (3 to 6), and the exec-time record's has the process and its start time after them. The
 //! answer is the status byte of [`Status`](crate::helper_proto::Status) and the payload, each
 //! with a fixed bound.
 
@@ -36,6 +36,10 @@ pub enum Query {
     },
     /// What the telemetry saw since the last time it was asked.
     Telemetry,
+    /// "I am the key holder": the process that may ask for mounts from now on, until it ends.
+    /// The helper takes it from the first process that asks while none is alive, and it is
+    /// answered by the server itself and not by the guard.
+    RegisterHolder,
 }
 
 impl Query {
@@ -45,6 +49,7 @@ impl Query {
         match self {
             Self::GuardStatus => vec![VERSION, 3],
             Self::Telemetry => vec![VERSION, 5],
+            Self::RegisterHolder => vec![VERSION, 6],
             Self::ExecRecord { tgid, start_ticks } => {
                 let mut out = vec![VERSION, 4];
                 out.extend_from_slice(&tgid.to_be_bytes());
@@ -63,6 +68,7 @@ impl Query {
         match bytes {
             [VERSION, 3] => Ok(Self::GuardStatus),
             [VERSION, 5] => Ok(Self::Telemetry),
+            [VERSION, 6] => Ok(Self::RegisterHolder),
             [VERSION, 4, t0, t1, t2, t3, s0, s1, s2, s3, s4, s5, s6, s7] => {
                 let tgid = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
                 let start_ticks = u64::from_be_bytes([*s0, *s1, *s2, *s3, *s4, *s5, *s6, *s7]);
@@ -79,7 +85,7 @@ impl Query {
     /// operation byte).
     #[must_use]
     pub fn is_query(bytes: &[u8]) -> bool {
-        matches!(bytes, [VERSION, 3..=5, ..])
+        matches!(bytes, [VERSION, 3..=6, ..])
     }
 }
 

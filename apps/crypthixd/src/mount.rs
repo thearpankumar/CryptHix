@@ -158,8 +158,18 @@ pub fn start(
     owner: (u32, u32),
     path: &str,
 ) -> Result<Mounted, HolderReply> {
-    let device = helper_client::request_mount(helper, owner.0, owner.1, path.as_bytes())
-        .map_err(|e| refusal(&e))?;
+    let ask = || helper_client::request_mount(helper, owner.0, owner.1, path.as_bytes());
+    // A helper that was restarted forgot the key holder: this process says who it is again and
+    // asks once more. Another key holder being alive keeps the refusal.
+    let device = match ask() {
+        Err(ClientError::Refused(Status::NotAllowed))
+            if crypthix_fs::guard_client::register_holder(helper).is_ok() =>
+        {
+            ask()
+        }
+        asked => asked,
+    }
+    .map_err(|e| refusal(&e))?;
     let server = UnixStream::pair()
         .map_err(|_| fail(ErrorCode::Failed, "no room for the mount's channel"))
         .and_then(|(ours, theirs)| {

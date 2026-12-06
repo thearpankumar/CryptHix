@@ -3590,6 +3590,11 @@ pub fn run_with(
     };
     send_reply(&control, &ready).map_err(|e| format!("control channel: {}", e.kind()))?;
     started?;
+    // The helper takes mounts from this process alone (R-36 (11)): the decider and the front run
+    // as the same user from the same executable. A helper that is not there yet or that does not
+    // answer is no reason to stop: a mount then asks again and is refused if it is still not
+    // registered.
+    let _ = crypthix_fs::guard_client::register_holder(&helper);
     let daemon_uid = rustix::process::geteuid().as_raw();
     let shared = Arc::new(Shared {
         root: StoreRoot::new(store_root, daemon_uid),

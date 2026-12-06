@@ -7,7 +7,9 @@
 //! (a bounded frame, exactly a request), then the user's vault folder (owned by the daemon's
 //! user, mode `0700`, a real directory), then the mount point (opened through no link, owned by
 //! the user, writable by nobody else), and only then the mount. The helper holds no state: an
-//! unmount finds the mount in the system's own table.
+//! unmount finds the mount in the system's own table. A mount or an unmount is taken only from
+//! the key holder, which registers itself at its start: the other processes of the daemon may
+//! ask what the guard shows and nothing more.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -122,6 +124,8 @@ fn answer_query(body: &[u8], guard: Option<&mut dyn GuardQueries>) -> Vec<u8> {
             Ok(snapshot) => with(Status::Ok, snapshot.to_bytes()),
             Err(_) => with(Status::NoGuard, Vec::new()),
         },
+        // Answered before this, by the helper that knows who is asking.
+        Query::RegisterHolder => with(Status::BadRequest, Vec::new()),
     }
 }
 
@@ -138,12 +142,46 @@ pub enum Served {
 pub struct Helper<M> {
     config: HelperConfig,
     mounts: M,
+    /// The key holder, the one process that may ask for a mount or an unmount: its pidfd and
+    /// its number, taken from the first process that registers while none is alive. The decider
+    /// and the front run as the same user and from the same executable, so neither the user nor
+    /// the executable tells them from the key holder, and the decider, which reads every caller's
+    /// identity, must not be able to mount anything.
+    holder: Option<(OwnedFd, u32)>,
 }
 
 impl<M: MountOps> Helper<M> {
     /// A helper with `config`, acting through `mounts`.
     pub const fn new(config: HelperConfig, mounts: M) -> Self {
-        Self { config, mounts }
+        Self {
+            config,
+            mounts,
+            holder: None,
+        }
+    }
+
+    /// Whether the process `pid` is the registered key holder, and is still the process it was
+    /// when it registered (its pidfd names it for good).
+    fn is_holder(&self, pid: u32) -> bool {
+        self.holder.as_ref().is_some_and(|(pidfd, holder)| {
+            *holder == pid && peer::pidfd_pid(pidfd.as_fd()).is_ok_and(|now| now == Some(pid))
+        })
+    }
+
+    /// Takes `peer` (admitted as the daemon's, `pidfd` taken from its connection) as the key
+    /// holder, if none is alive and the pidfd names the process the connection named. The
+    /// registered holder registering again is answered `Ok` and changes nothing.
+    pub fn register_holder(&mut self, peer: &Peer, pidfd: OwnedFd) -> Status {
+        let names_peer = peer::pidfd_pid(pidfd.as_fd()).is_ok_and(|pid| pid == Some(peer.pid));
+        let held_by_another = self
+            .holder
+            .as_ref()
+            .is_some_and(|(_, holder)| *holder != peer.pid && self.is_holder(*holder));
+        if peer.uid != self.config.daemon_uid || !names_peer || held_by_another {
+            return Status::NotAllowed;
+        }
+        self.holder = Some((pidfd, peer.pid));
+        Status::Ok
     }
 
     /// Whether `user` has a vault folder of the shape the daemon makes: below a store that the
@@ -217,11 +255,20 @@ impl<M: MountOps> Helper<M> {
                 let (body, descriptors) = fds::recv_frame(stream, MAX_REQUEST, 0)
                     .map_err(|_| io::Error::other("a frame the helper does not take"))?;
                 debug_assert!(descriptors.is_empty());
+                if Query::decode(&body) == Ok(Query::RegisterHolder) {
+                    let status = peer::peer_pidfd(stream.as_fd())
+                        .map_or(Status::NotAllowed, |pidfd| {
+                            self.register_holder(&peer, pidfd)
+                        });
+                    return fds::send_frame(stream, &[status.code()], &[]).map(|()| Served::Query);
+                }
                 if Query::is_query(&body) {
                     return fds::send_frame(stream, &answer_query(&body, guard), &[])
                         .map(|()| Served::Query);
                 }
                 match Request::decode(&body) {
+                    // Only the key holder asks for a mount (M-21, R-36 (11)).
+                    Ok(_) if !self.is_holder(peer.pid) => Reply::refused(Status::NotAllowed),
                     Ok(request) => {
                         let reply = self.handle(&peer, &request);
                         if request.operation == Operation::Mount && reply.device.is_some() {
