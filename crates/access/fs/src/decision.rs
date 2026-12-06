@@ -102,7 +102,7 @@ pub enum PathClass {
 /// The fewest bytes of a write the policy is told about (one entropy block at the least).
 pub const OBSERVE_MIN: usize = 512;
 
-/// How many bytes of a file's start a write at offset 0 hands over as `old_head`.
+/// How many bytes of a file's start [`Decision::format_of`] is given.
 pub const OBSERVE_HEAD: usize = 16;
 
 /// The policy, as the mount sees it.
@@ -118,18 +118,27 @@ pub trait Decision: Send + Sync {
         self.decide(caller, path, operation)
     }
 
+    /// A small code for what the first [`OBSERVE_HEAD`] bytes of a file are, so that the mount
+    /// keeps the code of a file's start before it was changed and never the bytes (A7). 0 means
+    /// nothing the policy knows. The default knows nothing.
+    fn format_of(&self, _head: &[u8]) -> u8 {
+        0
+    }
+
     /// Tells the policy that `caller` wrote `data` at `offset` of the file at `path`, after the
-    /// write was allowed and staged. `old_head` is the first bytes the file had before a write at
-    /// offset 0 (empty for any other write), so a change of format shows. Only a write of at
-    /// least [`OBSERVE_MIN`] bytes is told. It runs with no lock of the mount held and changes
-    /// no verdict: the guard behind it only counts (A7). The default ignores it.
+    /// write was allowed and staged. `old_format` is the [`format_of`](Self::format_of) the
+    /// file's start had before its first change since it was last committed, so a change of
+    /// format shows even when the file was truncated first. Writes under [`OBSERVE_MIN`] bytes
+    /// that follow one another are told together, as one run, when they reach it or the file is
+    /// flushed or closed. It runs with no lock of the mount held and changes no verdict: the
+    /// guard behind it only counts (A7). The default ignores it.
     fn observe_write(
         &self,
         _caller: &Caller,
         _path: &[u8],
         _offset: u64,
         _data: &[u8],
-        _old_head: &[u8],
+        _old_format: u8,
     ) {
     }
 
@@ -161,15 +170,19 @@ impl<D: Decision + ?Sized> Decision for Box<D> {
         (**self).decide_waiting(caller, path, operation)
     }
 
+    fn format_of(&self, head: &[u8]) -> u8 {
+        (**self).format_of(head)
+    }
+
     fn observe_write(
         &self,
         caller: &Caller,
         path: &[u8],
         offset: u64,
         data: &[u8],
-        old_head: &[u8],
+        old_format: u8,
     ) {
-        (**self).observe_write(caller, path, offset, data, old_head);
+        (**self).observe_write(caller, path, offset, data, old_format);
     }
 
     fn observe_content(

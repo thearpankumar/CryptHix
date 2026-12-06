@@ -454,7 +454,7 @@ impl Admin {
                 AdminReply::Done
             }
             AdminAsk::GuardStatus { uid } => {
-                let status = self.user(uid).prompts.guard_status();
+                let status = self.user(uid).prompts.guard_status_shown();
                 let mut line = Vec::with_capacity(32);
                 line.extend_from_slice(&u64::from(status.canaries).to_be_bytes());
                 line.extend_from_slice(&status.alerts.to_be_bytes());

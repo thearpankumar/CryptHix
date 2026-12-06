@@ -447,20 +447,23 @@ impl Decision for AskedDecision {
     /// here where the bytes are, and tells the decider the numbers only, and only for a write
     /// that looks encrypted or changes a format: any other write costs no question (A7). A decider
     /// that answers anything but `Noted` closes the channel, as for any question.
+    fn format_of(&self, head: &[u8]) -> u8 {
+        crypthix_guard::entropy::format_code(head)
+    }
+
     fn observe_write(
         &self,
         caller: &Caller,
         path: &[u8],
         offset: u64,
         data: &[u8],
-        old_head: &[u8],
+        old_format: u8,
     ) {
         use crypthix_guard::entropy::{BLOCK, HEAD, magic_changed, summarise};
         let stats = summarise(data);
         let format_changed = offset == 0
-            && !old_head.is_empty()
             && magic_changed(
-                old_head,
+                old_format,
                 &data[..data.len().min(HEAD)],
                 &data[..data.len().min(BLOCK)],
             );
@@ -590,6 +593,7 @@ mod tests {
 
     #[test]
     fn a_write_that_looks_encrypted_or_changes_the_format_is_told_as_numbers_and_the_rest_is_not() {
+        use crypthix_guard::entropy::{FORMAT_TEXT, format_code};
         let (ours, theirs) = UnixStream::pair().expect("pair");
         let seen = Arc::new(Seen(Mutex::new(Vec::new())));
         let shared = Arc::clone(&seen);
@@ -605,10 +609,16 @@ mod tests {
             .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 13) & 0xff).unwrap_or(0))
             .collect();
         let text = vec![b'a'; 8192];
-        asked.observe_write(&who, b"plain.txt", 0, &text, b"hello world text");
-        asked.observe_write(&who, b"plain.txt", 8192, &noise, b"");
-        asked.observe_write(&who, b"doc.pdf", 0, &noise, b"%PDF-1.7\n%abcdefg");
-        asked.observe_write(&who, b"note.txt", 0, &noise, b"just some text!!");
+        asked.observe_write(&who, b"plain.txt", 0, &text, FORMAT_TEXT);
+        asked.observe_write(&who, b"plain.txt", 8192, &noise, 0);
+        asked.observe_write(
+            &who,
+            b"doc.pdf",
+            0,
+            &noise,
+            format_code(b"%PDF-1.7\n%abcdefg"),
+        );
+        asked.observe_write(&who, b"note.txt", 0, &noise, FORMAT_TEXT);
         drop(asked);
         server.join().expect("joins").expect("served");
         let got = seen.0.lock().expect("not poisoned").clone();

@@ -25,6 +25,10 @@ struct AgentState {
     writes: u64,
 }
 
+/// Seconds between two readings of the counters that the API shows: the length of the window
+/// in which the log sums up the alerts of a program.
+pub const STATUS_SECONDS: u64 = crypthix_policy::denylog::WINDOW_SECS;
+
 /// The decider's prompts and denials.
 pub struct PromptState {
     /// The pending prompts and the answers they got.
@@ -35,6 +39,8 @@ pub struct PromptState {
     alerts: DenyAggregator,
     agent: Mutex<AgentState>,
     guard: Mutex<Guard>,
+    /// The counters the API shows and when they were read (see [`PromptState::guard_status_shown`]).
+    shown: Mutex<(u64, GuardStatus)>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     wall: Box<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -87,6 +93,7 @@ impl PromptState {
                 writes: 0,
             }),
             guard: Mutex::new(Guard::new()),
+            shown: Mutex::new((0, GuardStatus::default())),
             clock,
             wall,
         }
@@ -276,6 +283,27 @@ impl PromptState {
         self.guard().status()
     }
 
+    /// The counters as the API shows them to any admitted process: read from the guard at most
+    /// once in [`STATUS_SECONDS`], the delay with which the log shows an alert, so that a touch
+    /// of a path and a look at the counters cannot be told apart from a look at the log (T-23,
+    /// R-96). The number of canaries is not a count of touches and is always current.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked while it held the counters, which is a bug.
+    pub fn guard_status_shown(&self) -> GuardStatus {
+        let now = (self.wall)();
+        let live = self.guard_status();
+        let mut shown = self.shown.lock().expect("the counters are not poisoned");
+        if shown.0 == 0 || now >= shown.0.saturating_add(STATUS_SECONDS) {
+            *shown = (now.max(1), live);
+        }
+        GuardStatus {
+            canaries: live.canaries,
+            ..shown.1
+        }
+    }
+
     /// Records a denial for the log. The aggregator bounds what this keeps.
     pub fn deny(&self, denial: &Denial<'_>) {
         self.denials.record(denial, (self.wall)());
@@ -323,6 +351,41 @@ mod tests {
             operation: 5,
             tree: &[],
         }
+    }
+
+    #[test]
+    fn the_counters_the_api_shows_lag_one_window_so_a_touch_and_a_look_do_not_tell_a_canary() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let wall = std::sync::Arc::new(AtomicU64::new(1_800_000_000));
+        let clock = std::sync::Arc::clone(&wall);
+        let state = PromptState::with_clocks(Box::new(|| 5), Box::new(move || clock.load(SeqCst)));
+        let canary = Guard::hash_of(b"app/.env");
+        state.guard_set(&[canary]);
+        let who = Subject {
+            program: [1; 32],
+            device: 1,
+            inode: 1,
+            start_ticks: 1,
+            tree: None,
+        };
+        let first = state.guard_status_shown();
+        assert_eq!((first.canaries, first.alerts, first.programs), (1, 0, 0));
+        // A touch of a canary and a touch of a real file: the counters show neither.
+        state.guard_touch(who, &canary, Touch::Read);
+        state.guard_touch(who, &Guard::hash_of(b"app/main.rs"), Touch::Read);
+        assert_eq!(
+            state.guard_status().alerts,
+            1,
+            "the guard itself counted it"
+        );
+        wall.store(1_800_000_000 + STATUS_SECONDS - 1, SeqCst);
+        assert_eq!(
+            state.guard_status_shown(),
+            first,
+            "a second short of the window"
+        );
+        wall.store(1_800_000_000 + STATUS_SECONDS, SeqCst);
+        assert_eq!(state.guard_status_shown().alerts, 1, "after the window");
     }
 
     #[test]

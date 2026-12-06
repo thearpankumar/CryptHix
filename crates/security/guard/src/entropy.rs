@@ -73,15 +73,29 @@ pub fn summarise(data: &[u8]) -> BlockStats {
     stats
 }
 
+/// The code [`format_code`] gives to text.
+pub const FORMAT_TEXT: u8 = 255;
+
+/// What a file's first bytes are, as one small code so that the bytes themselves need not be
+/// kept: 0 for nothing the guard knows, 1 to 16 for a signature of a common file type, and
+/// [`FORMAT_TEXT`] for text.
+#[must_use]
+pub fn format_code(head: &[u8]) -> u8 {
+    if head.is_empty() {
+        return 0;
+    }
+    let head = &head[..head.len().min(HEAD)];
+    if let Some(at) = SIGNATURES.iter().position(|sig| head.starts_with(sig)) {
+        return u8::try_from(at + 1).unwrap_or(0);
+    }
+    if is_text(head) { FORMAT_TEXT } else { 0 }
+}
+
 /// Whether `head` starts like a format the guard knows: a signature of a common file type, or
 /// text.
 #[must_use]
 pub fn known_format(head: &[u8]) -> bool {
-    if head.is_empty() {
-        return false;
-    }
-    let head = &head[..head.len().min(HEAD)];
-    SIGNATURES.iter().any(|sig| head.starts_with(sig)) || is_text(head)
+    format_code(head) != 0
 }
 
 /// Signatures of common file types (their first bytes).
@@ -111,18 +125,19 @@ fn is_text(head: &[u8]) -> bool {
 }
 
 /// Whether an overwrite changed a file's first bytes from a known format to something else that
-/// is high-entropy: `old_head` and `new_head` are the first bytes before and after, `new_first`
-/// the first block written.
+/// is high-entropy: `old_format` is the [`format_code`] of the first bytes before, `new_head`
+/// the first bytes after and `new_first` the first block written.
 #[must_use]
-pub fn magic_changed(old_head: &[u8], new_head: &[u8], new_first: &[u8]) -> bool {
-    if !known_format(old_head) || entropy_milli(new_first) < HIGH_ENTROPY_MILLI {
+pub fn magic_changed(old_format: u8, new_head: &[u8], new_first: &[u8]) -> bool {
+    if old_format == 0 || entropy_milli(new_first) < HIGH_ENTROPY_MILLI {
         return false;
     }
     // Still a known format that starts alike: a rewrite, not an encryption.
-    let kept = SIGNATURES
-        .iter()
-        .any(|sig| old_head.starts_with(sig) && new_head.starts_with(sig));
-    let text_to_text = is_text(&old_head[..old_head.len().min(HEAD)]) && known_format(new_head);
+    let kept = usize::from(old_format)
+        .checked_sub(1)
+        .and_then(|at| SIGNATURES.get(at))
+        .is_some_and(|sig| new_head.starts_with(sig));
+    let text_to_text = old_format == FORMAT_TEXT && known_format(new_head);
     !(kept || text_to_text)
 }
 
@@ -229,22 +244,46 @@ mod tests {
     }
 
     #[test]
+    fn a_format_code_names_a_signature_text_or_nothing_and_each_signature_has_its_own() {
+        assert_eq!(format_code(b""), 0);
+        assert_eq!(format_code(&noise(HEAD, 4)), 0);
+        assert_eq!(format_code(b"plain text here"), FORMAT_TEXT);
+        let mut seen: Vec<u8> = SIGNATURES
+            .iter()
+            .map(|sig| {
+                let mut head = sig.to_vec();
+                head.extend_from_slice(&[0x80; HEAD]);
+                format_code(&head)
+            })
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), SIGNATURES.len(), "{seen:?}");
+        assert!(seen.iter().all(|c| (1..=16).contains(c)));
+    }
+
+    #[test]
     fn a_format_that_became_noise_is_a_change_and_nothing_else_is() {
         let old = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3";
         let block = noise(BLOCK, 11);
-        assert!(magic_changed(old, &block[..HEAD], &block), "pdf to noise");
+        let code = format_code(old);
+        assert!(magic_changed(code, &block[..HEAD], &block), "pdf to noise");
         assert!(
-            magic_changed(&text(HEAD), &block[..HEAD], &block),
+            magic_changed(format_code(&text(HEAD)), &block[..HEAD], &block),
             "text to noise"
         );
         // The same format again, even with high-entropy content after it.
         let mut same = b"%PDF-1.7\n".to_vec();
         same.extend_from_slice(&noise(BLOCK, 12));
-        assert!(!magic_changed(old, &same[..HEAD], &same));
+        assert!(!magic_changed(code, &same[..HEAD], &same));
         // A new file (no old head) or an old head that was not a format.
-        assert!(!magic_changed(&[], &block[..HEAD], &block));
-        assert!(!magic_changed(&noise(HEAD, 13), &block[..HEAD], &block));
+        assert!(!magic_changed(format_code(&[]), &block[..HEAD], &block));
+        assert!(!magic_changed(
+            format_code(&noise(HEAD, 13)),
+            &block[..HEAD],
+            &block
+        ));
         // A known format replaced by low-entropy data is not an encryption.
-        assert!(!magic_changed(old, &text(HEAD), &text(BLOCK)));
+        assert!(!magic_changed(code, &text(HEAD), &text(BLOCK)));
     }
 }

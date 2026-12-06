@@ -428,7 +428,7 @@ pub(crate) struct Policy {
     /// What the mount told the policy about writes: path, offset, data, the first bytes the
     /// file had.
     #[allow(clippy::type_complexity, reason = "a test record")]
-    pub(crate) observed: Mutex<Vec<(Vec<u8>, u64, Vec<u8>, Vec<u8>)>>,
+    pub(crate) observed: Mutex<Vec<(Vec<u8>, u64, Vec<u8>, u8)>>,
 }
 
 impl Policy {
@@ -501,13 +501,16 @@ impl Decision for Steered {
         answer.unwrap_or_else(|| self.decide(caller, path, operation))
     }
 
-    fn observe_write(&self, _: &Caller, path: &[u8], offset: u64, data: &[u8], old_head: &[u8]) {
-        self.observed.lock().unwrap().push((
-            path.to_vec(),
-            offset,
-            data.to_vec(),
-            old_head.to_vec(),
-        ));
+    /// The code of a start is its first byte, so a test can tell what a file started as.
+    fn format_of(&self, head: &[u8]) -> u8 {
+        head.first().copied().unwrap_or(0)
+    }
+
+    fn observe_write(&self, _: &Caller, path: &[u8], offset: u64, data: &[u8], old_format: u8) {
+        self.observed
+            .lock()
+            .unwrap()
+            .push((path.to_vec(), offset, data.to_vec(), old_format));
     }
 
     fn class_of(&self, path: &[u8]) -> PathClass {

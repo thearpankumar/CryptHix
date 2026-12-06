@@ -8,7 +8,16 @@ use crate::errno::Errno;
 use crate::handlers::{BackendBase, Entry, Existing, FsCore, Opened};
 use crate::request;
 use crate::staging::Staging;
-use crate::state::{Staged, State};
+use crate::state::{Inode, Run, Staged, State};
+
+/// What a run of small writes held, ready to be told to the policy.
+struct Told {
+    caller: Caller,
+    path: Vec<u8>,
+    offset: u64,
+    bytes: Vec<u8>,
+    format: u8,
+}
 
 /// The bits of a mode a file keeps: the set-user-ID, set-group-ID and sticky bits are not
 /// stored (the mount is `nosuid`, and no file of the vault should ask for them).
@@ -33,6 +42,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
             inode.staged = Some(Staged {
                 staging: Staging::over(self.config.block, inode.stat.size),
                 new: false,
+                format: None,
             });
         }
         Ok(())
@@ -52,12 +62,70 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         let now = (self.config.clock)();
         let State { inodes, held, .. } = state;
         let inode = inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
+        let path = inode.path.clone();
         let staged = inode.staged.as_mut().ok_or(Errno::EIO)?;
+        // A truncation to nothing is how most programs overwrite a file: what the file was is
+        // taken first, so the write that follows still shows a change of format (A7).
+        self.take_format(&path, staged);
         let before = staged.staging.held_bytes();
         staged.staging.truncate(len);
         *held = *held - before + staged.staging.held_bytes();
         inode.mtime_ns = now;
         Ok(())
+    }
+
+    /// Takes the policy's code for the file's first bytes as the vault has them, once, before
+    /// the first change since the last commit.
+    fn take_format(&self, path: &[u8], staged: &mut Staged) -> u8 {
+        if let Some(format) = staged.format {
+            return format;
+        }
+        let base = BackendBase {
+            backend: &self.backend,
+            path,
+        };
+        let mut head = [0_u8; OBSERVE_HEAD];
+        let got = staged.staging.read(&base, 0, &mut head).unwrap_or(0);
+        let format = self.decision.format_of(&head[..got]);
+        crypthix_crypto::wipe::wipe(&mut head);
+        staged.format = Some(format);
+        format
+    }
+
+    /// What a run of small writes wrote, read back from the staging where it lies, as the
+    /// policy is told it.
+    fn told_run(&self, inode: &Inode, opener: Caller, run: Run) -> Option<Told> {
+        let staged = inode.staged.as_ref()?;
+        let base = BackendBase {
+            backend: &self.backend,
+            path: &inode.path,
+        };
+        let mut bytes = vec![0_u8; run.len];
+        let got = staged.staging.read(&base, run.start, &mut bytes).ok()?;
+        bytes.truncate(got);
+        Some(Told {
+            caller: opener,
+            path: inode.path.clone(),
+            offset: run.start,
+            bytes,
+            format: staged.format.unwrap_or(0),
+        })
+    }
+
+    /// The run a handle still has, ready to be told: its file is about to be flushed or closed.
+    fn drain_run(&self, state: &mut State, fh: u64) -> Option<Told> {
+        let handle = state.files.get_mut(&fh)?;
+        let (ino, opener, run) = (handle.ino, handle.opener, handle.run.take()?);
+        self.told_run(state.inodes.get(&ino)?, opener, run)
+    }
+
+    /// Tells the policy what was written, with no lock held, and wipes the copies.
+    fn tell(&self, told: Vec<Told>) {
+        for mut one in told {
+            self.decision
+                .observe_write(&one.caller, &one.path, one.offset, &one.bytes, one.format);
+            crypthix_crypto::wipe::wipe(&mut one.bytes);
+        }
     }
 
     /// Drops the staged changes of a file, giving back their memory.
@@ -202,6 +270,7 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         inode.staged = Some(Staged {
             staging: Staging::empty(self.config.block),
             new: true,
+            format: Some(0),
         });
         let attr = self.attr_of(ino, inode);
         let opened = self.open_handle(&mut state, caller, ino, true)?;
@@ -249,30 +318,61 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         self.ensure_staging(&mut state, ino)?;
         let allowance = self.allowance(&state);
         let now = (self.config.clock)();
-        let State { inodes, held, .. } = &mut *state;
+        let State {
+            inodes,
+            held,
+            files,
+            ..
+        } = &mut *state;
         let inode = inodes.get_mut(&ino).ok_or(Errno::EBADF)?;
         let path = inode.path.clone();
         let staged = inode.staged.as_mut().ok_or(Errno::EIO)?;
+        let format = self.take_format(&path, staged);
         let before = staged.staging.held_bytes();
         let base = BackendBase {
             backend: &self.backend,
             path: &path,
         };
-        let told = data.len() >= OBSERVE_MIN;
-        let mut head = [0_u8; OBSERVE_HEAD];
-        let head_len = if told && offset == 0 {
-            staged.staging.read(&base, 0, &mut head).unwrap_or(0)
-        } else {
-            0
-        };
         let result = staged.staging.write(&base, offset, data, allowance);
         *held = *held - before + staged.staging.held_bytes();
         result?;
         inode.mtime_ns = now;
+        // What the policy is told: a write of one entropy block or more at once, and the small
+        // writes that follow one another as one run, so that a program cannot hide encrypting
+        // a file in pieces under the block (A7, R-99).
+        let mut told: Vec<Told> = Vec::new();
+        let mut direct = false;
+        if let Some(handle) = files.get_mut(&fh) {
+            let mut runs: Vec<Run> = Vec::new();
+            if data.len() >= OBSERVE_MIN {
+                runs.extend(handle.run.take());
+                direct = true;
+            } else {
+                match handle.run.as_mut() {
+                    Some(run) if run.start.checked_add(run.len as u64) == Some(offset) => {
+                        run.len += data.len();
+                        if run.len >= OBSERVE_MIN {
+                            runs.extend(handle.run.take());
+                        }
+                    }
+                    _ => {
+                        runs.extend(handle.run.replace(Run {
+                            start: offset,
+                            len: data.len(),
+                        }));
+                    }
+                }
+            }
+            let inode = &*inode;
+            for run in runs {
+                told.extend(self.told_run(inode, handle.opener, run));
+            }
+        }
         drop(state);
-        if told {
+        self.tell(told);
+        if direct {
             self.decision
-                .observe_write(&asking, &path, offset, data, &head[..head_len]);
+                .observe_write(&asking, &path, offset, data, format);
         }
         Ok(data.len())
     }
@@ -287,7 +387,11 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         self.gate(caller)?;
         let mut state = self.lock();
         let ino = state.files.get(&fh).ok_or(Errno::EBADF)?.ino;
-        self.commit_inode(&mut state, ino)
+        let told: Vec<Told> = self.drain_run(&mut state, fh).into_iter().collect();
+        let result = self.commit_inode(&mut state, ino);
+        drop(state);
+        self.tell(told);
+        result
     }
 
     /// Closes a file handle; what was written and not committed is committed now. If that
@@ -298,7 +402,13 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
     /// [`Errno::EIO`] when the commit failed.
     pub fn release(&self, fh: u64) -> Result<(), Errno> {
         let mut state = self.lock();
-        let ino = state.files.remove(&fh).ok_or(Errno::EBADF)?.ino;
+        let handle = state.files.remove(&fh).ok_or(Errno::EBADF)?;
+        let ino = handle.ino;
+        let told: Vec<Told> = handle
+            .run
+            .and_then(|run| self.told_run(state.inodes.get(&ino)?, handle.opener, run))
+            .into_iter()
+            .collect();
         if let Some(inode) = state.inodes.get_mut(&ino) {
             inode.opens = inode.opens.saturating_sub(1);
         }
@@ -322,6 +432,8 @@ impl<B: FsBackend, D: Decision> FsCore<B, D> {
         {
             Self::clear_staging(&mut state, ino);
         }
+        drop(state);
+        self.tell(told);
         result
     }
 
