@@ -23,3 +23,21 @@ Prompts: a program that asks for a file the policy does not decide waits up to 3
 ## The BPF-LSM guard (O4)
 
 The shipped helper unit does not turn the guard on (W70). To use it, build the helper with `cargo build --release -p crypthix-helper --features bpf-lsm` (clang is needed at build time), mount bpffs at `/sys/fs/bpf` (systemd does), allow `bpf` in the unit's `SystemCallFilter=`, add `CAP_BPF` and `CAP_PERFMON` and start the helper with `--bpf-guard --daemon-exe /usr/lib/crypthix/crypthixd --protect /usr/bin/program ...` (root-owned programs in root-owned folders, not writable by others; the helper refuses `--bpf-guard` without `--daemon-exe` and at least one `--protect`, and `--protect` without `--bpf-guard`). A package upgrade of the daemon gives it a new inode: restart the helper after it, or the guard refuses the daemon its shards (W72). The kernel must list `bpf` in `/sys/kernel/security/lsm`. The helper writes `guard.status` next to its socket each second; `crypthix status` asks the helper first (it answers only the daemon's user and executable, over the socket) and reads that file only when the helper does not answer, and says `full` only while the guard is whole and `degraded` with the reason otherwise. The key holder asks every 10 seconds; the change from whole to lost writes one `GuardAlert` entry to the log (at most one a minute) and the daemon keeps serving in Degraded mode. With the guard on, the helper also runs the telemetry (O6): counts of opens, renames and removals of each process and its exec, fork and exit events, held in a ring of 256 KiB that counts what it drops; the daemon joins them to each program's score by its executable's file and never by a name. A kernel without BTF or the tracepoints leaves the guard on and the telemetry off, and the helper says so on its standard error. The cost of the telemetry (target: at most 5% added to a build) is measured at phase end with `cargo bench -p crypthix-hardening --features bpf-lsm --bench telemetry_overhead`, in a virtual machine only.
+
+## The TPM and the sleep wipe
+
+**A TPM slot.** `crypthixd` opens a TPM only when it is started with `--tpm-device <TCTI>` (for example `--tpm-device device:/dev/tpmrm0`) and was built with the `tpm-device` feature, which links libtss2 on Linux. The shipped unit has `PrivateDevices=yes`, so the daemon sees no `/dev/tpmrm0`; to use a real chip, add a drop-in (`systemctl edit crypthixd`) that allows the device and names it:
+
+```ini
+[Service]
+PrivateDevices=no
+DeviceAllow=/dev/tpmrm0 rw
+DevicePolicy=closed
+SupplementaryGroups=tss
+ExecStart=
+ExecStart=/usr/bin/crypthixd --store-root /var/lib/crypthix --socket /run/crypthix/api.sock --tpm-device device:/dev/tpmrm0
+```
+
+Only the key holder is given the name and opens the chip (before its sandbox is set), and no Landlock rule is needed for it. Without `--tpm-device`, `crypthix tpm enrol` says no TPM is available, `crypthix tpm remove` still works, and `crypthix unlock` asks for the passphrase. Never point a test at the machine's own TPM; the tests use a software TPM.
+
+**The wipe on sleep.** The key holder, the one process that holds keys, listens to systemd-logind on the system bus (`/run/dbus/system_bus_socket`) and takes a delay lock for sleep. Before the machine sleeps it gives up every open vault, unmaps the key memory and then releases the lock; after the resume the vault needs `crypthix unlock`. Connecting to the bus is a Unix socket, which the process may already make: the unit and the sandbox are unchanged. The delay is bounded by logind's `InhibitDelayMaxSec` (5 seconds by default). `crypthix status` shows whether the listener runs; without a system bus it says the keys are not wiped on sleep. A screen lock does not wipe the keys; `crypthix lock` does.
