@@ -13,7 +13,7 @@ use crypthix_fs::guard_client::{HelperRecords, exec_record, guard_status, teleme
 use crypthix_fs::guard_proto::GuardQueries;
 use crypthix_fs::helper_client::ClientError;
 use crypthix_fs::helper_proto::Status;
-use crypthix_fs::helper_server::{Helper, HelperConfig};
+use crypthix_fs::helper_server::{Helper, HelperConfig, Served};
 use crypthix_fs::mounts::{MountOps, UnmountError};
 use crypthix_hardening::bpf::exec_check::ExecRecords;
 use crypthix_hardening::bpf::layout::{ExecRecord, FileKey};
@@ -104,7 +104,7 @@ fn serve(
     daemon_uid: u32,
     guard: Option<Fake>,
     connections: usize,
-) -> (PathBuf, std::thread::JoinHandle<()>) {
+) -> (PathBuf, std::thread::JoinHandle<Vec<Served>>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("guard-ops-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -122,13 +122,16 @@ fn serve(
             NoMounts,
         );
         let mut guard = guard;
+        let mut served = Vec::new();
         for _ in 0..connections {
             let (stream, _) = listener.accept().unwrap();
-            let _ = match guard.as_mut() {
+            let one = match guard.as_mut() {
                 Some(g) => helper.serve_with(&stream, Some(g)),
                 None => helper.serve_with(&stream, None),
             };
+            served.extend(one.ok());
         }
+        served
     });
     (socket, handle)
 }
@@ -159,7 +162,18 @@ fn the_state_the_record_and_the_telemetry_reach_the_daemon_through_the_socket() 
         HelperRecords::new(&socket).record(42, 4_200).unwrap(),
         Some(record())
     );
-    server.join().unwrap();
+    // Five questions, and none of them is a request that moves the mount table: the helper's
+    // loop does not rerun its whole tick for them (M-28).
+    assert_eq!(server.join().unwrap(), [Served::Query; 5]);
+}
+
+#[test]
+fn a_request_that_is_not_a_question_is_a_request_for_the_loop() {
+    let (socket, server) = serve("req", me(), None, 1);
+    let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    crypthix_api::fds::send_frame(&stream, &[0xEE, 1, 2], &[]).unwrap();
+    let _ = crypthix_api::fds::recv_frame(&stream, 16, 0);
+    assert_eq!(server.join().unwrap(), [Served::Request]);
 }
 
 #[test]
@@ -260,4 +274,36 @@ fn a_question_that_is_not_one_is_a_bad_request() {
         assert_eq!(reply, [Status::BadRequest.code()], "{body:?}");
     }
     server.join().unwrap();
+}
+
+/// A helper that accepts and never answers costs the daemon about a second, and the source of
+/// records then leaves it alone for a while instead of asking again at once (M-28, R-36 (11)).
+#[test]
+fn a_helper_that_does_not_answer_costs_a_second_and_is_left_alone_after() {
+    use std::time::{Duration, Instant};
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chx-mute-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("m.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let holder = std::thread::spawn(move || {
+        let held = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        drop(held);
+    });
+    let source = HelperRecords::new(&socket);
+    let started = Instant::now();
+    assert!(source.record(42, 4_200).is_err());
+    let first = started.elapsed();
+    assert!(first >= Duration::from_millis(900), "{first:?}");
+    assert!(first < Duration::from_millis(2400), "{first:?}");
+    let again = Instant::now();
+    let error = source.record(42, 4_200).unwrap_err();
+    assert!(
+        again.elapsed() < Duration::from_millis(100),
+        "no second wait"
+    );
+    assert!(error.contains("a moment ago"), "{error}");
+    holder.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }

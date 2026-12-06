@@ -104,6 +104,14 @@ pub fn profile(role: Role, store_root: &Path, socket: Option<&Path>, require: Re
             disk.read.push(PathBuf::from("/sys/kernel/security/lsm"));
             // The pidfd of a caller is read back through `/proc/self/fdinfo`.
             disk.read.extend(std::fs::canonicalize("/proc/self").ok());
+            // The helper's status file, which it writes each second and root owns: the front has
+            // no socket (it cannot make one), so this is how `status` learns the guard (M-13).
+            // Only the daemon's status check believes it, and only as `status::read` does.
+            disk.read.extend(
+                Path::new(crate::holder::HELPER_SOCKET)
+                    .parent()
+                    .map(Path::to_owned),
+            );
             if let Some(folder) = socket.and_then(Path::parent) {
                 disk.read_write.push(folder.to_owned());
             }
@@ -262,6 +270,25 @@ mod tests {
         })
         .join()
         .expect("the sandboxed thread");
+    }
+
+    /// The front cannot make a socket, so the helper's status file is how it learns the guard:
+    /// its folder is a read rule and not a write one (M-13, backlog O4).
+    #[test]
+    fn the_front_may_read_the_helpers_status_folder_and_not_write_it() {
+        let helper = Path::new(crate::holder::HELPER_SOCKET)
+            .parent()
+            .expect("folder");
+        let front = profile(
+            Role::Front,
+            Path::new("/nonexistent/store"),
+            Some(Path::new("/run/crypthix/api.sock")),
+            Require::default(),
+        );
+        let disk = front.disk.expect("a disk profile");
+        assert!(disk.read.iter().any(|p| p == helper), "{:?}", disk.read);
+        assert!(!disk.read_write.iter().any(|p| p == helper));
+        assert!(!front.unix_sockets, "and still no socket of its own");
     }
 
     fn refused(error: &std::io::Error) -> bool {

@@ -70,6 +70,12 @@ pub struct ProcessCounts {
 pub struct Guard {
     registry: CanaryRegistry,
     board: Scoreboard,
+    // What the telemetry scored: apart from `board`, so a count anyone can make adds nothing to
+    // a score that the playbook reads (M-148, T-75).
+    context: Scoreboard,
+    // And its own alert bound, so a flood of context cannot use up the tokens of a behaviour
+    // alert.
+    context_limiter: AlertLimiter,
     limiter: AlertLimiter,
     behaviour: Behaviour,
     raised: u64,
@@ -181,23 +187,54 @@ impl Guard {
 
     /// What the kernel's telemetry counted for the program and its tree in an interval (O6,
     /// M-148): opens, renames and removals anywhere on the machine. It joins the program's
-    /// behaviour like a count of the mount's, by the same identity, with floors of its own far
-    /// above the vault's, and nothing here ever changes a verdict.
+    /// behaviour by the same identity, with floors of its own far above the vault's, but it is
+    /// context and not evidence: it is scored on a board of its own, at its plain weight (never
+    /// the double of a hard ceiling), for the program alone and not its tree, and the alert it
+    /// makes is marked as context, which the playbook never escalates. Any process of the
+    /// machine can make these counts, so they must not freeze, throttle or rotate anything
+    /// (T-75). Nothing here ever changes a verdict.
     pub fn telemetry(
         &mut self,
         subject: Subject,
         counts: ProcessCounts,
         now: u64,
     ) -> Option<Alert> {
-        self.behave(
-            subject,
+        let id = Identity {
+            program: subject.program,
+            device: subject.device,
+            inode: subject.inode,
+        };
+        let excused = self.exceptions.contains(&subject.program);
+        let own = Subject {
+            tree: None,
+            ..subject
+        };
+        let mut crossing = None;
+        for raised in self.behaviour.observe(
+            id,
             Observation::Process {
                 opens: counts.opens,
                 renames: counts.renames,
                 removals: counts.removals,
             },
             now,
-        )
+        ) {
+            let percent = if excused { EXCEPTION_PERCENT } else { 100 };
+            let added = self.context.add_weighted(own, raised.signal, percent, now);
+            crossing = crossing.or(added);
+        }
+        let learning = self.learning(now);
+        let admitted = self.context_limiter.admit(crossing?, learning, now);
+        let counter = if admitted.is_some() {
+            &mut self.raised
+        } else {
+            &mut self.held_back
+        };
+        *counter = counter.saturating_add(1);
+        admitted.map(|alert| Alert {
+            context: true,
+            ..alert
+        })
     }
 
     /// A signal that something else raised for `subject` (an agent tree's write to a steering
@@ -664,6 +701,29 @@ mod tests {
         );
         // Another program with the same counts is another score: the identity is the file.
         assert!(guard.telemetry(who(3), flood, 101).is_some());
+    }
+
+    /// Any process can make these counts, so they never escalate and never add to the score
+    /// that the vault's own behaviour reads (T-75, M-148).
+    #[test]
+    fn a_telemetry_flood_is_context_that_never_escalates_and_adds_to_no_other_score() {
+        let mut guard = Guard::new();
+        let flood = ProcessCounts {
+            opens: 700_000,
+            renames: 40_000,
+            removals: 40_000,
+        };
+        let mut seen = 0;
+        for minute in 0..10 {
+            if let Some(alert) = guard.telemetry(who(7), flood, 100 + minute * 60) {
+                seen += 1;
+                assert!(alert.context && !alert.escalates(), "context only");
+            }
+        }
+        assert!(seen >= 1, "the flood is still told");
+        // The score that the playbook reads has nothing of it.
+        assert_eq!(guard.board.score(&who(7), 700), 0);
+        assert!(guard.board.is_empty());
     }
 
     #[test]

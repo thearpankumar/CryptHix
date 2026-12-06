@@ -27,7 +27,7 @@ use crypthix_api::request::{
 
 use crate::holder::{MOUNT_MARKER, SESSION_MARKER};
 use crate::layout::StoreRoot;
-use crate::mode::{Evidence, determine, read_guard};
+use crate::mode::{Evidence, determine, read_status};
 use crypthix_hardening::bpf::status::STATUS_FILE;
 
 /// The most bytes of a request.
@@ -407,10 +407,10 @@ fn front_status_fields(front: &Front) -> Vec<(String, Field)> {
         .collect();
     let [mode, mode_why] = mode_fields(&Evidence {
         bpf_lsm_active: bpf,
-        guard: read_guard(
-            std::path::Path::new(crate::holder::HELPER_SOCKET),
-            &std::path::Path::new(crate::holder::HELPER_SOCKET).with_file_name(STATUS_FILE),
-        ),
+        // The front cannot make a socket (its filter, O2): the helper's status file, which root
+        // owns and which is fresh each second, is what it reads. One read of a file never makes
+        // the helper do any work, so a flood of `status` requests costs the helper nothing.
+        guard: read_status(&Path::new(crate::holder::HELPER_SOCKET).with_file_name(STATUS_FILE)),
         sandbox_gaps: gaps,
     });
     let mut fields = vec![

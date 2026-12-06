@@ -26,13 +26,18 @@ pub struct Alert {
     /// alert and nothing more, whatever the response playbook does later (W7). The signals of the
     /// agent guard, a canary and the rest never carry it (M-117).
     pub learning: bool,
+    /// Whether the alert is the kernel telemetry's (O6, M-148): context for the user and the log
+    /// that the response playbook never escalates, so a count that any process of the machine
+    /// can make is never a freeze or a rotation of another user's programs (T-75).
+    pub context: bool,
 }
 
 impl Alert {
-    /// Whether the response playbook may escalate on this alert: not one raised in learning mode.
+    /// Whether the response playbook may escalate on this alert: not one raised in learning mode
+    /// and not one of the telemetry's.
     #[must_use]
     pub const fn escalates(&self) -> bool {
-        !self.learning
+        !self.learning && !self.context
     }
 }
 
@@ -90,6 +95,7 @@ impl AlertLimiter {
             at: now,
             suppressed: std::mem::take(&mut self.suppressed),
             learning: learning && crossing.signal.behaviour(),
+            context: false,
         })
     }
 

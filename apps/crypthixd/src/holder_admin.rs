@@ -15,7 +15,7 @@ use crypthix_api::internal::HolderReply;
 use crypthix_api::presence::{POLKIT_WAIT, PolkitAnswer, PolkitCheck, PolkitSubject};
 use crypthix_api::request::{ErrorCode, Field};
 use crypthix_fs::vault_backend::SharedVault;
-use crypthix_hardening::bpf::watch::Watch;
+use crypthix_hardening::bpf::watch::{Look, Watch};
 use crypthix_log::{
     AdminRecord, DenySummary, Draft, KIND_APPROVAL, KIND_GUARD_ALERT, OP_GUARD_LOST,
     OP_RESPONSE_REVOKE, OP_RESPONSE_ROTATE, OP_RESPONSE_THROTTLE, Presence, ProtectedAction,
@@ -24,6 +24,7 @@ use crypthix_log::{
 use crypthix_vault::held::HeldVault;
 
 use crate::approve::{Decider, Ledger};
+use crate::mode::GuardView;
 
 /// How long the key holder waits for one answer of the decider.
 const DECIDER_WAIT: Duration = Duration::from_secs(10);
@@ -279,7 +280,17 @@ impl PolkitCheck for DeciderPolkit<'_> {
 pub const MAX_BACKLOG: usize = 1024;
 const APPEND_AT_ONCE: usize = 64;
 
-/// One look at the root helper's guard (O4, M-28): `view` is what the helper said at `now`. The
+/// The two clocks of a look at the guard: the watch spaces its alerts on the monotonic one (the
+/// wall clock can be set back, M-28), and the entry names the wall time.
+#[derive(Clone, Copy, Debug)]
+pub struct Clocks {
+    /// Seconds on a clock that never goes back.
+    pub monotonic: u64,
+    /// Unix seconds.
+    pub wall: u64,
+}
+
+/// One look at the root helper's guard (O4, M-28): `view` is what the helper said at `clocks`. The
 /// change from whole to not whole, and only that, adds one `GuardAlert` summary of
 /// [`OP_GUARD_LOST`] to `backlog`, which is the path every other alert takes to the log and has
 /// its bound; the watch holds a second loss inside [`MIN_GAP_SECS`](crypthix_hardening::bpf::watch::MIN_GAP_SECS)
@@ -287,24 +298,24 @@ const APPEND_AT_ONCE: usize = 64;
 /// the mode reads Degraded because the evidence says so. Returns whether a loss was told.
 pub fn guard_heartbeat(
     watch: &mut Watch,
-    view: &crate::mode::GuardView,
-    now: u64,
+    view: &GuardView,
+    clocks: Clocks,
     backlog: &mut Vec<Vec<u8>>,
 ) -> bool {
-    let crate::mode::GuardView::Down(_) = view else {
-        watch.observe(true, now);
+    let GuardView::Down(_) = view else {
+        watch.observe(Look::Whole, clocks.monotonic);
         return false;
     };
-    let Some(lost) = watch.observe(false, now) else {
+    if watch.observe(Look::NotWhole, clocks.monotonic).is_none() {
         return false;
-    };
+    }
     let summary = DenySummary {
         program: [0; 32],
         path: [0; 32],
         operation: OP_GUARD_LOST,
         count: 1,
-        since: lost.at,
-        until: lost.at,
+        since: clocks.wall,
+        until: clocks.wall,
         tree: Vec::new(),
     };
     match summary.encode() {
@@ -1884,49 +1895,110 @@ mod tests {
         assert_eq!(backlog.len(), 0);
     }
 
+    fn at(monotonic: u64, wall: u64) -> Clocks {
+        Clocks { monotonic, wall }
+    }
+
     #[test]
     fn the_loss_of_a_whole_guard_is_one_alert_entry_and_a_guard_never_whole_is_none() {
-        use crate::mode::GuardView;
         let mut watch = Watch::new();
         let mut backlog = Vec::new();
         let down = GuardView::Down("a pin is gone".to_owned());
         // Never whole: no loss to tell.
-        assert!(!guard_heartbeat(&mut watch, &down, 1000, &mut backlog));
+        assert!(!guard_heartbeat(
+            &mut watch,
+            &down,
+            at(10, 1000),
+            &mut backlog
+        ));
         assert!(!guard_heartbeat(
             &mut watch,
             &GuardView::Whole,
-            1001,
+            at(11, 1001),
             &mut backlog
         ));
         assert_eq!(backlog.len(), 0);
-        assert!(guard_heartbeat(&mut watch, &down, 1002, &mut backlog));
+        assert!(guard_heartbeat(
+            &mut watch,
+            &down,
+            at(12, 1002),
+            &mut backlog
+        ));
         assert_eq!(backlog.len(), 1);
         let summary = DenySummary::decode(&backlog[0]).expect("a summary");
         assert_eq!(summary.operation, OP_GUARD_LOST);
         assert_eq!(
             (summary.count, summary.since, summary.until),
-            (1, 1002, 1002)
+            (1, 1002, 1002),
+            "the entry names the wall time"
         );
         assert_eq!((summary.program, summary.path), ([0; 32], [0; 32]));
         // Told once, not at each look.
         for t in 3..40 {
-            assert!(!guard_heartbeat(&mut watch, &down, 1000 + t, &mut backlog));
+            assert!(!guard_heartbeat(
+                &mut watch,
+                &down,
+                at(10 + t, 1000 + t),
+                &mut backlog
+            ));
         }
         assert_eq!(backlog.len(), 1);
     }
 
+    /// A guard that goes whole and down every second for five minutes is told at its first loss
+    /// and then once in each gap of 60 seconds: exactly five entries (1, 61, 121, 181, 241).
     #[test]
     fn a_guard_that_flaps_writes_one_entry_a_minute_at_most() {
-        use crate::mode::GuardView;
         let mut watch = Watch::new();
         let mut backlog = Vec::new();
         let down = GuardView::Down("gone".to_owned());
-        let mut told = 0;
+        let mut told = Vec::new();
         for t in 0..300_u64 {
             let view = if t % 2 == 0 { &GuardView::Whole } else { &down };
-            told += usize::from(guard_heartbeat(&mut watch, view, 5000 + t, &mut backlog));
+            if guard_heartbeat(&mut watch, view, at(t, 5000 + t), &mut backlog) {
+                told.push(t);
+            }
         }
-        assert!((2..=5).contains(&told), "{told} entries in five minutes");
-        assert_eq!(backlog.len(), told);
+        assert_eq!(told, [1, 61, 121, 181, 241]);
+        assert_eq!(backlog.len(), 5);
+    }
+
+    /// Setting the wall clock back changes nothing: the gap is on the monotonic clock.
+    #[test]
+    fn a_wall_clock_set_back_does_not_silence_the_next_loss() {
+        let mut watch = Watch::new();
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("gone".to_owned());
+        guard_heartbeat(
+            &mut watch,
+            &GuardView::Whole,
+            at(0, 9_000_000),
+            &mut backlog,
+        );
+        assert!(guard_heartbeat(
+            &mut watch,
+            &down,
+            at(1, 9_000_001),
+            &mut backlog
+        ));
+        guard_heartbeat(&mut watch, &GuardView::Whole, at(2, 5), &mut backlog);
+        // 70 monotonic seconds later, with the wall clock still far behind the first entry.
+        assert!(guard_heartbeat(&mut watch, &down, at(71, 74), &mut backlog));
+        assert_eq!(backlog.len(), 2);
+    }
+
+    #[test]
+    fn a_vault_opened_while_the_guard_is_down_after_it_was_whole_tells_it_once() {
+        let mut watch = Watch::resumed(true);
+        let mut backlog = Vec::new();
+        let down = GuardView::Down("gone".to_owned());
+        assert!(guard_heartbeat(&mut watch, &down, at(5, 100), &mut backlog));
+        assert!(!guard_heartbeat(
+            &mut watch,
+            &down,
+            at(15, 110),
+            &mut backlog
+        ));
+        assert_eq!(backlog.len(), 1);
     }
 }

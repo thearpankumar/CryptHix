@@ -710,6 +710,7 @@ mod tests {
             at: 0,
             suppressed: 0,
             learning: false,
+            context: false,
         }
     }
 

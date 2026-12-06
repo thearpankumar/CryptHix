@@ -44,6 +44,9 @@ pub enum RecordVerdict {
     /// image and executed another since, or the two views of the file differ (btrfs shows a
     /// device number in `stat` that is not the superblock's).
     Mismatch,
+    /// The helper could not be asked or did not answer, which is told apart from a process it
+    /// has no record of: still `Degraded`, and the daemon keeps serving.
+    Unavailable,
 }
 
 /// Judges `record` for the process that started at `start_ticks` and runs the file with

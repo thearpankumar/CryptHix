@@ -12,9 +12,12 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, Answer, ApiTouch, Prepared, PromptRecord};
 use crypthix_api::presence::PolkitCheck;
+use crypthix_hardening::bpf::telemetry::Snapshot;
+
 use crypthix_policy::denylog::tagged_hash;
 use crypthix_policy::identity::{ExeHash, ProcessIdentity, Resolver};
 use crypthix_policy::prompts::{AnswerError, Resolution, Subject};
@@ -402,6 +405,32 @@ pub struct Admin {
     kind_known: fn(&[u8]) -> bool,
     /// The root of the tree that holds `proc` and `sys`, for the leak check (A9).
     leak_root: PathBuf,
+    /// When the telemetry's losses were last told on standard error (M-148).
+    loss_told: Mutex<Option<Instant>>,
+}
+
+/// The least time between two lines about what the telemetry shed.
+const LOSS_EVERY: Duration = Duration::from_secs(60);
+
+/// The line for standard error about what one snapshot shed: events the ring could not take
+/// (and the total), programs left out of the snapshot and processes forgotten by the table. No
+/// path and no program name (M-148, never silent). `None` when nothing was lost.
+fn loss_line(snapshot: &Snapshot) -> Option<String> {
+    if snapshot.new_drops == 0 && snapshot.folded == 0 && snapshot.evicted == 0 {
+        return None;
+    }
+    Some(format!(
+        "crypthixd: the telemetry lost events: {} dropped by the ring ({} since it started), {} programs left out, {} processes forgotten{}",
+        snapshot.new_drops,
+        snapshot.total_drops,
+        snapshot.folded,
+        snapshot.evicted,
+        if snapshot.deferred > 0 {
+            ", more events wait for the next look"
+        } else {
+            ""
+        }
+    ))
 }
 
 fn kind_is_known(exe_path: &[u8]) -> bool {
@@ -431,6 +460,7 @@ impl Admin {
             polkit: PolkitJobs::new(polkit),
             kind_known: kind_is_known,
             leak_root: PathBuf::from("/"),
+            loss_told: Mutex::new(None),
         }
     }
 
@@ -465,6 +495,17 @@ impl Admin {
         )
     }
 
+    /// The line to tell about what `snapshot` lost, at most one in [`LOSS_EVERY`].
+    fn loss_to_tell(&self, snapshot: &Snapshot, now: Instant) -> Option<String> {
+        let line = loss_line(snapshot)?;
+        let mut told = self.loss_told.lock().ok()?;
+        if told.is_some_and(|at| now.saturating_duration_since(at) < LOSS_EVERY) {
+            return None;
+        }
+        *told = Some(now);
+        Some(line)
+    }
+
     /// What the helper's telemetry saw, asked on `socket` and joined to the guard of every user
     /// that has a policy loaded (O6, M-148). The telemetry is the machine's, so each user's guard
     /// weighs it against that user's own baselines and exceptions. A helper that cannot be
@@ -478,16 +519,20 @@ impl Admin {
         let Ok(snapshot) = crypthix_fs::guard_client::telemetry(socket) else {
             return (0, 0);
         };
-        let decisions: Vec<Arc<PolicyDecision>> = self
+        if let Some(line) = self.loss_to_tell(&snapshot, Instant::now()) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+        let decisions: Vec<(u32, Arc<PolicyDecision>)> = self
             .users
             .lock()
             .expect("the users are not poisoned")
-            .values()
-            .filter_map(|user| user.decision.lock().ok()?.clone())
+            .iter()
+            .filter_map(|(uid, user)| Some((*uid, user.decision.lock().ok()?.clone()?)))
             .collect();
+        // Each user's guard is told only the programs of that user (T-75, OQ-7).
         decisions
             .iter()
-            .map(|decision| decision.feed_telemetry(&snapshot))
+            .map(|(uid, decision)| decision.feed_telemetry(&snapshot, *uid))
             .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
     }
 
@@ -1436,10 +1481,13 @@ fn write_policy(user: &UserState, pending: &Pending) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
     use crypthix_fs::decision::{Caller, Decision, Operation, Verdict};
+    use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+    use crypthix_hardening::bpf::layout::ExecRecord;
+    use crypthix_hardening::bpf::telemetry::ProgramRates;
     use crypthix_policy::prompts::TreeMember;
     use crypthix_policy::rules::NormalPath;
 
@@ -2684,6 +2732,7 @@ mod tests {
                 at: 0,
                 suppressed: 0,
                 learning: false,
+                context: false,
             },
             &[9; 32],
         );
@@ -3333,10 +3382,7 @@ mod tests {
     }
 
     /// A helper at `socket` that answers one telemetry question with `snapshot`.
-    fn telemetry_helper(
-        name: &str,
-        snapshot: crypthix_hardening::bpf::telemetry::Snapshot,
-    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+    fn telemetry_helper(name: &str, snapshot: Snapshot) -> (PathBuf, std::thread::JoinHandle<()>) {
         use crypthix_fs::guard_proto::GuardQueries;
         use crypthix_fs::helper_server::{Helper, HelperConfig};
         use crypthix_fs::mounts::{MountOps, UnmountError};
@@ -3355,21 +3401,15 @@ mod tests {
                 Err(UnmountError::NotMounted)
             }
         }
-        struct Sends(crypthix_hardening::bpf::telemetry::Snapshot);
+        struct Sends(Snapshot);
         impl GuardQueries for Sends {
             fn guard_status(&mut self) -> (bool, String) {
                 (true, String::new())
             }
-            fn exec_record(
-                &mut self,
-                _: u32,
-                _: u64,
-            ) -> Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String> {
+            fn exec_record(&mut self, _: u32, _: u64) -> Result<Option<ExecRecord>, String> {
                 Ok(None)
             }
-            fn telemetry(
-                &mut self,
-            ) -> Result<crypthix_hardening::bpf::telemetry::Snapshot, String> {
+            fn telemetry(&mut self) -> Result<Snapshot, String> {
                 Ok(self.0.clone())
             }
         }
@@ -3403,10 +3443,9 @@ mod tests {
     }
 
     /// The telemetry row of this very process, as the kernel would name it.
-    fn own_rates(decision: &PolicyDecision) -> crypthix_hardening::bpf::telemetry::ProgramRates {
-        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+    fn own_rates(decision: &PolicyDecision) -> ProgramRates {
         use crypthix_hardening::bpf::layout::{FileKey, kernel_dev};
-        use crypthix_hardening::bpf::telemetry::{Counts, ProgramRates};
+        use crypthix_hardening::bpf::telemetry::Counts;
         let identity = decision.resolve_for_test(std::process::id());
         ProgramRates {
             exe: FileKey {
@@ -3426,10 +3465,11 @@ mod tests {
     }
 
     #[test]
-    fn the_telemetry_the_helper_sends_reaches_the_guard_of_every_user_with_a_policy() {
+    fn the_telemetry_the_helper_sends_reaches_only_the_guard_of_the_programs_own_user() {
         let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
         let mut decisions = Vec::new();
-        for uid in [1000, 1001] {
+        let mine = std::fs::metadata("/proc/self").expect("own process").uid();
+        for uid in [mine, mine + 1] {
             let user = admin.user(uid);
             let decision = Arc::new(
                 PolicyDecision::with_prompts(Policy::default(), Arc::clone(&user.prompts))
@@ -3441,13 +3481,39 @@ mod tests {
             );
             decisions.push(decision);
         }
-        let snapshot = crypthix_hardening::bpf::telemetry::Snapshot {
+        let snapshot = Snapshot {
             programs: vec![own_rates(&decisions[0])],
             ..Default::default()
         };
         let (socket, helper) = telemetry_helper("two", snapshot);
-        assert_eq!(admin.telemetry_pass(&socket), (2, 0));
+        // This process is the first user's: the other user's guard is told nothing of it.
+        assert_eq!(admin.telemetry_pass(&socket), (1, 1));
         helper.join().expect("helper");
+    }
+
+    #[test]
+    fn what_the_telemetry_lost_is_told_once_a_minute_and_nothing_lost_is_not_told() {
+        let admin = Admin::new(Box::new(Fixed::of(Ok([1; 32]), Vec::new(), Vec::new())));
+        let quiet = Snapshot::default();
+        let t0 = Instant::now();
+        assert_eq!(admin.loss_to_tell(&quiet, t0), None);
+        let lost = Snapshot {
+            new_drops: 1800,
+            total_drops: 2000,
+            folded: 3,
+            evicted: 4,
+            ..Snapshot::default()
+        };
+        let line = admin.loss_to_tell(&lost, t0).expect("told");
+        for part in ["1800 dropped", "2000 since", "3 programs", "4 processes"] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert_eq!(
+            admin.loss_to_tell(&lost, t0 + Duration::from_secs(59)),
+            None,
+            "inside the minute"
+        );
+        assert!(admin.loss_to_tell(&lost, t0 + LOSS_EVERY).is_some());
     }
 
     #[test]

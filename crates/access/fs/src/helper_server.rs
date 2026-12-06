@@ -125,6 +125,15 @@ fn answer_query(body: &[u8], guard: Option<&mut dyn GuardQueries>) -> Vec<u8> {
     }
 }
 
+/// What one connection was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Served {
+    /// A question about the guard: the mount table did not change.
+    Query,
+    /// A request, a mount or an unmount, or one that was refused: the table may have changed.
+    Request,
+}
+
 /// The helper: the checks, and the system calls behind a [`MountOps`].
 pub struct Helper<M> {
     config: HelperConfig,
@@ -185,7 +194,7 @@ impl<M: MountOps> Helper<M> {
     ///
     /// The connection's error, or a frame over the limit; the caller drops the connection.
     pub fn serve(&mut self, stream: &UnixStream) -> io::Result<()> {
-        self.serve_with(stream, None)
+        self.serve_with(stream, None).map(|_| ())
     }
 
     /// Takes one request from `stream` and answers it. A question about the BPF guard is
@@ -199,7 +208,7 @@ impl<M: MountOps> Helper<M> {
         &mut self,
         stream: &UnixStream,
         guard: Option<&mut dyn GuardQueries>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Served> {
         let mut mounted: Option<(u32, Vec<u8>)> = None;
         let reply = match admit(stream, &self.config) {
             // A stranger's bytes are not read.
@@ -209,7 +218,8 @@ impl<M: MountOps> Helper<M> {
                     .map_err(|_| io::Error::other("a frame the helper does not take"))?;
                 debug_assert!(descriptors.is_empty());
                 if Query::is_query(&body) {
-                    return fds::send_frame(stream, &answer_query(&body, guard), &[]);
+                    return fds::send_frame(stream, &answer_query(&body, guard), &[])
+                        .map(|()| Served::Query);
                 }
                 match Request::decode(&body) {
                     Ok(request) => {
@@ -223,7 +233,8 @@ impl<M: MountOps> Helper<M> {
                 }
             }
         };
-        self.deliver(stream, &reply, mounted)
+        self.deliver(stream, &reply, mounted)?;
+        Ok(Served::Request)
     }
 
     /// Sends the answer. A mount whose descriptor did not reach the daemon has nothing serving

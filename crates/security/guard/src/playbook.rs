@@ -542,7 +542,20 @@ mod tests {
             at: 0,
             suppressed: 0,
             learning,
+            context: false,
         }
+    }
+
+    /// The telemetry's alerts are context: a score of any size acts on nothing (T-75, M-148).
+    #[test]
+    fn an_alert_of_the_telemetry_acts_on_nothing_whatever_its_score() {
+        let mut book = Playbook::new(Config::default());
+        let context = Alert {
+            context: true,
+            ..alert(9, None, Signal::MassReads, 1_000_000, false)
+        };
+        assert_eq!(book.level_of(&context), Level::Alert);
+        assert_eq!(book.on_alert(&context, 100).len(), 0);
     }
 
     fn behaviour(n: u8, score: u32) -> Alert {

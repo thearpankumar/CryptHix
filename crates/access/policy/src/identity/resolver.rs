@@ -15,6 +15,7 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::event::{self, PollFd, PollFlags, Timespec};
@@ -72,7 +73,7 @@ pub struct Resolver {
 
 /// The source of exec-time records, in a type that can be printed.
 #[derive(Clone)]
-struct Records(std::sync::Arc<dyn ExecRecords + Send + Sync>);
+struct Records(Arc<dyn ExecRecords + Send + Sync>);
 
 impl std::fmt::Debug for Records {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -471,10 +472,7 @@ impl Resolver {
     /// names the file its pinned executable is. A source that cannot be asked, a missing record,
     /// a stale one and one for another file all leave the identity `Degraded`.
     #[must_use]
-    pub fn with_exec_records(
-        mut self,
-        source: std::sync::Arc<dyn ExecRecords + Send + Sync>,
-    ) -> Self {
+    pub fn with_exec_records(mut self, source: Arc<dyn ExecRecords + Send + Sync>) -> Self {
         self.records = Some(Records(source));
         self
     }
@@ -501,9 +499,11 @@ impl Resolver {
         let Some(Records(source)) = &self.records else {
             return RecordVerdict::Missing;
         };
-        // A helper that cannot be asked gives no record: the identity stays degraded, and the
-        // daemon keeps serving.
-        let record = source.record(tgid, start_ticks).unwrap_or(None);
+        // A helper that cannot be asked gives no record: the identity stays degraded, is told as
+        // unavailable and not as missing, and the daemon keeps serving.
+        let Ok(record) = source.record(tgid, start_ticks) else {
+            return RecordVerdict::Unavailable;
+        };
         crypthix_hardening::bpf::exec_check::judge(record, start_ticks, meta.dev(), meta.ino())
     }
 
@@ -546,7 +546,7 @@ impl Resolver {
         thread: Option<&OwnedFd>,
         target: Target,
     ) -> Result<ProcessIdentity, IdentityError> {
-        let inspected = self.inspect(pid, target)?;
+        let inspected = self.inspect(pid, target, true)?;
         if inspected.cached {
             self.stats.cache_hits += 1;
         } else {
@@ -604,7 +604,15 @@ impl Resolver {
 
     /// Reads what identifies the process `target` and how it was launched (M-3, M-17): its
     /// program, the launch flags, its namespaces, and what the final check compares.
-    fn inspect(&mut self, pid: u32, target: Target) -> Result<Inspected, IdentityError> {
+    ///
+    /// The helper is asked for the exec-time record of the caller only (`caller`): nothing reads an
+    /// ancestor's, and a question for each of up to 16 parents would be a round trip each.
+    fn inspect(
+        &mut self,
+        pid: u32,
+        target: Target,
+        caller: bool,
+    ) -> Result<Inspected, IdentityError> {
         let stat = target.stat()?;
         let status = ProcStatus::parse(&target.read("status", MAX_STATUS_LEN)?)?;
         if stat.state == b'Z' || stat.state == b'X' {
@@ -671,7 +679,11 @@ impl Resolver {
         };
         let placement = Placement::of(&self.own, target.namespaces().as_ref(), status.nspid_depth);
         let mode_bits = exe_meta.mode();
-        let exec_record = self.judge_record(pid, stat.start_ticks, &exe_meta);
+        let exec_record = if caller {
+            self.judge_record(pid, stat.start_ticks, &exe_meta)
+        } else {
+            RecordVerdict::Missing
+        };
         Ok(Inspected {
             held: Held {
                 target,
@@ -738,7 +750,8 @@ impl Resolver {
                 Hop::Cut => return Ok((ancestors, Ancestry::TooDeep)),
                 Hop::Follow => {}
             }
-            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(ppid, target)) else {
+            let Ok(link) = Target::open(ppid).and_then(|target| self.inspect(ppid, target, false))
+            else {
                 return Ok((ancestors, Ancestry::Unreadable));
             };
             ancestors.push(Ancestor {
@@ -793,7 +806,8 @@ mod tests {
 
     use super::*;
     use crate::identity::{Ancestry, FileId, HardeningMode, LaunchFlag, Placement};
-    use crypthix_hardening::bpf::exec_check::{ExecRecords, RecordVerdict};
+    use crypthix_hardening::bpf::exec_check::{ExecRecords, NS_PER_TICK, RecordVerdict};
+    use crypthix_hardening::bpf::layout::{ExecRecord, kernel_dev};
 
     struct Reaped(Child);
     impl Drop for Reaped {
@@ -889,16 +903,12 @@ mod tests {
 
     /// A source of records that answers with one chosen reply and counts its questions.
     struct Source {
-        reply: Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String>,
+        reply: Result<Option<ExecRecord>, String>,
         asked: std::sync::Mutex<Vec<(u32, u64)>>,
     }
 
     impl ExecRecords for Source {
-        fn record(
-            &self,
-            tgid: u32,
-            start_ticks: u64,
-        ) -> Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String> {
+        fn record(&self, tgid: u32, start_ticks: u64) -> Result<Option<ExecRecord>, String> {
             self.asked.lock().expect("lock").push((tgid, start_ticks));
             self.reply.clone()
         }
@@ -906,18 +916,13 @@ mod tests {
 
     /// The record the helper would hold for `identity`'s process: its file, `after` ticks past
     /// its start.
-    fn record_for(
-        identity: &ProcessIdentity,
-        after: i64,
-    ) -> crypthix_hardening::bpf::layout::ExecRecord {
-        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+    fn record_for(identity: &ProcessIdentity, after: i64) -> ExecRecord {
         let at = identity
             .start_ticks
             .checked_add_signed(after)
             .expect("in range");
-        crypthix_hardening::bpf::layout::ExecRecord {
-            dev: crypthix_hardening::bpf::layout::kernel_dev(identity.program.file.dev)
-                .expect("a device the kernel's numbers hold"),
+        ExecRecord {
+            dev: kernel_dev(identity.program.file.dev).expect("a device the kernel's numbers hold"),
             kind: 1,
             ino: identity.program.file.ino,
             cgroup: 1,
@@ -928,10 +933,7 @@ mod tests {
 
     fn mode_with(
         child: u32,
-        reply: impl FnOnce(
-            &ProcessIdentity,
-        )
-            -> Result<Option<crypthix_hardening::bpf::layout::ExecRecord>, String>,
+        reply: impl FnOnce(&ProcessIdentity) -> Result<Option<ExecRecord>, String>,
     ) -> (ProcessIdentity, Vec<(u32, u64)>) {
         let plain = Resolver::new()
             .expect("resolver")
@@ -959,6 +961,11 @@ mod tests {
             asked.contains(&(child.0.id(), identity.start_ticks)),
             "{asked:?}"
         );
+        assert_eq!(
+            asked.len(),
+            1,
+            "the caller only, one round trip and not one for each ancestor: {asked:?}"
+        );
     }
 
     #[test]
@@ -968,7 +975,7 @@ mod tests {
             ("missing", RecordVerdict::Missing),
             ("stale", RecordVerdict::Stale),
             ("another file", RecordVerdict::Mismatch),
-            ("source down", RecordVerdict::Missing),
+            ("source down", RecordVerdict::Unavailable),
         ] {
             let (identity, _) = mode_with(child.0.id(), |p| match name {
                 "missing" => Ok(None),
@@ -1454,7 +1461,11 @@ mod tests {
         let child = sleeper();
         let mut resolver = Resolver::new().expect("resolver");
         let first = resolver
-            .inspect(child.0.id(), Target::open(child.0.id()).expect("opens"))
+            .inspect(
+                child.0.id(),
+                Target::open(child.0.id()).expect("opens"),
+                true,
+            )
             .expect("inspects")
             .held;
         let (stat, exe) = (first.stat, first.exe);

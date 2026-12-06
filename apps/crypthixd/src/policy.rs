@@ -14,11 +14,16 @@
 //! With no usable file the built-in defaults apply: secret paths are denied and every other path
 //! is asked about, so with no rule nothing is served until the user answers.
 
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crypthix_api::admin_channel::MAX_CHANGED;
 use crypthix_fs::decision::{Caller, Decision, Operation, PathClass, Verdict};
+use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
+use crypthix_hardening::bpf::layout::kernel_dev;
+use crypthix_hardening::bpf::telemetry::Snapshot;
 #[cfg(test)]
 use crypthix_log::{OP_RESPONSE_FREEZE_TREE, OP_RESPONSE_THROTTLE};
 #[cfg(test)]
@@ -35,6 +40,12 @@ use crypthix_policy::rules::{
 use crate::prompts::PromptState;
 use crypthix_guard::playbook::Op as PlaybookOp;
 use crypthix_guard::{Guard, Signal as GuardSignal, Subject as GuardSubject, Touch};
+
+/// The most programs of one telemetry snapshot that a pass reads for a user (M-148).
+pub const TELEMETRY_PROGRAMS: usize = 16;
+/// The most executables a pass hashes from their bytes before it stops, so what the busiest
+/// programs are cannot make the decider read without bound: 4 of at most 1 GiB (R-34 (10)).
+pub const TELEMETRY_COLD_HASHES: u64 = 4;
 
 /// The policy of one user's mount, with the resolver of its callers.
 pub struct PolicyDecision {
@@ -564,43 +575,57 @@ impl PolicyDecision {
             .expect("resolves")
     }
 
-    /// What the helper's telemetry saw (O6, M-148): for each program in `snapshot`, the daemon
-    /// reads the process the helper named itself and uses its counts only if that process runs
-    /// the very file the kernel named (device and inode) and started when the kernel says. A
-    /// program is the file and its content hash, never the name the kernel saw, so a process that
-    /// took another name, or a pid that was reused, scores nothing. Returns how many programs
+    /// What the helper's telemetry saw (O6, M-148): for each program in `snapshot` that belongs
+    /// to user `uid`, the daemon reads the process the helper named itself and uses its counts
+    /// only if that process runs the very file the kernel named (device and inode) and started
+    /// when the kernel says. A program is the file and its content hash, never the name the
+    /// kernel saw, so a process that took another name, or a pid that was reused, scores nothing,
+    /// and a process of another user is never read for this user's guard (T-75, OQ-7). The pass
+    /// is bounded: at most [`TELEMETRY_PROGRAMS`] programs, and it stops after
+    /// [`TELEMETRY_COLD_HASHES`] executables hashed from their bytes, so a process that picks the
+    /// busiest programs cannot make the decider hash without bound. Returns how many programs
     /// were joined to the guard and how many did not check out.
-    pub fn feed_telemetry(
-        &self,
-        snapshot: &crypthix_hardening::bpf::telemetry::Snapshot,
-    ) -> (usize, usize) {
-        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
-        use crypthix_hardening::bpf::layout::kernel_dev;
-        let (mut joined, mut refused) = (0, 0);
-        for rates in &snapshot.programs {
+    pub fn feed_telemetry(&self, snapshot: &Snapshot, uid: u32) -> (usize, usize) {
+        let (mut joined, mut refused, mut cold) = (0, 0, 0_u64);
+        for rates in snapshot.programs.iter().take(TELEMETRY_PROGRAMS) {
+            // A cheap look first: not this user's process, not worth a hash.
+            let owner = fs::metadata(format!("/proc/{}", rates.pid)).map(|m| m.uid());
+            if owner.ok() != Some(uid) {
+                refused += 1;
+                continue;
+            }
             let identity = match self.resolver.lock() {
-                Ok(mut resolver) => resolver.resolve(rates.pid),
+                Ok(mut resolver) => {
+                    let before = resolver.stats().cold_hashes;
+                    let identity = resolver.resolve(rates.pid);
+                    cold += resolver.stats().cold_hashes.saturating_sub(before);
+                    identity
+                }
                 Err(_) => return (joined, refused + 1),
             };
             let checks_out = identity.as_ref().is_ok_and(|id| {
-                kernel_dev(id.program.file.dev) == Some(rates.exe.dev)
+                id.uids[3] == uid
+                    && kernel_dev(id.program.file.dev) == Some(rates.exe.dev)
                     && id.program.file.ino == rates.exe.ino
                     && id.start_ticks == rates.start_ns / NS_PER_TICK
             });
-            let (true, Ok(identity)) = (checks_out, identity) else {
+            if let (true, Ok(identity)) = (checks_out, identity) {
+                self.prompts.guard_telemetry(
+                    self.guard_subject(&identity),
+                    crypthix_guard::ProcessCounts {
+                        opens: rates.tree.opens,
+                        renames: rates.tree.renames,
+                        removals: rates.tree.unlinks,
+                    },
+                    identity.program.hash.as_bytes(),
+                );
+                joined += 1;
+            } else {
                 refused += 1;
-                continue;
-            };
-            self.prompts.guard_telemetry(
-                self.guard_subject(&identity),
-                crypthix_guard::ProcessCounts {
-                    opens: rates.tree.opens,
-                    renames: rates.tree.renames,
-                    removals: rates.tree.unlinks,
-                },
-                identity.program.hash.as_bytes(),
-            );
-            joined += 1;
+            }
+            if cold >= TELEMETRY_COLD_HASHES {
+                break;
+            }
         }
         (joined, refused)
     }
@@ -674,6 +699,7 @@ impl Decision for PolicyDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crypthix_hardening::bpf::telemetry::ProgramRates;
     use crypthix_policy::identity::{ExeHash, FileId, ProgramId};
 
     fn me() -> Caller {
@@ -1545,6 +1571,7 @@ mod tests {
                 at: 0,
                 suppressed: 0,
                 learning: false,
+                context: false,
             },
             &[0; 32],
         );
@@ -1600,14 +1627,9 @@ mod tests {
     }
 
     /// What the helper would send for `child`: its file as the kernel names it, at its start.
-    fn rates_of(
-        decision: &PolicyDecision,
-        child: &Sleeper,
-        tree_opens: u32,
-    ) -> crypthix_hardening::bpf::telemetry::ProgramRates {
-        use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
-        use crypthix_hardening::bpf::layout::{FileKey, kernel_dev};
-        use crypthix_hardening::bpf::telemetry::{Counts, ProgramRates};
+    fn rates_of(decision: &PolicyDecision, child: &Sleeper, tree_opens: u32) -> ProgramRates {
+        use crypthix_hardening::bpf::layout::FileKey;
+        use crypthix_hardening::bpf::telemetry::Counts;
         let identity = decision
             .resolver
             .lock()
@@ -1631,10 +1653,12 @@ mod tests {
         }
     }
 
-    fn snapshot_of(
-        rates: crypthix_hardening::bpf::telemetry::ProgramRates,
-    ) -> crypthix_hardening::bpf::telemetry::Snapshot {
-        crypthix_hardening::bpf::telemetry::Snapshot {
+    fn my_uid() -> u32 {
+        fs::metadata("/proc/self").expect("own process").uid()
+    }
+
+    fn snapshot_of(rates: ProgramRates) -> Snapshot {
+        Snapshot {
             programs: vec![rates],
             ..Default::default()
         }
@@ -1651,12 +1675,46 @@ mod tests {
         let mut rates = rates_of(&decision, &child, 700_000);
         rates.tree.renames = 40_000;
         rates.tree.unlinks = 40_000;
-        assert_eq!(decision.feed_telemetry(&snapshot_of(rates)), (1, 0));
+        assert_eq!(
+            decision.feed_telemetry(&snapshot_of(rates), my_uid()),
+            (1, 0)
+        );
         let summaries = prompts.take_summaries_at(u64::MAX / 2);
         assert!(
             summaries.iter().any(|s| (13..=20).contains(&s.operation)),
             "an alert: {summaries:?}"
         );
+    }
+
+    #[test]
+    fn a_program_of_another_user_scores_nothing_for_this_users_guard() {
+        let prompts = Arc::new(PromptState::new());
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let child = sleeper();
+        let mut rates = rates_of(&decision, &child, 700_000);
+        rates.tree.renames = 40_000;
+        rates.tree.unlinks = 40_000;
+        assert_eq!(
+            decision.feed_telemetry(&snapshot_of(rates), my_uid() + 1),
+            (0, 1)
+        );
+        assert_eq!(prompts.take_summaries_at(u64::MAX / 2).len(), 0);
+    }
+
+    #[test]
+    fn a_pass_reads_at_most_so_many_programs() {
+        let prompts = Arc::new(PromptState::new());
+        let decision = PolicyDecision::with_prompts(Policy::default(), Arc::clone(&prompts))
+            .expect("resolver");
+        let child = sleeper();
+        let rates = rates_of(&decision, &child, 20_000);
+        let many = Snapshot {
+            programs: vec![rates; TELEMETRY_PROGRAMS + 9],
+            ..Default::default()
+        };
+        let (joined, refused) = decision.feed_telemetry(&many, my_uid());
+        assert!(joined + refused <= TELEMETRY_PROGRAMS, "{joined} {refused}");
     }
 
     #[test]
@@ -1666,7 +1724,10 @@ mod tests {
             .expect("resolver");
         let child = sleeper();
         let rates = rates_of(&decision, &child, 20_000);
-        assert_eq!(decision.feed_telemetry(&snapshot_of(rates)), (1, 0));
+        assert_eq!(
+            decision.feed_telemetry(&snapshot_of(rates), my_uid()),
+            (1, 0)
+        );
         assert_eq!(prompts.take_summaries_at(u64::MAX / 2).len(), 0);
     }
 
@@ -1685,7 +1746,7 @@ mod tests {
         gone.pid = u32::MAX - 1;
         for bad in [other_file, reused, gone] {
             assert_eq!(
-                decision.feed_telemetry(&snapshot_of(bad)),
+                decision.feed_telemetry(&snapshot_of(bad), my_uid()),
                 (0, 1),
                 "{bad:?}"
             );

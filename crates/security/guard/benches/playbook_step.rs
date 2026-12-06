@@ -38,6 +38,7 @@ fn alert(n: u64, score: u32, immediate: bool) -> Alert {
         at: 0,
         suppressed: 0,
         learning: false,
+        context: false,
     }
 }
 

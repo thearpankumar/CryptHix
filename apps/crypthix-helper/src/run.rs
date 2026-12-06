@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "bpf-lsm")]
 use crate::guard;
-use crypthix_fs::helper_server::{Helper, HelperConfig};
+use crypthix_fs::helper_server::{Helper, HelperConfig, Served};
 use crypthix_fs::mounts::KernelMounts;
 
 /// How long one connection may take to say its one thing.
@@ -248,16 +248,26 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 // Nothing about the request is logged: not the path, not the user.
-                if let Err(error) = helper.serve_with(&stream, queries(&mut running)) {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "crypthix-helper: a connection ended: {error}"
-                    );
+                match helper.serve_with(&stream, queries(&mut running)) {
+                    // The mount table changed: the guard follows at once. A question about the
+                    // guard changes nothing, and does not make the helper do the whole tick
+                    // again, so a flood of them costs it no more than the answers (M-28).
+                    Ok(Served::Request) => {
+                        last_tick = Instant::now()
+                            .checked_sub(TICK)
+                            .unwrap_or_else(Instant::now);
+                    }
+                    Ok(Served::Query) => {}
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "crypthix-helper: a connection ended: {error}"
+                        );
+                        last_tick = Instant::now()
+                            .checked_sub(TICK)
+                            .unwrap_or_else(Instant::now);
+                    }
                 }
-                // The mount table changed: the guard follows at once.
-                last_tick = Instant::now()
-                    .checked_sub(TICK)
-                    .unwrap_or_else(Instant::now);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));

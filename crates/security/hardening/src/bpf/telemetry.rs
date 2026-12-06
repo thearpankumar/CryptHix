@@ -209,7 +209,8 @@ pub struct Snapshot {
     pub total_drops: u64,
     /// Processes forgotten by the cap on the table since the last tick.
     pub evicted: u64,
-    /// Events left in the ring for the next tick by the per-tick cap.
+    /// 1 when the per-tick cap was reached, so events may wait in the ring for the next tick (the
+    /// ring is not counted: taking an item consumes it), else 0.
     pub deferred: u64,
 }
 
@@ -294,47 +295,9 @@ impl Tracker {
         self.tick = self.tick.wrapping_add(1);
         let mut gains: Vec<Gain> = Vec::new();
         let mut spawned: HashMap<u32, u32> = HashMap::new();
-        for event in events.iter().take(MAX_EVENTS_PER_TICK) {
-            let key = (event.tgid, event.start_ns);
-            if event.kind == EVENT_FORK {
-                *spawned.entry(event.ptgid).or_default() += 1;
-                self.remember(
-                    event.tgid,
-                    event.ptgid,
-                    event.start_ns,
-                    event.exe,
-                    Counts::default(),
-                );
-                continue;
-            }
-            // An exec or an exit: the counts are those of the image that ends, under its program.
-            let known = self.procs.get(&key).copied();
-            let exe = known.map_or(event.exe, |p| p.exe);
-            let delta = event.counts.since(known.map_or_default(|p| p.last));
-            gains.push(Gain {
-                tgid: event.tgid,
-                ptgid: event.ptgid,
-                start_ns: event.start_ns,
-                exe,
-                delta,
-            });
-            if event.kind == EVENT_EXIT {
-                self.procs.remove(&key);
-            } else {
-                // The new image counts from zero, under the program it now runs.
-                self.remember(
-                    event.tgid,
-                    event.ptgid,
-                    event.start_ns,
-                    event.exe,
-                    Counts::default(),
-                );
-                spawned
-                    .entry(event.tgid)
-                    .and_modify(|n| *n += 1)
-                    .or_insert(1);
-            }
-        }
+        // The rows of the table come first: the loader reads them before the ring, so a row
+        // never shows more than the events that follow it explain, and an event only adds to
+        // what a row already told.
         for rate in rates {
             let known = self.procs.get(&(rate.tgid, rate.start_ns)).copied();
             // A new program in the same process starts at zero.
@@ -352,6 +315,71 @@ impl Tracker {
                 });
             }
             self.remember(rate.tgid, rate.ptgid, rate.start_ns, rate.exe, rate.counts);
+        }
+        for event in events.iter().take(MAX_EVENTS_PER_TICK) {
+            let key = (event.tgid, event.start_ns);
+            let known = self.procs.get(&key).copied();
+            if event.kind == EVENT_FORK {
+                *spawned.entry(event.ptgid).or_default() += 1;
+                // A row that was seen first already holds the child's counts: not reset to zero.
+                if known.is_none() {
+                    self.remember(
+                        event.tgid,
+                        event.ptgid,
+                        event.start_ns,
+                        event.exe,
+                        Counts::default(),
+                    );
+                }
+                continue;
+            }
+            if event.kind == EVENT_EXIT {
+                // The last counts are those of the program the process ended as.
+                let exe = known.map_or(event.exe, |p| p.exe);
+                let delta = event.counts.since(known.map_or_default(|p| p.last));
+                gains.push(Gain {
+                    tgid: event.tgid,
+                    ptgid: event.ptgid,
+                    start_ns: event.start_ns,
+                    exe,
+                    delta,
+                });
+                self.procs.remove(&key);
+                continue;
+            }
+            // An exec: the counts are those of the image that ends, which only an earlier row
+            // names. With no row, or a row already under the new program (it was seen before
+            // its event), the old image's program is unknown: its counts are not credited to
+            // the new one, which loses at most one tick of them and never mis-credits.
+            if let Some(old) = known.filter(|p| p.exe != event.exe) {
+                gains.push(Gain {
+                    tgid: event.tgid,
+                    ptgid: event.ptgid,
+                    start_ns: event.start_ns,
+                    exe: old.exe,
+                    delta: event.counts.since(old.last),
+                });
+                // The new image counts from zero, under the program it now runs.
+                self.remember(
+                    event.tgid,
+                    event.ptgid,
+                    event.start_ns,
+                    event.exe,
+                    Counts::default(),
+                );
+            } else if known.is_none() {
+                self.remember(
+                    event.tgid,
+                    event.ptgid,
+                    event.start_ns,
+                    event.exe,
+                    Counts::default(),
+                );
+            }
+            spawned
+                .entry(event.tgid)
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
         }
         let evicted = self.evict();
         let mut snapshot = self.summarise(&gains, &spawned);
@@ -383,18 +411,21 @@ impl Tracker {
     }
 
     fn evict(&mut self) -> u64 {
-        let mut evicted = 0;
-        while self.procs.len() > MAX_PROCESSES {
-            let oldest = self
-                .procs
-                .iter()
-                .min_by_key(|(key, p)| (p.seen, key.1))
-                .map(|(key, _)| *key);
-            let Some(key) = oldest else { break };
-            self.procs.remove(&key);
-            evicted += 1;
+        let over = self.procs.len().saturating_sub(MAX_PROCESSES);
+        if over == 0 {
+            return 0;
         }
-        evicted
+        // One pass: the `over` least recently seen go together, not one scan for each.
+        let mut ages: Vec<(u64, u64, u32)> = self
+            .procs
+            .iter()
+            .map(|(key, p)| (p.seen, key.1, key.0))
+            .collect();
+        ages.select_nth_unstable(over - 1);
+        for (_, start, tgid) in ages.iter().take(over) {
+            self.procs.remove(&(*tgid, *start));
+        }
+        u64::try_from(over).unwrap_or(u64::MAX)
     }
 
     fn summarise(&self, gains: &[Gain], spawned: &HashMap<u32, u32>) -> Snapshot {
@@ -453,7 +484,8 @@ pub const WIRE_HEADER: usize = 40;
 
 impl Snapshot {
     /// The bytes the helper sends: a header of `new_drops`, `total_drops`, `folded`, `deferred`
-    /// (u64 big-endian each) and the number of entries (u32), then 56 bytes for each program.
+    /// (u64 big-endian each), the number of entries and `evicted` (u32 each, the second one held at
+    /// `u32::MAX`), then 56 bytes for each program, whose last four bytes are zero.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(WIRE_HEADER + self.programs.len() * WIRE_ENTRY);
@@ -462,7 +494,8 @@ impl Snapshot {
         }
         let count = u32::try_from(self.programs.len().min(MAX_PROGRAMS)).unwrap_or(0);
         out.extend_from_slice(&count.to_be_bytes());
-        out.extend_from_slice(&[0; 4]);
+        let evicted = u32::try_from(self.evicted).unwrap_or(u32::MAX);
+        out.extend_from_slice(&evicted.to_be_bytes());
         for p in self.programs.iter().take(MAX_PROGRAMS) {
             out.extend_from_slice(&p.exe.dev.to_be_bytes());
             out.extend_from_slice(&p.pid.to_be_bytes());
@@ -482,7 +515,8 @@ impl Snapshot {
     ///
     /// # Errors
     ///
-    /// [`BadRecord`] for any other length or a count over [`MAX_PROGRAMS`].
+    /// [`BadRecord`] for any other length, a count over [`MAX_PROGRAMS`] or a padding word that is
+    /// not zero.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BadRecord> {
         let be64 = |at: usize| {
             let mut eight = [0_u8; 8];
@@ -499,6 +533,10 @@ impl Snapshot {
         }
         let count = usize::try_from(be32(32)).map_err(|_| BadRecord)?;
         if count > MAX_PROGRAMS || bytes.len() != WIRE_HEADER + count * WIRE_ENTRY {
+            return Err(BadRecord);
+        }
+        // The one padding word of an entry is zero: two byte strings are never one snapshot.
+        if (0..count).any(|i| be32(WIRE_HEADER + i * WIRE_ENTRY + 52) != 0) {
             return Err(BadRecord);
         }
         let programs = (0..count)
@@ -530,7 +568,7 @@ impl Snapshot {
             folded: be64(16),
             new_drops: be64(0),
             total_drops: be64(8),
-            evicted: 0,
+            evicted: u64::from(be32(36)),
             deferred: be64(24),
         })
     }
@@ -570,6 +608,116 @@ mod tests {
         b[44..48].copy_from_slice(&2_u32.to_ne_bytes());
         b[48..52].copy_from_slice(&3_u32.to_ne_bytes());
         b
+    }
+
+    fn event_of(kind: u32, r: &Rate, ino: u64, opens: u32) -> Event {
+        Event {
+            kind,
+            tgid: r.tgid,
+            ptgid: r.ptgid,
+            start_ns: r.start_ns,
+            exe: exe(ino),
+            counts: Counts {
+                opens,
+                renames: 0,
+                unlinks: 0,
+            },
+        }
+    }
+
+    fn opens_of(snap: &Snapshot, ino: u64) -> u32 {
+        snap.programs
+            .iter()
+            .find(|p| p.exe == exe(ino))
+            .map_or(0, |p| p.own.opens)
+    }
+
+    #[test]
+    fn a_row_seen_one_tick_before_its_fork_event_is_not_counted_twice() {
+        let mut tracker = Tracker::new();
+        let child = rate(50, 10, 2, 8);
+        let first = tracker.tick(&[], &[child], 0, 0);
+        assert_eq!(opens_of(&first, 2), 8);
+        // The fork event arrives a tick late and the row now shows 11.
+        let fork = event_of(EVENT_FORK, &child, 2, 0);
+        let more = rate(50, 10, 2, 11);
+        let second = tracker.tick(&[fork], &[more], 0, 0);
+        assert_eq!(
+            opens_of(&second, 2),
+            3,
+            "only the new opens, not all 11 again"
+        );
+    }
+
+    #[test]
+    fn a_row_seen_one_tick_before_its_exec_event_does_not_credit_the_old_image_to_the_new() {
+        let mut tracker = Tracker::new();
+        // The process ran program 1, then exec'd program 2: its row under 2 is seen first.
+        let old = rate(60, 10, 1, 40);
+        tracker.tick(&[], &[old], 0, 0);
+        let after = rate(60, 10, 2, 3);
+        let first = tracker.tick(&[], &[after], 0, 0);
+        assert_eq!(opens_of(&first, 2), 3);
+        // The exec event arrives later and holds the old image's counts (40 plus a few more).
+        let exec = event_of(EVENT_EXEC, &after, 2, 45);
+        let second = tracker.tick(&[exec], &[rate(60, 10, 2, 5)], 0, 0);
+        assert_eq!(
+            opens_of(&second, 2),
+            2,
+            "program 2 gets only its own two new opens"
+        );
+        assert_eq!(
+            opens_of(&second, 1),
+            0,
+            "nothing is invented for the old image"
+        );
+    }
+
+    #[test]
+    fn an_exec_after_its_row_credits_the_old_image_to_the_old_program() {
+        let mut tracker = Tracker::new();
+        let old = rate(61, 10, 1, 40);
+        tracker.tick(&[], &[old], 0, 0);
+        let exec = event_of(EVENT_EXEC, &old, 2, 45);
+        let snap = tracker.tick(&[exec], &[], 0, 0);
+        assert_eq!(opens_of(&snap, 1), 5);
+        assert_eq!(opens_of(&snap, 2), 0);
+    }
+
+    #[test]
+    fn a_storm_of_new_processes_evicts_the_oldest_in_one_pass_and_counts_them() {
+        let mut tracker = Tracker::new();
+        let first: Vec<Rate> = (0..u32::try_from(MAX_PROCESSES).expect("small"))
+            .map(|n| rate(1000 + n, 1, 1, 1))
+            .collect();
+        tracker.tick(&[], &first, 0, 0);
+        let storm: Vec<Rate> = (0..u32::try_from(MAX_EVENTS_PER_TICK).expect("small"))
+            .map(|n| rate(100_000 + n, 1, 1, 1))
+            .collect();
+        let started = std::time::Instant::now();
+        let snap = tracker.tick(&[], &storm, 0, 0);
+        assert_eq!(tracker.len(), MAX_PROCESSES);
+        assert_eq!(
+            snap.evicted,
+            u64::try_from(MAX_EVENTS_PER_TICK).expect("small")
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "one pass, not a scan for each process"
+        );
+    }
+
+    #[test]
+    fn evicted_travels_and_a_padding_word_that_is_not_zero_is_refused() {
+        let mut tracker = Tracker::new();
+        let mut snap = tracker.tick(&[], &[rate(10, 1, 1, 5)], 0, 0);
+        snap.evicted = 77;
+        let bytes = snap.to_bytes();
+        assert_eq!(Snapshot::from_bytes(&bytes).expect("reads").evicted, 77);
+        let mut bad = bytes;
+        let last = bad.len() - 1;
+        bad[last] = 1;
+        assert!(Snapshot::from_bytes(&bad).is_err(), "padding is zero");
     }
 
     #[test]

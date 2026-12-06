@@ -14,7 +14,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,13 +45,16 @@ use crypthix_vault::snapshot::{At, RestoreScope, SnapshotInfo};
 
 use crate::layout::{LayoutError, StoreRoot};
 use crypthix_fs::vault_backend::SharedVault;
+use crypthix_hardening::bpf::status::STATUS_FILE;
+use crypthix_hardening::bpf::watch::Watch;
 
 use crypthix_api::request::Offer as ApiOffer;
 
 use crate::approve::{self, Decider, Offer, Who};
-use crate::holder_admin::{self, AdminLink, VaultLedger};
+use crate::holder_admin::{self, AdminLink, Clocks, VaultLedger};
 use crate::holder_incident;
 use crate::holder_rollback;
+use crate::mode::{GuardView, read_guard};
 use crate::mount::{self, Mounted, Mounter};
 use crate::startup;
 
@@ -337,7 +340,14 @@ pub(crate) struct Shared {
 const DENIAL_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the root helper is asked whether its guard is whole (O4, M-28).
+#[cfg(not(test))]
 const GUARD_EVERY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const GUARD_EVERY: Duration = Duration::from_millis(100);
+
+/// Whether the guard has been whole at any look since the daemon started: a guard that never was
+/// (a machine with no BPF-LSM or no helper) is not one that was lost.
+static GUARD_EVER_WHOLE: AtomicBool = AtomicBool::new(false);
 /// How often the tainted projects an agent's writes made go to the log (M-24).
 const TAINT_EVERY: Duration = Duration::from_secs(2);
 
@@ -1188,18 +1198,25 @@ struct Flushes {
     denials_at: Instant,
     taint_at: Instant,
     /// The watch on the helper's guard, and when it looks next.
-    guard: crypthix_hardening::bpf::watch::Watch,
+    guard: Watch,
     guard_at: Instant,
 }
 
 impl Flushes {
     fn new() -> Self {
+        Self::resumed(GUARD_EVER_WHOLE.load(Ordering::Relaxed))
+    }
+
+    /// Flushes of a session that starts knowing whether the guard was whole earlier.
+    fn resumed(guard_was_whole: bool) -> Self {
         Self {
             denials: Vec::new(),
             taint: Vec::new(),
             denials_at: Instant::now() + DENIAL_EVERY,
             taint_at: Instant::now() + TAINT_EVERY,
-            guard: crypthix_hardening::bpf::watch::Watch::new(),
+            // A guard that was whole earlier in the daemon's life and is down when this vault
+            // opens is a loss to tell in this vault's log too.
+            guard: Watch::resumed(guard_was_whole),
             guard_at: Instant::now(),
         }
     }
@@ -1213,23 +1230,33 @@ impl Flushes {
             self.taint_at = Instant::now() + TAINT_EVERY;
         }
         if Instant::now() >= self.guard_at {
-            // The loss of the guard is an entry like any alert and goes out with them; the
-            // look costs one short question on the helper's socket and never blocks service.
-            let view = crate::mode::read_guard(
-                &duty.shared.helper,
-                &duty
-                    .shared
-                    .helper
-                    .with_file_name(crypthix_hardening::bpf::status::STATUS_FILE),
-            );
-            if holder_admin::guard_heartbeat(&mut self.guard, &view, now(), &mut self.denials) {
-                flush_denials(duty, vault, summary, &mut self.denials);
-            }
+            self.look_at_guard(duty, vault, summary);
             self.guard_at = Instant::now() + GUARD_EVERY;
         }
         if Instant::now() >= self.denials_at {
             flush_denials(duty, vault, summary, &mut self.denials);
             self.denials_at = Instant::now() + DENIAL_EVERY;
+        }
+    }
+
+    /// One look at the helper's guard. The loss of a guard that was whole is an entry like any
+    /// alert and goes out with them. The question has a short deadline of its own and a helper
+    /// that does not answer is a guard that is down, so the look never holds the owner thread
+    /// for long and never stops service (M-28).
+    fn look_at_guard(&mut self, duty: &Duty, vault: &SharedVault, summary: &SharedSummary) {
+        let view = read_guard(
+            &duty.shared.helper,
+            &duty.shared.helper.with_file_name(STATUS_FILE),
+        );
+        if view == GuardView::Whole {
+            GUARD_EVER_WHOLE.store(true, Ordering::Relaxed);
+        }
+        let clocks = Clocks {
+            monotonic: duty.shared.started.elapsed().as_secs(),
+            wall: now(),
+        };
+        if holder_admin::guard_heartbeat(&mut self.guard, &view, clocks, &mut self.denials) {
+            flush_denials(duty, vault, summary, &mut self.denials);
         }
     }
 
@@ -3037,6 +3064,115 @@ mod tests {
             presence: Mutex::new(PresenceGate::new()),
             started: Instant::now(),
         })
+    }
+
+    /// A fake helper that answers one guard question for each entry of `says` and then ends.
+    fn helper_saying(name: &str, says: Vec<bool>) -> (PathBuf, std::thread::JoinHandle<()>) {
+        use crypthix_fs::guard_proto::GuardQueries;
+        use crypthix_fs::helper_server::{Helper, HelperConfig};
+        use crypthix_fs::mounts::{MountOps, UnmountError};
+        use crypthix_hardening::bpf::layout::ExecRecord;
+        use crypthix_hardening::bpf::telemetry::Snapshot;
+        struct NoMounts;
+        impl MountOps for NoMounts {
+            fn mount(&mut self, _: &OwnedFd, _: u32, _: u32) -> std::io::Result<OwnedFd> {
+                Err(std::io::Error::other("no mounts"))
+            }
+            fn unmount(&mut self, _: u32, _: &[u8]) -> Result<(), UnmountError> {
+                Err(UnmountError::NotMounted)
+            }
+        }
+        struct Says(bool);
+        impl GuardQueries for Says {
+            fn guard_status(&mut self) -> (bool, String) {
+                (
+                    self.0,
+                    if self.0 {
+                        String::new()
+                    } else {
+                        "a pin is gone".to_owned()
+                    },
+                )
+            }
+            fn exec_record(&mut self, _: u32, _: u64) -> Result<Option<ExecRecord>, String> {
+                Ok(None)
+            }
+            fn telemetry(&mut self) -> Result<Snapshot, String> {
+                Err("none".to_owned())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("chx-hb-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let socket = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let uid = rustix::process::getuid().as_raw();
+        let thread = std::thread::spawn(move || {
+            let mut helper = Helper::new(
+                HelperConfig {
+                    store_root: "/nonexistent".into(),
+                    store_uid: 0,
+                    daemon_uid: uid,
+                    daemon_exe: None,
+                },
+                NoMounts,
+            );
+            for whole in says {
+                let (stream, _) = listener.accept().expect("accept");
+                let _ = helper.serve_with(&stream, Some(&mut Says(whole)));
+            }
+        });
+        (socket, thread)
+    }
+
+    /// The loss of a guard that was whole, seen by the owner thread's look, is one entry for the
+    /// log, once, and the look after it tells nothing more (M-28). The vault here is gone, so
+    /// the append is refused and the entry stays in the backlog, which is where `crypthix log`'s
+    /// entry starts: the append itself is the one every alert takes.
+    #[test]
+    fn the_owner_threads_look_tells_the_loss_of_a_whole_guard_once() {
+        let (socket, helper) = helper_saying("loss", vec![true, false, false]);
+        let shared = shared_with_helper(false, socket);
+        let duty = Duty {
+            shared: Arc::clone(&shared),
+            uid: 1000,
+        };
+        let vault: SharedVault = Arc::new(Mutex::new(None));
+        let summary: SharedSummary = Arc::new(Mutex::new(None));
+        let mut flushes = Flushes::resumed(false);
+        flushes.look_at_guard(&duty, &vault, &summary);
+        assert!(flushes.denials.is_empty(), "a whole guard tells nothing");
+        assert!(GUARD_EVER_WHOLE.load(Ordering::Relaxed));
+        flushes.look_at_guard(&duty, &vault, &summary);
+        assert_eq!(flushes.denials.len(), 1, "the loss is one entry");
+        flushes.look_at_guard(&duty, &vault, &summary);
+        assert_eq!(flushes.denials.len(), 1, "told once, not at each look");
+        helper.join().expect("helper");
+        // The daemon went on serving: nothing here stopped or refused anything.
+    }
+
+    /// A vault opened while the guard is down, after the guard was whole earlier in the daemon's
+    /// life, writes its entry at once; one opened on a machine that never had a guard writes none.
+    #[test]
+    fn a_vault_opened_while_the_guard_is_down_tells_it_only_if_it_was_whole_before() {
+        let (socket, helper) = helper_saying("open", vec![false, false]);
+        let shared = shared_with_helper(false, socket);
+        let duty = Duty {
+            shared: Arc::clone(&shared),
+            uid: 1000,
+        };
+        let vault: SharedVault = Arc::new(Mutex::new(None));
+        let summary: SharedSummary = Arc::new(Mutex::new(None));
+        let mut flushes = Flushes::resumed(true);
+        flushes.look_at_guard(&duty, &vault, &summary);
+        assert_eq!(flushes.denials.len(), 1);
+        let mut never = Flushes::resumed(false);
+        never.look_at_guard(&duty, &vault, &summary);
+        assert!(
+            never.denials.is_empty(),
+            "no guard ever: a degraded machine, no loss"
+        );
+        helper.join().expect("helper");
     }
 
     /// Each unlock starts the leak notices of the decider afresh (A9, M-27).

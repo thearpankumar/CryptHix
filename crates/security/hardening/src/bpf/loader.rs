@@ -28,7 +28,7 @@ use super::layout::{
     HB_TASK_KILL, MAP_NAMES, PROGRAM_NAMES, TELE_PROGRAMS, TeleKind,
 };
 use super::object::GUARD;
-use super::telemetry::{Event, MAX_EVENTS_PER_TICK, RATES_SIZE, Rate};
+use super::telemetry::{BadRecord, Event, MAX_EVENTS_PER_TICK, RATES_SIZE, Rate};
 
 /// Where the pins go.
 pub const PIN_DIR: &str = "/sys/fs/bpf/crypthix";
@@ -68,9 +68,11 @@ pub struct TelemetryRead {
     pub events: Vec<Event>,
     /// The counts of the live processes.
     pub rates: Vec<Rate>,
-    /// The events the ring buffer could not take, since the programs were loaded.
+    /// The events the ring buffer could not take and the records that were not events, since
+    /// the programs were loaded.
     pub drops: u64,
-    /// 1 when the read stopped at its cap with events left (at least that many), else 0.
+    /// 1 when the read stopped at its cap, so more events may wait (the ring is not counted:
+    /// taking an item consumes it), else 0.
     pub left_in_ring: u64,
 }
 
@@ -88,6 +90,8 @@ pub struct Guard {
     ebpf: Ebpf,
     /// The telemetry's ring buffer, once [`Guard::start_telemetry`] has run.
     ring: Option<RingBuf<MapData>>,
+    /// Ring records that were not events, since the programs were loaded.
+    malformed: u64,
     attached: Vec<Attached>,
     pin_dir: PathBuf,
 }
@@ -230,6 +234,7 @@ impl Guard {
         Ok(Self {
             ebpf,
             ring: None,
+            malformed: 0,
             attached,
             pin_dir: dir.clone(),
         })
@@ -476,18 +481,6 @@ impl Guard {
     ///
     /// The system's reason, or that the telemetry was not started.
     pub fn read_telemetry(&mut self) -> Result<TelemetryRead, String> {
-        let ring = self.ring.as_mut().ok_or("the telemetry is not started")?;
-        let mut events = Vec::new();
-        let mut capped = false;
-        while let Some(item) = ring.next() {
-            if events.len() >= MAX_EVENTS_PER_TICK {
-                capped = true;
-                break;
-            }
-            if let Ok(event) = Event::parse(&item) {
-                events.push(event);
-            }
-        }
         let rates = {
             let map = self.map("tele_rates")?;
             let hash: BpfHash<_, u32, [u8; RATES_SIZE]> =
@@ -506,10 +499,26 @@ impl Guard {
             let array: Array<_, u64> = Array::try_from(map).map_err(text("map"))?;
             array.get(&0, 0).map_err(text("the drop counter"))?
         };
+        // The rates are read before the ring, so an event the ring holds is never older than a
+        // row of the table: the tracker takes the rows first and the events after them.
+        let ring = self.ring.as_mut().ok_or("the telemetry is not started")?;
+        let mut events = Vec::new();
+        let mut read = 0_usize;
+        // The cap is tested before the next item is taken: an item that is taken is consumed.
+        while read < MAX_EVENTS_PER_TICK {
+            let Some(item) = ring.next() else { break };
+            read += 1;
+            match Event::parse(&item) {
+                Ok(event) => events.push(event),
+                // A record that is not an event is one the model never saw: counted as lost.
+                Err(BadRecord) => self.malformed += 1,
+            }
+        }
+        let capped = read >= MAX_EVENTS_PER_TICK;
         Ok(TelemetryRead {
             events,
             rates,
-            drops,
+            drops: drops.saturating_add(self.malformed),
             left_in_ring: u64::from(capped),
         })
     }

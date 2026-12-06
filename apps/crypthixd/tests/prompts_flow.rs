@@ -532,6 +532,7 @@ fn freeze(admin: &Admin, uid: u32, program: u8) {
             at: 0,
             suppressed: 0,
             learning: false,
+            context: false,
         },
         &[9; 32],
     );

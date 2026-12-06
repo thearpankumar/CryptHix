@@ -8,7 +8,6 @@
 //! answer is the status byte of [`Status`](crate::helper_proto::Status) and the payload, each
 //! with a fixed bound.
 
-use crypthix_hardening::bpf::exec_check::NS_PER_TICK;
 use crypthix_hardening::bpf::layout::{EXEC_RECORD_SIZE, ExecRecord};
 use crypthix_hardening::bpf::telemetry::{MAX_PROGRAMS, Snapshot, WIRE_ENTRY, WIRE_HEADER};
 
@@ -154,12 +153,16 @@ pub fn encode_record(record: Option<&ExecRecord>) -> Vec<u8> {
     out
 }
 
+/// The latest time since boot that a record may name: ten years. The helper writes the boot
+/// clock, so a record beyond this is not one it made.
+pub const MAX_RECORD_AGE_NS: u64 = 10 * 366 * 24 * 3600 * 1_000_000_000;
+
 /// Reads an exec-record answer's payload.
 ///
 /// # Errors
 ///
 /// [`BadRequest`] for a payload of any other length or flag, a record with no kind and a record
-/// made at a time that is not a whole tick count (the helper writes the boot clock).
+/// made later than [`MAX_RECORD_AGE_NS`] after boot.
 pub fn decode_record(payload: &[u8]) -> Result<Option<ExecRecord>, BadRequest> {
     match payload {
         [0] => Ok(None),
@@ -167,8 +170,7 @@ pub fn decode_record(payload: &[u8]) -> Result<Option<ExecRecord>, BadRequest> {
             let mut bytes = [0_u8; EXEC_RECORD_SIZE];
             bytes.copy_from_slice(rest);
             let record = ExecRecord::from_bytes(&bytes);
-            // A record that cannot lie in the tick count of any process is not one.
-            if record.kind == 0 || record.at_ns / NS_PER_TICK == u64::MAX {
+            if record.kind == 0 || record.at_ns > MAX_RECORD_AGE_NS {
                 return Err(BadRequest);
             }
             Ok(Some(record))
@@ -272,9 +274,18 @@ mod tests {
         assert_eq!(decode_record(&[&bytes[..], &[0]].concat()), Err(BadRequest));
         assert_eq!(decode_record(&[2]), Err(BadRequest));
         assert_eq!(decode_record(&[]), Err(BadRequest));
-        let mut no_kind = bytes;
+        let mut no_kind = bytes.clone();
         no_kind[5..9].copy_from_slice(&0_u32.to_ne_bytes());
         assert_eq!(decode_record(&no_kind), Err(BadRequest));
+        // The time at its bound and one above.
+        let at = |ns: u64| {
+            encode_record(Some(&ExecRecord {
+                at_ns: ns,
+                ..record
+            }))
+        };
+        assert!(decode_record(&at(MAX_RECORD_AGE_NS)).is_ok());
+        assert_eq!(decode_record(&at(MAX_RECORD_AGE_NS + 1)), Err(BadRequest));
     }
 
     #[test]
