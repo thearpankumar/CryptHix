@@ -34,7 +34,7 @@ const MIN_SEEDS: [(&str, usize); 50] = [
     ("store_key", 64),
     ("config_toml", 5),
     ("id_text", 30),
-    ("cli_args", 48),
+    ("cli_args", 53),
     ("cx_open", 105),
     ("verifying_key", 3),
     ("inner_plaintext", 19),
@@ -86,7 +86,7 @@ const MIN_SEEDS: [(&str, usize); 50] = [
     ("snapshot_lock", 46),
     // The requests of the API (every method, each limit at its value and one above, and the
     // mistakes), the answers a caller reads and the messages between the daemon's processes.
-    ("api_message", 193),
+    ("api_message", 216),
     // The policy and `/proc` targets have no vector files: `tests/policy_replay.rs` gives them
     // their own inputs, at their limits and one over.
     ("policy_toml", 0),
@@ -107,17 +107,19 @@ const MIN_SEEDS: [(&str, usize); 50] = [
     ("logind_message", 0),
     // The details of approvals, refused attempts and deny summaries, each limit at its value and
     // one over, with an unknown critical key and an unknown ordinary one.
-    ("admin_details", 63),
+    ("admin_details", 64),
     // `guard.toml`: every key, each bound at its value and one over, the mistakes, and the file
     // at its size limit and one byte over.
     ("guard_toml", 16),
-    // The webhook sender's stored notice, URL, status line and signature headers have no vector
-    // files: `tests/webhook_replay.rs` gives them their own inputs, at their limits and one over.
-    ("notice_decode", 0),
+    // The webhook sender's stored notice, URL, status line, signature headers, list of
+    // destinations and link messages: the generator's seeds (every notice kind, the program bound
+    // of eight and one over, each URL, status line and header at its limit and one over, signatures
+    // made by an independent HMAC) and `tests/webhook_replay.rs`, which has its own inputs too.
+    ("notice_decode", 25),
     // The notifier link's frames: the generator's streams at 0, 1 and 24 KiB bytes and one over,
     // two frames, a length of 2^24 and of 2^32 - 1, and cuts.
     ("notifier_link", 14),
-    ("webhook_text", 0),
+    ("webhook_text", 63),
 ];
 
 #[test]
@@ -783,6 +785,8 @@ fn admin_details_on_the_keys_and_actions_of_the_snapshot_lock() {
     assert_eq!(settings.action, ProtectedAction::GuardSettings);
     let backend = record("admin-backend-retention").expect("reads");
     assert_eq!(backend.action, ProtectedAction::BackendRetention);
+    let key = record("admin-notify-key").expect("reads");
+    assert_eq!(key.action, ProtectedAction::NotifyKey);
     // Windows of two or four numbers, a snapshot number that is text and an action no one has
     // are refused.
     for name in [

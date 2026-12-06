@@ -123,11 +123,16 @@ pub enum ProtectedAction {
     /// written: the hash of the new list's text (the hash of an empty text when the last
     /// destination was removed). The text, which may hold a secret URL, is never in the log.
     NotifyConfig,
+    /// The signing key of one notice destination was shown to its owner (K-1): a receiver cannot
+    /// check a notice without it, and anyone who has it can forge notices, so showing it needs
+    /// presence and is logged. Only key -9 is written: the hash of the destination's ID under
+    /// the action's tag, and never a key byte.
+    NotifyKey,
 }
 
 impl ProtectedAction {
     /// Every kind, in code order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::PolicyLoosen,
         Self::PolicyTighten,
         Self::AlwaysApproval,
@@ -148,6 +153,7 @@ impl ProtectedAction {
         Self::TpmRemove,
         Self::TpmReseal,
         Self::NotifyConfig,
+        Self::NotifyKey,
     ];
 
     /// The code in a log entry and on the API.
@@ -174,6 +180,7 @@ impl ProtectedAction {
             Self::TpmRemove => 18,
             Self::TpmReseal => 19,
             Self::NotifyConfig => 20,
+            Self::NotifyKey => 21,
         }
     }
 
@@ -217,6 +224,7 @@ impl ProtectedAction {
             Self::TpmRemove => "tpm-remove",
             Self::TpmReseal => "tpm-reseal",
             Self::NotifyConfig => "notify-config",
+            Self::NotifyKey => "notify-key",
         }
     }
 }
@@ -838,9 +846,9 @@ mod tests {
         let mut bad = record();
         bad.approver_uid = 1;
         let mut bytes = bad.encode().expect("encodes");
-        // Key -1 holds the action code at bytes[2]; 0x15 is no action.
+        // Key -1 holds the action code at bytes[2]; 22 is no action.
         assert_eq!(bytes[1], 0x20);
-        bytes[2] = 21;
+        bytes[2] = 22;
         assert_eq!(AdminRecord::decode(&bytes), Err(FormatError::Schema));
         assert_eq!(AdminRecord::decode(&[0xa0]), Err(FormatError::Schema));
         assert!(describe_admin(KIND_APPROVAL, &[0xa0]).is_none());
@@ -862,7 +870,11 @@ mod tests {
             assert_eq!(ProtectedAction::from_code(action.code()), Some(action));
         }
         assert_eq!(ProtectedAction::from_code(0), None);
-        assert_eq!(ProtectedAction::from_code(21), None);
+        assert_eq!(ProtectedAction::from_code(22), None);
+        assert_eq!(
+            ProtectedAction::from_code(21),
+            Some(ProtectedAction::NotifyKey)
+        );
         assert_eq!(
             ProtectedAction::from_code(20),
             Some(ProtectedAction::NotifyConfig)
@@ -886,7 +898,7 @@ mod tests {
         // Every future kind is defined here with its own distinct code.
         let mut codes: Vec<u8> = ProtectedAction::ALL.iter().map(|a| a.code()).collect();
         codes.dedup();
-        assert_eq!(codes.len(), 20);
+        assert_eq!(codes.len(), 21);
     }
 
     fn taint_record(action: ProtectedAction, taint: TaintSet) -> AdminRecord {
@@ -1249,6 +1261,21 @@ mod tests {
         assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
         let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
         assert!(line.starts_with("Approval notify-config"), "{line}");
+    }
+
+    #[test]
+    fn showing_a_destinations_key_needs_presence_and_writes_only_a_hash() {
+        // K-1: whoever holds the key can forge notices, so showing it is a protected action.
+        assert!(ProtectedAction::NotifyKey.requires_presence());
+        assert_eq!(ProtectedAction::NotifyKey.code(), 21);
+        assert_eq!(ProtectedAction::NotifyKey.name(), "notify-key");
+        let mut r = record();
+        r.action = ProtectedAction::NotifyKey;
+        r.policy = Some([8; 32]);
+        let bytes = r.encode().expect("encodes");
+        assert_eq!(AdminRecord::decode(&bytes).expect("decodes"), r);
+        let line = describe_admin(KIND_APPROVAL, &bytes).expect("described");
+        assert!(line.starts_with("Approval notify-key"), "{line}");
     }
 
     #[test]

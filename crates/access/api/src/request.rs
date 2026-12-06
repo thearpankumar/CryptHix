@@ -518,7 +518,9 @@ pub enum Request {
     NotifyList,
     /// Adds a destination for notices (M4, M-163), a protected action: presence (one descriptor
     /// with the passphrase unless `polkit`) and a signed entry that names the new list by its
-    /// hash. The daemon makes the destination's ID.
+    /// hash. The daemon makes the destination's ID. The last descriptor is the write end of a
+    /// pipe that the caller reads: the daemon writes the destination's signing key to it as text
+    /// once the change has landed (K-1), so the key never travels in an answer.
     NotifyAdd {
         /// `generic`, `slack` or `siem`.
         format: String,
@@ -542,6 +544,17 @@ pub enum Request {
     NotifyTest {
         /// The destination's ID, or none for all.
         id: Option<[u8; 16]>,
+    },
+    /// Shows a destination's signing key once more (K-1), a protected action like
+    /// [`Request::NotifyAdd`]: presence (one descriptor with the passphrase unless `polkit`), a
+    /// signed entry that names the destination and holds no key, and then the key as text on the
+    /// last descriptor, the write end of a pipe that the caller reads. It goes only to the user
+    /// whose vault the destination is in, so another user's request names no destination.
+    NotifyKey {
+        /// The destination's ID, as `notify list` shows it.
+        id: [u8; 16],
+        /// Whether presence is shown through polkit instead of the passphrase.
+        polkit: bool,
     },
 }
 
@@ -710,16 +723,18 @@ impl Request {
             | Request::IncidentRotate { polkit: false, .. }
             | Request::IncidentRevoke { polkit: false, .. }
             | Request::AgentAdd { polkit: false, .. } => 1,
-            Request::TpmEnrol { polkit, .. } => {
+            // The presence pipe unless polkit, and one more: a TPM request's secrets, or the pipe
+            // a destination's key is written to (K-1).
+            Request::TpmEnrol { polkit, .. }
+            | Request::NotifyAdd { polkit, .. }
+            | Request::NotifyKey { polkit, .. } => {
                 if *polkit {
                     1
                 } else {
                     2
                 }
             }
-            Request::TpmRemove { polkit }
-            | Request::NotifyAdd { polkit, .. }
-            | Request::NotifyRemove { polkit, .. } => {
+            Request::TpmRemove { polkit } | Request::NotifyRemove { polkit, .. } => {
                 if *polkit {
                     0
                 } else {
@@ -877,7 +892,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "tpm_reseal" => &["states", "pin", "polkit"],
         "unlock_tpm" => &["pin"],
         "notify_add" => &["format", "url", "polkit"],
-        "notify_remove" => &["destination", "polkit"],
+        "notify_remove" | "notify_key" => &["destination", "polkit"],
         "notify_test" => &["destination"],
         "put" => &["path", "secret"],
         "get" | "mount" | "unmount" => &["path"],
@@ -1200,6 +1215,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<(u64, Request), RequestError> {
             id: id16_from_hex(text(&value, "destination")?).ok_or(RequestError::Schema)?,
             polkit: flag("polkit")?,
         },
+        "notify_key" => Request::NotifyKey {
+            id: id16_from_hex(text(&value, "destination")?).ok_or(RequestError::Schema)?,
+            polkit: flag("polkit")?,
+        },
         "notify_test" => Request::NotifyTest {
             id: match optional_text(&value, "destination")? {
                 None => None,
@@ -1446,6 +1465,13 @@ pub fn render_request(id: u64, request: &Request) -> Vec<u8> {
         ),
         Request::NotifyRemove { id, polkit } => (
             "notify_remove",
+            vec![
+                ("destination", Field::Str(id16_hex(id))),
+                ("polkit", Field::Bool(*polkit)),
+            ],
+        ),
+        Request::NotifyKey { id, polkit } => (
+            "notify_key",
             vec![
                 ("destination", Field::Str(id16_hex(id))),
                 ("polkit", Field::Bool(*polkit)),
@@ -2625,6 +2651,8 @@ mod tests {
             },
             Request::NotifyRemove { id, polkit: false },
             Request::NotifyRemove { id, polkit: true },
+            Request::NotifyKey { id, polkit: false },
+            Request::NotifyKey { id, polkit: true },
             Request::NotifyTest { id: None },
             Request::NotifyTest { id: Some(id) },
         ] {
@@ -2649,6 +2677,9 @@ mod tests {
             r#"{"id":1,"method":"notify_add","format":"slack","url":"https://a.org/","polkit":1}"#,
             r#"{"id":1,"method":"notify_remove"}"#,
             r#"{"id":1,"method":"notify_remove","destination":"abcd"}"#,
+            r#"{"id":1,"method":"notify_key"}"#,
+            r#"{"id":1,"method":"notify_key","destination":"abcd"}"#,
+            r#"{"id":1,"method":"notify_key","destination":"00000000000000000000000000000000"}"#,
             r#"{"id":1,"method":"notify_test","destination":"zz"}"#,
             r#"{"id":1,"method":"notify_test","destination":5}"#,
             r#"{"id":1,"method":"notify_list","polkit":true}"#,
@@ -2662,8 +2693,11 @@ mod tests {
                 url: String::new(),
                 polkit: false
             }),
-            1
+            2
         );
+        // K-1: the pipe the key is written to comes after the presence pipe, if there is one.
+        assert_eq!(descriptors(Request::NotifyKey { id, polkit: false }), 2);
+        assert_eq!(descriptors(Request::NotifyKey { id, polkit: true }), 1);
         assert_eq!(descriptors(Request::NotifyRemove { id, polkit: true }), 0);
         assert_eq!(descriptors(Request::NotifyTest { id: None }), 0);
         assert_eq!(descriptors(Request::NotifyList), 0);

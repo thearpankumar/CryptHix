@@ -267,6 +267,7 @@ fn check_meaning(
         Request::NotifyList
         | Request::NotifyAdd { .. }
         | Request::NotifyRemove { .. }
+        | Request::NotifyKey { .. }
         | Request::NotifyTest { .. } => {
             check_notify(object, method, request);
         }
@@ -394,6 +395,18 @@ fn check_notify(
         }
         Request::NotifyRemove { id, polkit } => {
             assert_eq!(method, "notify_remove");
+            assert_eq!(text("destination"), Some(hex(id).as_str()));
+            assert_ne!(*id, [0; 16]);
+            assert_eq!(
+                object
+                    .get("polkit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                *polkit
+            );
+        }
+        Request::NotifyKey { id, polkit } => {
+            assert_eq!(method, "notify_key");
             assert_eq!(text("destination"), Some(hex(id).as_str()));
             assert_ne!(*id, [0; 16]);
             assert_eq!(
@@ -590,7 +603,9 @@ fn keys_of(request: &Request) -> (&'static [&'static str], &'static [&'static st
         Request::TpmReseal { .. } => (&["states", "pin", "polkit"], &[]),
         Request::UnlockTpm { .. } => (&["pin"], &[]),
         Request::NotifyAdd { .. } => (&["format", "url", "polkit"], &["format", "url"]),
-        Request::NotifyRemove { .. } => (&["destination", "polkit"], &["destination"]),
+        Request::NotifyRemove { .. } | Request::NotifyKey { .. } => {
+            (&["destination", "polkit"], &["destination"])
+        }
         Request::NotifyTest { .. } => (&["destination"], &[]),
         Request::Put { .. } => (&["path", "secret"], &["path"]),
         Request::Get { .. } | Request::Mount { .. } | Request::Unmount { .. } => {

@@ -129,6 +129,7 @@ pub fn run(
         | Command::NotifyList
         | Command::NotifyAdd { .. }
         | Command::NotifyRemove { .. }
+        | Command::NotifyKey { .. }
         | Command::NotifyTest { .. }
         | Command::Rollback { .. }
         | Command::Incident(_)

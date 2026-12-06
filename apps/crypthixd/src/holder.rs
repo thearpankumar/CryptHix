@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crypthix_api::admin_channel::Answer;
 use crypthix_api::admin_channel::{AdminAsk, AdminReply, ApiTouch, DAEMON_PROCESSES, ProcessCheck};
-use crypthix_api::fds::{recv_frame, send_frame};
+use crypthix_api::fds::{MAX_REQUEST_FDS, recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME, MAX_TEXT};
 use crypthix_api::presence::{Attempt, PolkitSubject, PresenceGate, run_attempt};
@@ -2875,7 +2875,8 @@ fn handle(shared: &Arc<Shared>, request: HolderRequest, mut fds: Vec<OwnedFd>) -
         Request::NotifyList
         | Request::NotifyAdd { .. }
         | Request::NotifyRemove { .. }
-        | Request::NotifyTest { .. } => notify_request(shared, &request, fds.pop()),
+        | Request::NotifyKey { .. }
+        | Request::NotifyTest { .. } => notify_request(shared, &request, fds),
         Request::TpmEnrol {
             ref pcrs,
             pin,
@@ -3087,10 +3088,22 @@ fn tpm_command(
 fn notify_request(
     shared: &Arc<Shared>,
     request: &HolderRequest,
-    presence_fd: Option<OwnedFd>,
+    mut fds: Vec<OwnedFd>,
 ) -> HolderReply {
     use crate::holder_notify::{Change, NotifyCmd};
-    let change = match &request.request {
+    // The last descriptor of an addition and of a key request is the pipe the key is written to,
+    // made non-blocking so that a caller who never reads cannot stall the owner thread (K-1).
+    let sink = |fds: &mut Vec<OwnedFd>| -> Result<File, HolderReply> {
+        let fd = fds
+            .pop()
+            .ok_or_else(|| fail(ErrorCode::Usage, "wrong number of descriptors"))?;
+        let flags = rustix::fs::fcntl_getfl(&fd)
+            .map_err(|_| fail(ErrorCode::Usage, "the key's descriptor is not usable"))?;
+        rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)
+            .map_err(|_| fail(ErrorCode::Usage, "the key's descriptor is not usable"))?;
+        Ok(File::from(fd))
+    };
+    let (polkit, command) = match &request.request {
         Request::NotifyList => {
             return ask(shared, request.uid, |reply| {
                 Cmd::Notify(NotifyCmd::List(reply))
@@ -3106,31 +3119,40 @@ fn notify_request(
             format,
             url,
             polkit,
-        } => (
-            *polkit,
-            Change::Add {
+        } => {
+            let key_sink = match sink(&mut fds) {
+                Ok(file) => file,
+                Err(refusal) => return refusal,
+            };
+            let change = Change::Add {
                 format: format.clone(),
                 url: url.clone(),
-            },
-        ),
-        Request::NotifyRemove { id, polkit } => (*polkit, Change::Remove { id: *id }),
+            };
+            (*polkit, Err((change, Some(key_sink))))
+        }
+        Request::NotifyRemove { id, polkit } => (*polkit, Err((Change::Remove { id: *id }, None))),
+        Request::NotifyKey { id, polkit } => match sink(&mut fds) {
+            Ok(file) => (*polkit, Ok((*id, file))),
+            Err(refusal) => return refusal,
+        },
         _ => return fail(ErrorCode::Internal, "not a notice request"),
     };
     let (who, polkit, credential) =
-        match protected_parts(shared, request, (0, Answer::Always, change.0), presence_fd) {
+        match protected_parts(shared, request, (0, Answer::Always, polkit), fds.pop()) {
             Ok(parts) => parts,
             Err(refusal) => return refusal,
         };
     ask(shared, request.uid, |reply| {
-        Cmd::Notify(NotifyCmd::Change(
-            ApproveCmd {
-                who,
-                polkit,
-                credential,
-                reply,
-            },
-            change.1,
-        ))
+        let given = ApproveCmd {
+            who,
+            polkit,
+            credential,
+            reply,
+        };
+        Cmd::Notify(match command {
+            Ok((id, file)) => NotifyCmd::Key(given, id, file),
+            Err((change, sink)) => NotifyCmd::Change(given, change, sink),
+        })
     })
 }
 
@@ -3139,7 +3161,7 @@ fn notify_request(
 fn notify_request(
     _shared: &Arc<Shared>,
     _request: &HolderRequest,
-    _presence_fd: Option<OwnedFd>,
+    _fds: Vec<OwnedFd>,
 ) -> HolderReply {
     fail(
         ErrorCode::Unavailable,
@@ -3413,7 +3435,7 @@ impl Drop for Place<'_> {
 fn session(shared: &Arc<Shared>, stream: &UnixStream) {
     let mut place: Option<Place<'_>> = None;
     loop {
-        let (body, fds) = match recv_frame(stream, MAX_FRAME, 1) {
+        let (body, fds) = match recv_frame(stream, MAX_FRAME, MAX_REQUEST_FDS) {
             Ok(frame) => frame,
             Err(FrameError::Closed | FrameError::TooLong | FrameError::Io(_)) => return,
         };

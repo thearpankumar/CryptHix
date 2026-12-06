@@ -104,6 +104,26 @@ impl WebhookKeys {
         Ok(buffer)
     }
 
+    /// The signing key as the text a receiver is given (K-1): 64 lower-case hex digits and
+    /// nothing else, in protected memory, to be written to the descriptor of the user who asked
+    /// and then dropped (which wipes it). The outbox key never leaves through this.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError`] if no protected buffer is free.
+    pub fn signing_text(&self) -> Result<SecretBuf, MemError> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut buffer = SecretBuf::try_zeroed(2 * KEY_LEN)?;
+        let (pairs, _) = buffer.as_mut_slice().as_chunks_mut::<2>();
+        for (pair, byte) in pairs.iter_mut().zip(sealed::material(&self.signing)) {
+            *pair = [
+                DIGITS[usize::from(byte >> 4)],
+                DIGITS[usize::from(byte & 15)],
+            ];
+        }
+        Ok(buffer)
+    }
+
     /// The keys from the bytes [`WebhookKeys::export`] made. The receiver takes them as given:
     /// it has no root to check them against.
     ///
@@ -158,6 +178,26 @@ mod tests {
             hmac_sha256(back.signing(), b"notice")
         );
         assert!(keys.signing().ct_eq(back.signing()) && keys.outbox().ct_eq(back.outbox()));
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        bytes.iter().fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
+    #[test]
+    fn the_signing_key_as_text_is_64_lower_case_hex_digits_of_the_signing_key_alone() {
+        let keys = WebhookKeys::derive(&root(), &vault(), &[5; 16]).expect("derives");
+        let text = keys.signing_text().expect("text");
+        let wire = keys.export().expect("exports");
+        let expected = hex(&wire.as_slice()[..KEY_LEN]);
+        assert_eq!(text.as_slice(), expected.as_bytes());
+        assert_eq!(text.as_slice().len(), 64);
+        let outbox = hex(&wire.as_slice()[KEY_LEN..]);
+        assert!(!String::from_utf8_lossy(text.as_slice()).contains(&outbox));
     }
 
     #[test]

@@ -200,6 +200,14 @@ pub enum Command {
         /// Show presence through polkit instead of the passphrase.
         polkit: bool,
     },
+    /// Show a destination's signing key, the one a receiver checks the signature of a notice
+    /// with (K-1); asks for presence, and the request is logged without the key.
+    NotifyKey {
+        /// The ID `notify list` shows.
+        id: [u8; 16],
+        /// Show presence through polkit instead of the passphrase.
+        polkit: bool,
+    },
     /// Send one signed test notice, to a destination or to all of them; asks for no presence.
     NotifyTest {
         /// The ID, or none for all.
@@ -357,6 +365,8 @@ commands:\n\
                                      standard input, so a secret URL stays out of the command line; asks\n\
                                      for presence (passphrase or --polkit); email goes through a relay\n\
   notify remove [--polkit] <id>      stop sending to a destination; asks for presence\n\
+  notify key [--polkit] <id>         show the destination's signing key (64 hex digits) again, for the\n\
+                                     receiver that checks the signature; asks for presence, is logged\n\
   notify test [<id>]                 send one signed test notice, to one destination or to all (daemon)\n\
   rollback [--dry-run] [--whole] [--polkit] [<hash|path>]  after an attack: put back what that program (or\n\
                                      agent tree; the newest anomaly of the log if none is named) changed since\n\
@@ -1019,6 +1029,10 @@ pub fn parse(args: &[String], default_store: PathBuf) -> Result<(Global, Command
             id: notify_id(id)?,
             polkit: has("--polkit"),
         },
+        ("notify", [sub, id]) if sub.as_str() == "key" => Command::NotifyKey {
+            id: notify_id(id)?,
+            polkit: has("--polkit"),
+        },
         ("notify", [sub]) if sub.as_str() == "test" && !has("--polkit") => {
             Command::NotifyTest { id: None }
         }
@@ -1342,6 +1356,13 @@ mod tests {
             }
         );
         assert_eq!(
+            command(&["notify", "key", "--polkit", id]).expect("p"),
+            Command::NotifyKey {
+                id: bytes,
+                polkit: true
+            }
+        );
+        assert_eq!(
             command(&["notify", "test"]).expect("p"),
             Command::NotifyTest { id: None }
         );
@@ -1360,6 +1381,9 @@ mod tests {
             &["notify", "remove"],
             &["notify", "remove", "0102"],
             &["notify", "remove", "0102030405060708090A0B0C0D0E0F10"],
+            &["notify", "key"],
+            &["notify", "key", "nothex"],
+            &["notify", "key", id, id],
             &["notify", "test", "--polkit"],
             &["notify", "test", "nothex"],
             &["notify", "test", id, id],

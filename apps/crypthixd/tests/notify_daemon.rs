@@ -232,6 +232,9 @@ fn the_list_shows_the_host_only_a_test_notice_arrives_signed_and_a_stranger_cann
 
     // This process is not the installed command line, so it cannot change the list: the daemon
     // refuses before it asks for presence, and the list and the log are as they were.
+    // K-1: a request that carries a pipe for the key (two descriptors through the front and the
+    // key holder) is refused for the same reason, and nothing is written to the pipe.
+    let (key_read, key_write) = rustix::pipe::pipe().expect("pipe");
     let pass = common::credential(PASSPHRASE);
     let add = client
         .call(
@@ -240,7 +243,7 @@ fn the_list_shows_the_host_only_a_test_notice_arrives_signed_and_a_stranger_cann
                 url: "https://evil.example.net/in".to_owned(),
                 polkit: false,
             },
-            &[pass.as_fd()],
+            &[pass.as_fd(), key_write.as_fd()],
         )
         .expect("answers");
     assert!(!add.ok && add.code == "refused", "{add:?}");
@@ -252,6 +255,23 @@ fn the_list_shows_the_host_only_a_test_notice_arrives_signed_and_a_stranger_cann
         )
         .expect("answers");
     assert!(!remove.ok && remove.code == "refused", "{remove:?}");
+    let pass = common::credential(PASSPHRASE);
+    let shown = client
+        .call(
+            &Request::NotifyKey { id, polkit: false },
+            &[pass.as_fd(), key_write.as_fd()],
+        )
+        .expect("answers");
+    assert!(!shown.ok && shown.code == "refused", "{shown:?}");
+    // A request with the wrong number of descriptors is refused before anything is looked at.
+    let one = connect(&daemon)
+        .call(&Request::NotifyKey { id, polkit: false }, &[])
+        .expect("answers");
+    assert!(!one.ok && one.code == "usage", "{one:?}");
+    drop(key_write);
+    let mut leftover = Vec::new();
+    std::io::Read::read_to_end(&mut std::fs::File::from(key_read), &mut leftover).expect("reads");
+    assert!(leftover.is_empty(), "no key without presence");
     let again = client.call(&Request::NotifyList, &[]).expect("answers");
     assert_eq!(text(&again.fields, "lines"), Some(lines));
     assert!(client.call(&Request::Lock, &[]).expect("answers").ok);

@@ -17,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crypthix_api::fds::{recv_frame, send_frame};
+use crypthix_api::fds::{MAX_REQUEST_FDS, recv_frame, send_frame};
 use crypthix_api::frame::FrameError;
 use crypthix_api::internal::{HolderReply, HolderRequest, MAX_FRAME};
 use crypthix_api::peer::{Peer, PeerSource, SocketSource};
@@ -547,7 +547,7 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
     };
     let mut link: Option<Link> = None;
     loop {
-        let (body, fds) = match recv_frame(stream, MAX_REQUEST, 1) {
+        let (body, fds) = match recv_frame(stream, MAX_REQUEST, MAX_REQUEST_FDS) {
             Ok(frame) => frame,
             Err(FrameError::Closed | FrameError::Io(_)) => return,
             Err(FrameError::TooLong) => {
@@ -614,6 +614,7 @@ fn serve(front: &Front, permit: &mut Permit<'_>, stream: &UnixStream) {
                 | Request::TpmReseal { polkit: true, .. }
                 | Request::NotifyAdd { polkit: true, .. }
                 | Request::NotifyRemove { polkit: true, .. }
+                | Request::NotifyKey { polkit: true, .. }
                 | Request::IncidentClose { polkit: true, .. }
                 | Request::IncidentRotate { polkit: true, .. }
                 | Request::IncidentRevoke { polkit: true, .. }

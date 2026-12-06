@@ -13,6 +13,7 @@
 //! never in a reply, a log entry, a notice or a line on standard error: `list` shows the host
 //! only.
 
+use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
@@ -25,6 +26,7 @@ use crypthix_bus::webhooks::body::Format;
 use crypthix_bus::webhooks::config::{
     ConfigError, DestinationSpec, MAX_DESTINATIONS, parse_list, render_list, shown,
 };
+use crypthix_crypto::handout::WebhookKeys;
 use crypthix_crypto::random;
 use crypthix_fs::vault_backend::SharedVault;
 use crypthix_log::ProtectedAction;
@@ -35,14 +37,17 @@ use crate::holder::{
     ApproveCmd, Duty, fail, field, finish_protected, now, passphrase_check, success, with_vault,
 };
 use crate::holder_admin::{self, VaultLedger};
-use crate::notify::{LIST_FILE, ListError, POLICY, list_digest, load_list};
+use crate::notify::{LIST_FILE, ListError, POLICY, key_digest, list_digest, load_list};
 
 /// What a notice request asks the owner thread to do.
 pub(crate) enum NotifyCmd {
     /// The destinations in use: no presence, and no URL in the answer.
     List(Sender<HolderReply>),
-    /// A protected change of the list.
-    Change(ApproveCmd, Change),
+    /// A protected change of the list. For an addition, the sink that the new destination's key
+    /// is written to once the change has landed (K-1).
+    Change(ApproveCmd, Change, Option<File>),
+    /// A protected request for one destination's key, which goes to the sink (K-1).
+    Key(ApproveCmd, [u8; 16], File),
     /// One test notice, to one destination or to all.
     Test(Option<[u8; 16]>, Sender<HolderReply>),
 }
@@ -256,6 +261,79 @@ pub fn run_change(
     done.ok_or_else(|| failure(ErrorCode::Failed, "the change did not run"))
 }
 
+/// Writes a destination's signing key to `sink` as 64 lower-case hex digits and a newline (K-1).
+/// The key is derived here from the vault's root, held in protected memory and wiped when it is
+/// dropped; it goes nowhere but the descriptor of the user who asked.
+fn write_key(vault: &SharedVault, id: &[u8; 16], sink: &mut dyn Write) -> Result<(), Failure> {
+    let text = with_vault(vault, |v| {
+        v.with_root_key(|root, vault_id| {
+            WebhookKeys::derive(root, vault_id, id)
+                .ok()
+                .and_then(|keys| keys.signing_text().ok())
+        })
+        .ok()
+        .flatten()
+    })
+    .flatten()
+    .ok_or_else(|| failure(ErrorCode::Failed, "the key could not be made"))?;
+    sink.write_all(text.as_slice())
+        .and_then(|()| sink.write_all(b"\n"))
+        .and_then(|()| sink.flush())
+        .map_err(|_| {
+            failure(
+                ErrorCode::Failed,
+                "the key could not be written to the descriptor given",
+            )
+        })
+}
+
+/// Shows one destination's signing key (K-1) after the same protected flow as a change: the
+/// decider's check of the asker, the destination found in the list in use (an unknown ID costs no
+/// presence), presence, a signed entry that names the destination and holds no key, and then the
+/// key on `sink`.
+///
+/// # Errors
+///
+/// A [`Failure`] with the text to show; nothing was written unless the text says the request is
+/// logged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one protected action, each of a different kind"
+)]
+pub fn show_key(
+    decider: &dyn approve::Decider,
+    ledger: &mut dyn approve::Ledger,
+    gate: &Mutex<crypthix_api::presence::PresenceGate>,
+    polkit: &dyn crypthix_api::presence::PolkitCheck,
+    who: &approve::Who,
+    offer: &Offer<'_>,
+    vault: &SharedVault,
+    config: &Path,
+    id: [u8; 16],
+    sink: &mut dyn Write,
+) -> Result<(), Failure> {
+    approve::protected_change(
+        decider,
+        ledger,
+        gate,
+        polkit,
+        who,
+        offer,
+        ProtectedAction::NotifyKey,
+        || {
+            let (list, _) = current(vault, config)?;
+            if list.iter().all(|spec| spec.id != id) {
+                return Err(failure(
+                    ErrorCode::Usage,
+                    "there is no destination with that ID in the list in use",
+                ));
+            }
+            Ok(((), key_digest(&id)))
+        },
+        |()| write_key(vault, &id, sink),
+    )
+}
+
 /// What the user sees of the destinations in use: the ID, the format and the host, one line each.
 fn lines(list: &[DestinationSpec]) -> String {
     use std::fmt::Write as _;
@@ -302,7 +380,7 @@ pub(crate) fn serve_notify(
             let _ = reply.send(answer);
             true
         }
-        NotifyCmd::Change(given, change) => {
+        NotifyCmd::Change(given, change, key_sink) => {
             let ApproveCmd {
                 who,
                 polkit,
@@ -329,12 +407,53 @@ pub(crate) fn serve_notify(
             let answer = match result {
                 Ok(done) => {
                     renew();
+                    // The key of a new destination is shown once, on the terminal that asked
+                    // and after the approval that added it (K-1); a removal has none.
+                    let shown = match (&change, key_sink) {
+                        (Change::Add { .. }, Some(mut sink)) => {
+                            write_key(vault, &done.id, &mut sink).is_ok()
+                        }
+                        _ => false,
+                    };
                     success(vec![
                         field("id", Field::Str(id16_hex(&done.id))),
                         field("count", Field::Int(done.count as u64)),
                         field("started_empty", Field::Bool(done.started_empty)),
+                        field("key_shown", Field::Bool(shown)),
                     ])
                 }
+                Err(failure) => fail(failure.code, failure.message),
+            };
+            finish_protected(vault, summary, &reply, answer)
+        }
+        NotifyCmd::Key(given, id, mut sink) => {
+            let ApproveCmd {
+                who,
+                polkit,
+                credential,
+                reply,
+            } = given;
+            let mut ledger = VaultLedger { vault, now: now() };
+            let result = {
+                let check = passphrase_check(vault, credential.as_ref());
+                let offer = Offer::proof(polkit, &check);
+                show_key(
+                    &duty.shared.admin,
+                    &mut ledger,
+                    &duty.shared.presence,
+                    &holder_admin::DeciderPolkit::new(&duty.shared.admin),
+                    &who,
+                    &offer,
+                    vault,
+                    config,
+                    id,
+                    &mut sink,
+                )
+            };
+            drop(credential);
+            drop(sink);
+            let answer = match result {
+                Ok(()) => success(vec![field("id", Field::Str(id16_hex(&id)))]),
                 Err(failure) => fail(failure.code, failure.message),
             };
             finish_protected(vault, summary, &reply, answer)

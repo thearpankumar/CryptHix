@@ -159,6 +159,23 @@ pub fn approved_hash(text: &[u8]) -> [u8; 32] {
     )
 }
 
+/// What a user's signed log holds when a destination's key was shown (K-1): the action's name
+/// over the hash of the destination's ID. The ID is no secret, so anyone who knows it can check
+/// which key was shown; the key is in no entry.
+#[must_use]
+pub fn approved_key_hash(id: &[u8; 16]) -> [u8; 32] {
+    tagged_hash(
+        crypthix_log::ProtectedAction::NotifyKey.name(),
+        &key_digest(id),
+    )
+}
+
+/// The digest of a destination's ID that the protected key request shows presence for.
+#[must_use]
+pub fn key_digest(id: &[u8; 16]) -> [u8; 32] {
+    tagged_hash("notify-key-id", id)
+}
+
 /// The digest of a list's text that the protected change shows presence for.
 #[must_use]
 pub fn list_digest(text: &[u8]) -> [u8; 32] {

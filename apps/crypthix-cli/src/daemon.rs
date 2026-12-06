@@ -161,6 +161,19 @@ pub fn run(
                 "removed: the destination gets no more alerts, and the change is in the log\n",
             )
         }
+        Command::NotifyKey { id, polkit } => {
+            let request = Request::NotifyKey {
+                id: *id,
+                polkit: *polkit,
+            };
+            let (_, key) = with_key_pipe(client, &request)?;
+            if key.0.is_empty() {
+                return Err(CliError::Failed(
+                    "the daemon logged the request but wrote no key; ask again".to_owned(),
+                ));
+            }
+            show_key(&key, out)
+        }
         Command::NotifyTest { id } => {
             let a = call(client, &Request::NotifyTest { id: *id }, &[])?;
             say(
@@ -1278,7 +1291,7 @@ fn notify_add_from(
         url,
         polkit,
     };
-    let a = with_presence(client, &request)?;
+    let (a, key) = with_key_pipe(client, &request)?;
     if flag(&a, "started_empty") {
         say(
             out,
@@ -1292,6 +1305,72 @@ fn notify_add_from(
             text(&a, "id"),
             number(&a, "count")
         ),
+    )?;
+    if key.0.is_empty() {
+        return say(
+            out,
+            &format!(
+                "the signing key could not be shown now; `crypthix notify key {}` shows it with presence\n",
+                text(&a, "id")
+            ),
+        );
+    }
+    show_key(&key, out)
+}
+
+/// The most bytes read back as a key: 64 digits and a newline, and one more to see that an
+/// answer is too long.
+const KEY_BYTES: u64 = 66;
+
+/// Sends a request that carries a pipe for a destination's key (K-1): the presence pipe first
+/// unless polkit, then the write end of a pipe the daemon writes the key to. The key is read
+/// here into text that is wiped when it is dropped; an answer that does not hold a key (the
+/// daemon could not write it) gives an empty one.
+fn with_key_pipe(client: &mut Client, request: &Request) -> Result<(Answer, Wiping), CliError> {
+    let presence = if request.descriptors() == 2 {
+        Some(credential_pipe("Passphrase: ")?)
+    } else {
+        None
+    };
+    let (read_end, write_end) =
+        rustix::pipe::pipe().map_err(|e| CliError::Failed(format!("pipe: {e}")))?;
+    let fds: Vec<_> = presence
+        .iter()
+        .map(AsFd::as_fd)
+        .chain(std::iter::once(write_end.as_fd()))
+        .collect();
+    let answer = call(client, request, &fds);
+    // The daemon's copy is closed when it is done, and this one now, so the read ends.
+    drop(write_end);
+    let answer = answer?;
+    let mut key = Wiping(String::new());
+    Read::take(File::from(read_end), KEY_BYTES)
+        .read_to_string(&mut key.0)
+        .map_err(|e| io_failed("the key's pipe", &e))?;
+    let digits = key.0.strip_suffix('\n').unwrap_or("");
+    if digits.len() != 64
+        || !digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        key.0.clear();
+    }
+    Ok((answer, key))
+}
+
+/// Prints a destination's signing key and how a receiver uses it. The key is written on its own,
+/// never inside a longer text, so no copy of it is made here, and the caller's text is wiped when
+/// it is dropped.
+fn show_key(key: &Wiping, out: &mut dyn Write) -> Result<(), CliError> {
+    say(
+        out,
+        "signing key (64 hex digits, the 32 bytes of an HMAC-SHA-256 key; anyone who has it can forge notices, so keep it where only the receiver reads it):\n",
+    )?;
+    out.write_all(key.0.as_bytes())
+        .map_err(|e| io_failed("the output", &e))?;
+    say(
+        out,
+        "a receiver checks a notice by computing HMAC-SHA-256 over `<X-CryptHix-Id>.<X-CryptHix-Timestamp>.<raw body>` with these bytes, comparing the hex with X-CryptHix-Signature (`v1=<hex>`) in constant time, refusing a timestamp more than 300 seconds from its clock and an id it has seen already (docs/threat-model.md, R-149)\n",
     )
 }
 
@@ -1699,12 +1778,14 @@ mod tests {
         (Client::connect(&path).expect("connects"), server)
     }
 
-    /// A daemon that answers each request with the next scripted answer and keeps the requests.
+    /// A daemon that answers each request with the next scripted answer and keeps the requests;
+    /// a request that carries a pipe for a key (a notice destination's) gets `key` written to its last descriptor, as the daemon writes it.
     fn script_daemon(
         name: &str,
         answers: Vec<Vec<(&'static str, crypthix_api::request::Field)>>,
+        key: Option<&'static str>,
     ) -> (Client, std::thread::JoinHandle<Vec<Request>>) {
-        use crypthix_api::fds::{recv_frame, send_frame};
+        use crypthix_api::fds::{MAX_REQUEST_FDS, recv_frame, send_frame};
         use crypthix_api::request::{MAX_ANSWER, ok_response, parse_request};
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -1719,10 +1800,19 @@ mod tests {
             let (stream, _) = listener.accept().expect("accept");
             let mut seen = Vec::new();
             for fields in answers {
-                let Ok((body, _)) = recv_frame(&stream, MAX_ANSWER, 1) else {
+                let Ok((body, mut fds)) = recv_frame(&stream, MAX_ANSWER, MAX_REQUEST_FDS) else {
                     break;
                 };
                 let (id, request) = parse_request(&body).expect("parses");
+                assert_eq!(fds.len(), request.descriptors(), "{request:?}");
+                if let (Some(key), Some(sink)) = (key, fds.pop())
+                    && matches!(
+                        request,
+                        Request::NotifyAdd { .. } | Request::NotifyKey { .. }
+                    )
+                {
+                    Write::write_all(&mut File::from(sink), key.as_bytes()).expect("key");
+                }
                 seen.push(request);
                 send_frame(&stream, &ok_response(id, &fields), &[]).expect("answer");
             }
@@ -1737,7 +1827,17 @@ mod tests {
         input: &[u8],
         answers: Vec<Vec<(&'static str, crypthix_api::request::Field)>>,
     ) -> (Result<(), CliError>, String, Vec<Request>) {
-        let (mut client, server) = script_daemon(name, answers);
+        run_notify_with_key(name, command, input, answers, None)
+    }
+
+    fn run_notify_with_key(
+        name: &str,
+        command: &Command,
+        input: &[u8],
+        answers: Vec<Vec<(&'static str, crypthix_api::request::Field)>>,
+        key: Option<&'static str>,
+    ) -> (Result<(), CliError>, String, Vec<Request>) {
+        let (mut client, server) = script_daemon(name, answers, key);
         let mut out = Vec::new();
         let result = match command {
             Command::NotifyAdd {
@@ -1833,6 +1933,73 @@ mod tests {
         );
         let (_, text, _) = run_notify("add-http", &add("http://example.com/x"), b"", vec![answer]);
         assert!(text.contains("sent to ? as slack"), "{text}");
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn notify_add_and_notify_key_print_the_key_once_with_the_way_to_check_a_notice() {
+        use crypthix_api::request::Field;
+        let add = Command::NotifyAdd {
+            format: "generic".to_owned(),
+            url: Some("https://siem.example.com/in?token=T".to_owned()),
+            polkit: true,
+        };
+        let answer = vec![
+            ("id", Field::Str("ab".repeat(16))),
+            ("count", Field::Int(1)),
+            ("key_shown", Field::Bool(true)),
+        ];
+        let text_of = |key: &'static str| format!("{key}\n").leak() as &'static str;
+        let (result, text, _) = run_notify_with_key(
+            "key-add",
+            &add,
+            b"",
+            vec![answer.clone()],
+            Some(text_of(KEY)),
+        );
+        result.expect("added");
+        assert_eq!(
+            text.matches(KEY).count(),
+            1,
+            "the key is printed once: {text}"
+        );
+        assert!(
+            text.contains("X-CryptHix-Signature") && text.contains("300 seconds"),
+            "{text}"
+        );
+        assert!(!text.contains("token"), "{text}");
+        // No key written: the add still stands and says how to get the key.
+        let (result, text, _) =
+            run_notify_with_key("key-none", &add, b"", vec![answer.clone()], None);
+        result.expect("added");
+        assert!(text.contains("notify key abab"), "{text}");
+        // A key of another shape is never printed.
+        let (_, text, _) =
+            run_notify_with_key("key-odd", &add, b"", vec![answer], Some("not a key\n"));
+        assert!(!text.contains("not a key"), "{text}");
+        assert!(text.contains("notify key abab"), "{text}");
+
+        let id = [0xab_u8; 16];
+        let show = Command::NotifyKey { id, polkit: true };
+        let (result, text, seen) = run_notify_with_key(
+            "key-show",
+            &show,
+            b"",
+            vec![vec![("id", Field::Str("ab".repeat(16)))]],
+            Some(text_of(KEY)),
+        );
+        result.expect("shown");
+        assert_eq!(text.matches(KEY).count(), 1, "{text}");
+        assert_eq!(seen, vec![Request::NotifyKey { id, polkit: true }]);
+        let (result, _, _) = run_notify_with_key(
+            "key-show-empty",
+            &show,
+            b"",
+            vec![vec![("id", Field::Str("ab".repeat(16)))]],
+            None,
+        );
+        assert!(matches!(result, Err(CliError::Failed(_))), "{result:?}");
     }
 
     #[test]

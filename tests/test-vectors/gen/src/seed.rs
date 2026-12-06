@@ -106,6 +106,11 @@ pub enum SeedTarget {
     /// A stream of length-prefixed frames of the link between the key holder and the notifier
     /// (M4, M-164): four bytes of big-endian length, then the body.
     NotifierLink,
+    /// The payload of a stored notice, a CBOR map with the keys 1 to 5 (M4, R-149).
+    NoticeDecode,
+    /// A selector byte (0 URL, 1 status line, 2 signature headers, 3 list of destinations, 4 a
+    /// message to the notifier, 5 a message from it), then the text that reader takes (M4, T-212).
+    WebhookText,
 }
 
 impl SeedTarget {
@@ -150,6 +155,8 @@ impl SeedTarget {
             SeedTarget::RecoveryText => &["recovery_decode"],
             SeedTarget::TrustFile => &["trust_open"],
             SeedTarget::NotifierLink => &["notifier_link"],
+            SeedTarget::NoticeDecode => &["notice_decode"],
+            SeedTarget::WebhookText => &["webhook_text"],
             SeedTarget::LogSegment => &["log_segment"],
             SeedTarget::SnapshotOpen => &["snapshot_open"],
             SeedTarget::SnapshotLock => &["snapshot_lock"],
@@ -219,7 +226,7 @@ const GUARD_TOMLS: [(&str, &str); 14] = [
 /// full-length hex, wrong case and wrong length.
 /// Command lines, written with a NUL between the arguments: every command, each flag, the end of
 /// the options, and the mistakes the parser must refuse.
-const CLI_ARGS: [(&str, &str); 51] = [
+const CLI_ARGS: [(&str, &str); 53] = [
     ("init", "init\x00--generate-passphrase"),
     ("put", "--store\x00/s\x00put\x00--secret\x00a\x00b/c"),
     ("put-dashes", "put\x00--\x00src\x00--odd"),
@@ -303,6 +310,11 @@ const CLI_ARGS: [(&str, &str); 51] = [
         "notify-test-one",
         "notify\x00test\x000123456789abcdef0123456789abcdef",
     ),
+    (
+        "notify-key",
+        "notify\x00key\x00--polkit\x000123456789abcdef0123456789abcdef",
+    ),
+    ("notify-key-short-id", "notify\x00key\x000123"),
     ("tpm-status", "tpm\x00status"),
     (
         "tpm-enrol-pin-pcrs",
@@ -319,7 +331,7 @@ const CLI_ARGS: [(&str, &str); 51] = [
 ];
 
 /// API requests: every method, flags, and the mistakes the parser must refuse.
-const API_MESSAGES: [(&str, &str); 112] = [
+const API_MESSAGES: [(&str, &str); 116] = [
     ("status", r#"{"id":1,"method":"status"}"#),
     ("lock", r#"{"id":2,"method":"lock"}"#),
     ("verify", r#"{"id":3,"method":"verify"}"#),
@@ -505,6 +517,22 @@ const API_MESSAGES: [(&str, &str); 112] = [
     (
         "notify-remove-zeros",
         r#"{"id":52,"method":"notify_remove","destination":"00000000000000000000000000000000"}"#,
+    ),
+    (
+        "notify-key",
+        r#"{"id":52,"method":"notify_key","destination":"0123456789abcdef0123456789abcdef"}"#,
+    ),
+    (
+        "notify-key-polkit",
+        r#"{"id":52,"method":"notify_key","destination":"0123456789abcdef0123456789abcdef","polkit":true}"#,
+    ),
+    (
+        "notify-key-zeros",
+        r#"{"id":52,"method":"notify_key","destination":"00000000000000000000000000000000"}"#,
+    ),
+    (
+        "notify-key-no-destination",
+        r#"{"id":52,"method":"notify_key"}"#,
     ),
     ("notify-test-all", r#"{"id":52,"method":"notify_test"}"#),
     (
@@ -1262,12 +1290,13 @@ fn admin_seeds(out: &mut Vec<Seed>) {
     for (name, bytes) in [
         ("approval", full.clone()),
         ("once-no-presence", record(9, 0, false)),
-        ("unknown-action", record(21, 1, false)),
+        ("unknown-action", record(22, 1, false)),
         ("guard-settings", record(16, 1, false)),
         ("tpm-enrol", record(17, 1, false)),
         ("tpm-remove", record(18, 2, false)),
         ("tpm-reseal", record(19, 1, false)),
         ("notify-config", record(20, 1, false)),
+        ("notify-key", record(21, 1, false)),
         ("taint-set", taint(10, 0, &[1, 2], false)),
         ("taint-review-empty", taint(11, 1, &[], false)),
         ("taint-whole-vault", taint(10, 0, &[], true)),
@@ -1765,6 +1794,8 @@ fn fixed_seeds() -> Vec<Seed> {
     admin_seeds(&mut out);
     guard_toml_seeds(&mut out);
     notifier_link_seeds(&mut out);
+    notice_decode_seeds(&mut out);
+    webhook_text_seeds(&mut out);
     for (name, text) in CLI_ARGS {
         out.push(Seed {
             target: SeedTarget::CliArgs,
@@ -1814,6 +1845,440 @@ fn notifier_link_seeds(out: &mut Vec<Seed>) {
         out.push(Seed {
             target: SeedTarget::NotifierLink,
             name: format!("notifier-{name}"),
+            bytes,
+        });
+    }
+}
+
+/// A CBOR unsigned integer in its shortest form (RFC 8949), written by hand here.
+fn cbor_uint(major: u8, n: u64) -> Vec<u8> {
+    let head = major << 5;
+    match n {
+        0..=23 => vec![head | u8::try_from(n).expect("small")],
+        24..=0xff => vec![head | 0x18, u8::try_from(n).expect("a byte")],
+        0x100..=0xffff => [
+            vec![head | 0x19],
+            u16::try_from(n).expect("two").to_be_bytes().to_vec(),
+        ]
+        .concat(),
+        0x1_0000..=0xffff_ffff => [
+            vec![head | 0x1a],
+            u32::try_from(n).expect("four").to_be_bytes().to_vec(),
+        ]
+        .concat(),
+        _ => [vec![head | 0x1b], n.to_be_bytes().to_vec()].concat(),
+    }
+}
+
+/// A stored notice as the outbox writes it: the map `{1 kind, 2 time, 3 count, 4 [32-byte
+/// hashes], 5 incident}` with the last key left out for none. `extra` is a further key and value,
+/// already encoded, for the shapes the reader must refuse.
+fn notice_bytes(
+    kind: u64,
+    time: u64,
+    count: u64,
+    programs: &[[u8; 32]],
+    incident: Option<u64>,
+    extra: &[u8],
+) -> Vec<u8> {
+    let entries = 4 + usize::from(incident.is_some()) + usize::from(!extra.is_empty());
+    let mut out = vec![0xa0 | u8::try_from(entries).expect("few")];
+    for (key, value) in [
+        (1, cbor_uint(0, kind)),
+        (2, cbor_uint(0, time)),
+        (3, cbor_uint(0, count)),
+    ] {
+        out.push(key);
+        out.extend(value);
+    }
+    out.push(4);
+    out.extend(cbor_uint(4, programs.len() as u64));
+    for program in programs {
+        out.extend([0x58, 0x20]);
+        out.extend(program);
+    }
+    if let Some(incident) = incident {
+        out.push(5);
+        out.extend(cbor_uint(0, incident));
+    }
+    out.extend(extra);
+    out
+}
+
+/// The stored notices (R-149): every kind from 1 to 13, the program bound of eight and one over,
+/// a number at the top of a 64-bit range, an incident number, and the shapes the reader refuses
+/// (an unknown kind, a hash of 31 bytes, a key it does not know, a missing key, not a map).
+fn notice_decode_seeds(out: &mut Vec<Seed>) {
+    let time = 1_700_000_000;
+    let hashes = |n: u8| -> Vec<[u8; 32]> { (1..=n).map(|b| [b; 32]).collect() };
+    let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();
+    for kind in 1..=13 {
+        seeds.push((
+            format!("kind-{kind}"),
+            notice_bytes(
+                kind,
+                time,
+                kind * 1000,
+                &hashes(1),
+                (kind % 2 == 0).then_some(kind),
+                &[],
+            ),
+        ));
+    }
+    let named = |name: &str, bytes: Vec<u8>| (name.to_owned(), bytes);
+    seeds.extend([
+        named("no-programs", notice_bytes(1, time, 0, &[], None, &[])),
+        named(
+            "eight-programs",
+            notice_bytes(2, time, 3, &hashes(8), None, &[]),
+        ),
+        named(
+            "nine-programs",
+            notice_bytes(2, time, 3, &hashes(9), None, &[]),
+        ),
+        named(
+            "largest-numbers",
+            notice_bytes(3, u64::MAX, u64::MAX, &[], Some(u64::MAX), &[]),
+        ),
+        named("kind-zero", notice_bytes(0, time, 0, &[], None, &[])),
+        named("kind-fourteen", notice_bytes(14, time, 0, &[], None, &[])),
+        named("unknown-key", notice_bytes(1, time, 0, &[], None, &[6, 0])),
+        // The count 0 written as a one-byte argument, 0x18 0x00, which is not the shortest form.
+        named(
+            "not-shortest-count",
+            vec![0xa4, 1, 1, 2, 0, 3, 0x18, 0, 4, 0x80],
+        ),
+        named("short-hash", {
+            let mut b = vec![0xa4, 1, 1, 2, 0, 3, 0, 4, 0x81, 0x58, 0x1f];
+            b.extend([9; 31]);
+            b
+        }),
+        named("missing-count", vec![0xa3, 1, 1, 2, 0, 4, 0x80]),
+        named("not-a-map", vec![0x80]),
+        named("empty", Vec::new()),
+    ]);
+    for (name, bytes) in seeds {
+        out.push(Seed {
+            target: SeedTarget::NoticeDecode,
+            name: format!("notice-{name}"),
+            bytes,
+        });
+    }
+}
+
+/// HMAC-SHA-256 written from RFC 2104 over `sha2`, so the signature seeds do not depend on the
+/// code that signs and checks.
+fn hmac_sha256_by_hand(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut inner_pad = [0x36_u8; 64];
+    let mut outer_pad = [0x5c_u8; 64];
+    for (i, byte) in key.iter().enumerate() {
+        inner_pad[i] ^= byte;
+        outer_pad[i] ^= byte;
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn hex_text(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// The `webhook_text` seeds of URLs at their bound and one over, and the forbidden addresses in their hidden forms.
+fn webhook_url_seeds(add: &mut dyn FnMut(&str, u8, &[u8])) {
+    // 0: the URL. The bound is 2,048 bytes.
+    let exact = format!("https://example.org/{}", "a".repeat(2048 - 20));
+    add("url-at-the-bound", 0, exact.as_bytes());
+    add("url-one-over", 0, format!("{exact}a").as_bytes());
+    for (name, url) in [
+        ("url-plain", "https://example.org"),
+        ("url-port-path-query", "https://example.org:8443/a?b=c"),
+        ("url-ipv6", "https://[2001:db8::1]:6514/"),
+        ("url-private", "https://10.1.2.3/"),
+        ("url-loopback", "https://127.0.0.1/"),
+        ("url-metadata", "https://169.254.169.254/"),
+        ("url-mapped-metadata", "https://[::ffff:169.254.169.254]/"),
+        ("url-nat64-metadata", "https://[64:ff9b::a9fe:a9fe]/"),
+        ("url-6to4-metadata", "https://[2002:a9fe:a9fe::1]/"),
+        ("url-short-loopback", "https://127.1/"),
+        ("url-space", "https://example.org/a b"),
+        ("url-user-information", "https://u:p@example.org/"),
+        ("url-http", "http://example.org/"),
+    ] {
+        add(name, 0, url.as_bytes());
+    }
+    add("url-not-utf8", 0, &[0xff, 0xfe]);
+}
+
+/// The `webhook_text` seeds of status lines at 8,192 bytes and one over.
+fn webhook_status_seeds(add: &mut dyn FnMut(&str, u8, &[u8])) {
+    // 1: the status line. The line bound is 8,192 bytes.
+    let line = |length: usize| {
+        let mut bytes = b"HTTP/1.1 200 ".to_vec();
+        bytes.resize(length, b'a');
+        bytes.push(b'\n');
+        bytes
+    };
+    add("status-at-the-bound", 1, &line(8192));
+    add("status-one-over", 1, &line(8193));
+    add("status-no-end", 1, &vec![b'a'; 16384]);
+    add("status-204", 1, b"HTTP/1.1 204 No Content\r\nX: y\r\n\r\n");
+    add("status-302-http-1-0", 1, b"HTTP/1.0 302 Found\n");
+    add("status-099", 1, b"HTTP/1.1 099 x\n");
+    add("status-http-2", 1, b"HTTP/2 200 OK\n");
+}
+
+/// The `webhook_text` seeds of signature headers that verify (HMAC by hand, the target's fixed key) and ones that nearly do.
+fn webhook_header_seeds(add: &mut dyn FnMut(&str, u8, &[u8])) {
+    // 2: the headers, `id`, `timestamp`, `signature` and the body, signed with the key [0x44; 32].
+    let id = [0x22_u8; 16];
+    let body = b"{\"v\":1}";
+    let time = 1_700_000_000_u64;
+    let signed = |id: &[u8; 16], time: u64, body: &[u8]| {
+        let mut text = format!("{}.{time}.", hex_text(id)).into_bytes();
+        text.extend_from_slice(body);
+        format!("v1={}", hex_text(&hmac_sha256_by_hand(&[0x44; 32], &text)))
+    };
+    let wire = |id: &str, time: &str, signature: &str, body: &[u8]| {
+        [
+            format!("{id}\n{time}\n{signature}\n").into_bytes(),
+            body.to_vec(),
+        ]
+        .concat()
+    };
+    add(
+        "headers-verify",
+        2,
+        &wire(
+            &hex_text(&id),
+            &time.to_string(),
+            &signed(&id, time, body),
+            body,
+        ),
+    );
+    add(
+        "headers-body-changed",
+        2,
+        &wire(
+            &hex_text(&id),
+            &time.to_string(),
+            &signed(&id, time, body),
+            b"{\"v\":2}",
+        ),
+    );
+    add(
+        "headers-other-id",
+        2,
+        &wire(
+            &hex_text(&[0x23; 16]),
+            &time.to_string(),
+            &signed(&id, time, body),
+            body,
+        ),
+    );
+    add(
+        "headers-other-time",
+        2,
+        &wire(
+            &hex_text(&id),
+            &(time + 1).to_string(),
+            &signed(&id, time, body),
+            body,
+        ),
+    );
+    add(
+        "headers-negative-time",
+        2,
+        &wire(&hex_text(&id), "-1", &signed(&id, time, body), body),
+    );
+    add(
+        "headers-time-over-64-bits",
+        2,
+        &wire(
+            &hex_text(&id),
+            "18446744073709551616",
+            &signed(&id, time, body),
+            body,
+        ),
+    );
+    add(
+        "headers-upper-case-signature",
+        2,
+        &wire(
+            &hex_text(&id),
+            &time.to_string(),
+            &signed(&id, time, body).to_uppercase(),
+            body,
+        ),
+    );
+    add(
+        "headers-other-scheme",
+        2,
+        &wire(
+            &hex_text(&id),
+            &time.to_string(),
+            &signed(&id, time, body).replace("v1=", "v2="),
+            body,
+        ),
+    );
+    add("headers-empty-body-and-lines", 2, b"\n\n\n");
+}
+
+/// The `webhook_text` seeds of lists of destinations.
+fn webhook_list_seeds(add: &mut dyn FnMut(&str, u8, &[u8])) {
+    // 3: the list of destinations, one line each, a trailing newline, at most eight.
+    let dest = |n: u8, format: &str, url: &str| format!("{:032x} {format} {url}\n", u128::from(n));
+    add("list-empty", 3, b"");
+    add(
+        "list-one",
+        3,
+        dest(1, "generic", "https://siem.example.org/in").as_bytes(),
+    );
+    let eight: String = (1..=8)
+        .map(|n| dest(n, "slack", "https://hooks.example.org/in"))
+        .collect();
+    add("list-eight", 3, eight.as_bytes());
+    let nine = format!("{eight}{}", dest(9, "siem", "https://siem.example.org/in"));
+    add("list-nine", 3, nine.as_bytes());
+    add(
+        "list-no-final-newline",
+        3,
+        dest(1, "generic", "https://siem.example.org/in")
+            .trim_end()
+            .as_bytes(),
+    );
+    add(
+        "list-zero-id",
+        3,
+        dest(0, "generic", "https://siem.example.org/in").as_bytes(),
+    );
+    add(
+        "list-http",
+        3,
+        dest(1, "generic", "http://siem.example.org/in").as_bytes(),
+    );
+    add(
+        "list-unknown-format",
+        3,
+        dest(1, "mail", "https://siem.example.org/in").as_bytes(),
+    );
+    add(
+        "list-repeated-id",
+        3,
+        format!("{0}{0}", dest(1, "slack", "https://a.example.org/in")).as_bytes(),
+    );
+}
+
+/// The `webhook_text` seeds of messages to the notifier.
+fn webhook_to_notifier_seeds(add: &mut dyn FnMut(&str, u8, &[u8])) {
+    // 4: a message to the notifier: a status question, a notice for one user and for one
+    // destination, and the destinations of a user with one destination and its two keys.
+    add("to-status", 4, &[3]);
+    let notice = notice_bytes(1, 1_700_000_000, 2, &[[7; 32]], None, &[]);
+    let notice_message = |only: Option<[u8; 16]>, body: &[u8]| {
+        let mut m = vec![2, 0, 0, 0x03, 0xe8];
+        match only {
+            Some(id) => {
+                m.push(1);
+                m.extend(id);
+            }
+            None => m.push(0),
+        }
+        m.extend(u16::try_from(body.len()).expect("short").to_be_bytes());
+        m.extend(body);
+        m
+    };
+    add("to-notice-all", 4, &notice_message(None, &notice));
+    add("to-notice-one", 4, &notice_message(Some([5; 16]), &notice));
+    add("to-notice-bad-flag", 4, &{
+        let mut m = notice_message(None, &notice);
+        m[5] = 2;
+        m
+    });
+    add("to-notice-cut", 4, &notice_message(None, &notice)[..12]);
+    add(
+        "to-notice-trailing-byte",
+        4,
+        &[notice_message(None, &notice), vec![0]].concat(),
+    );
+    let destinations = |count: u8, key: u8, id: u8| {
+        let mut m = vec![1, 0, 0, 0x03, 0xe8];
+        m.extend([6_u8; 16]);
+        m.push(count);
+        for n in 0..count {
+            m.extend([id.wrapping_add(n); 16]);
+            m.push(1);
+            let url = b"https://siem.example.org/in";
+            m.extend(u16::try_from(url.len()).expect("short").to_be_bytes());
+            m.extend(url);
+            m.extend([key; 64]);
+        }
+        m
+    };
+    add("to-destinations-one", 4, &destinations(1, 9, 5));
+    add("to-destinations-none", 4, &destinations(0, 9, 5));
+    add("to-destinations-eight", 4, &destinations(8, 9, 5));
+    add("to-destinations-nine", 4, &destinations(9, 9, 5));
+    add("to-destinations-zero-key", 4, &destinations(1, 0, 5));
+    add("to-destinations-zero-id", 4, &destinations(1, 9, 0));
+    add("to-unknown-tag", 4, &[9]);
+}
+
+/// The `webhook_text` seeds of answers of the notifier.
+fn webhook_from_notifier_seeds(add: &mut dyn FnMut(&str, u8, &[u8])) {
+    // 5: an answer of the notifier.
+    add("from-done", 5, &[1, 2]);
+    add("from-refused", 5, &[3]);
+    add("from-refused-trailing", 5, &[3, 0]);
+    let status = |users: u8, destinations: u8| {
+        let mut m = vec![2, users];
+        for u in 0..users {
+            m.extend((1000 + u32::from(u)).to_be_bytes());
+            m.push(destinations);
+            for d in 0..destinations {
+                m.extend([d + 1; 16]);
+                for n in 1..=6_u64 {
+                    m.extend(n.to_be_bytes());
+                }
+            }
+        }
+        m
+    };
+    add("from-status-none", 5, &status(0, 0));
+    add("from-status-one", 5, &status(1, 1));
+    add("from-status-47-users", 5, &status(47, 8));
+    add("from-status-48-users", 5, &status(48, 1));
+    add("from-status-nine-destinations", 5, &status(1, 9));
+    add("from-unknown-tag", 5, &[0]);
+}
+
+/// The inputs of `webhook_text`, one reader at a time (selector byte, then its text): URLs,
+/// status lines, signature headers, lists of destinations and the two messages of the notifier
+/// link, each at its limits and one over.
+fn webhook_text_seeds(out: &mut Vec<Seed>) {
+    let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, selector: u8, body: &[u8]| {
+        seeds.push((name.to_owned(), [&[selector][..], body].concat()));
+    };
+    webhook_url_seeds(&mut add);
+    webhook_status_seeds(&mut add);
+    webhook_header_seeds(&mut add);
+    webhook_list_seeds(&mut add);
+    webhook_to_notifier_seeds(&mut add);
+    webhook_from_notifier_seeds(&mut add);
+    for (name, bytes) in seeds {
+        out.push(Seed {
+            target: SeedTarget::WebhookText,
+            name: format!("webhook-{name}"),
             bytes,
         });
     }

@@ -25,8 +25,10 @@ use crypthix_vault::session::hex;
 use crypthixd::admin::{Admin, Approver, Approvers};
 use crypthixd::approve::{Decider, Failure, Offer, Who};
 use crypthixd::holder_admin::VaultLedger;
-use crypthixd::holder_notify::{Change, Done, run_change};
-use crypthixd::notify::{LIST_FILE, ListError, POLICY, approved_hash, load_list};
+use crypthixd::holder_notify::{Change, Done, run_change, show_key};
+use crypthixd::notify::{
+    LIST_FILE, ListError, POLICY, approved_hash, approved_key_hash, load_list,
+};
 
 const PASS: &str = "violet kettle sparrow mosaic lantern";
 const URL: &str = "https://hooks.example.org/services/T0/B0/secret-part";
@@ -192,6 +194,35 @@ impl Rig {
                 url: url.to_owned(),
             },
         )
+    }
+
+    /// A request for a destination's key, with what was written to the sink.
+    fn key(&self, pid: u32, offer: &Offer<'_>, id: [u8; 16]) -> (Result<(), Failure>, Vec<u8>) {
+        let mut ledger = VaultLedger {
+            vault: &self.shared,
+            now: 1_700_000_100,
+        };
+        let who = Who {
+            uid: 1000,
+            pid,
+            id: 0,
+            answer: Answer::Always,
+            now_ms: 1_000_000,
+        };
+        let mut sink = Vec::new();
+        let result = show_key(
+            &Direct(&self.admin),
+            &mut ledger,
+            &self.gate,
+            &Never,
+            &who,
+            offer,
+            &self.shared,
+            &self.config,
+            id,
+            &mut sink,
+        );
+        (result, sink)
     }
 
     fn used(&self) -> Result<Vec<crypthix_bus::webhooks::config::DestinationSpec>, ListError> {
@@ -397,4 +428,157 @@ fn each_users_list_is_named_by_that_users_own_log_and_another_users_file_is_not_
     assert_eq!(two.used().expect("used").len(), 1);
     let text = render_list(&two.used().expect("used"));
     assert_eq!(named(&two.shared), Some(approved_hash(text.as_bytes())));
+}
+
+fn key_entries(vault: &SharedVault) -> usize {
+    the_log(vault)
+        .iter()
+        .filter(|l| l.starts_with("Approval notify-key"))
+        .count()
+}
+
+/// The key as the vault derives it, in the form a receiver is given.
+fn derived_text(vault: &SharedVault, id: &[u8; 16]) -> String {
+    use crypthix_crypto::handout::WebhookKeys;
+    let guard = vault.lock().expect("vault");
+    let exported = guard
+        .as_ref()
+        .expect("held")
+        .with_root_key(|root, vault_id| {
+            let keys = WebhookKeys::derive(root, vault_id, id).expect("derives");
+            keys.export().expect("exports").as_slice()[..32].to_vec()
+        })
+        .expect("root key");
+    crypthix_bus::webhooks::body::hex(&exported)
+}
+
+#[test]
+fn a_destinations_key_is_shown_only_after_presence_to_the_asker_and_a_receiver_can_use_it() {
+    // K-1: no one could check a notice, since no command gave the signing key.
+    use crypthix_bus::webhooks::sign::{SignedHeaders, Window, sign, verify};
+    use crypthix_crypto::handout::WebhookKeys;
+    let rig = Rig::new("key");
+    let added = rig
+        .add("generic", "https://siem.example.org/in")
+        .expect("added");
+    let (refused, written) = rig.key(99, &Offer::Passphrase(&|| true), added.id);
+    assert!(refused.is_err() && written.is_empty(), "not an approver");
+    let (refused, written) = rig.key(4242, &Offer::Nothing, added.id);
+    assert!(refused.is_err() && written.is_empty(), "no presence");
+    let (refused, written) = rig.key(4242, &Offer::Passphrase(&|| false), added.id);
+    assert!(refused.is_err() && written.is_empty(), "wrong passphrase");
+    // A refused attempt may be logged as an attempt, but no key was shown and none is logged.
+    assert_eq!(key_entries(&rig.shared), 0, "{:?}", the_log(&rig.shared));
+
+    let (shown, written) = rig.key(4242, &Offer::Passphrase(&|| true), added.id);
+    shown.expect("shown");
+    let text = String::from_utf8(written).expect("text");
+    assert_eq!(text, format!("{}\n", derived_text(&rig.shared, &added.id)));
+    assert_eq!(text.trim_end().len(), 64);
+    assert!(
+        text.trim_end()
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    // One entry, with a hash of the ID, and nothing of the key or the URL in any line.
+    assert_eq!(key_entries(&rig.shared), 1, "{:?}", the_log(&rig.shared));
+    for line in the_log(&rig.shared) {
+        assert!(
+            !line.contains(text.trim_end()) && !line.contains("siem.example"),
+            "{line}"
+        );
+    }
+    // The list is untouched and the log names the same list as before.
+    assert_eq!(rig.used().expect("used").len(), 1);
+    // A receiver that has only the text verifies what the daemon would send.
+    let mut bytes = [0_u8; 64];
+    for (byte, pair) in bytes.iter_mut().zip(text.trim_end().as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex");
+    }
+    bytes[32..].fill(1);
+    let receiver = WebhookKeys::import(&bytes).expect("imports");
+    let sender = rig
+        .shared
+        .lock()
+        .expect("vault")
+        .as_ref()
+        .expect("held")
+        .with_root_key(|root, vault_id| {
+            WebhookKeys::derive(root, vault_id, &added.id).expect("derives")
+        })
+        .expect("root key");
+    let body = br#"{"kind":"test"}"#;
+    let headers: SignedHeaders = sign(sender.signing(), &[3; 16], 1_700_000_000, body);
+    let window = Window {
+        now: 1_700_000_010,
+        tolerance_secs: 300,
+    };
+    assert_eq!(verify(receiver.signing(), &headers, body, window), Ok(()));
+    assert!(verify(receiver.signing(), &headers, b"changed", window).is_err());
+    assert_eq!(approved_key_hash(&added.id).len(), 32);
+}
+
+#[test]
+fn an_unknown_destination_and_another_users_destination_get_no_key_and_cost_no_presence() {
+    let one = Rig::new("key-one");
+    let two = Rig::new("key-two");
+    let theirs = one.add("slack", URL).expect("added");
+    let asked = Mutex::new(0_u32);
+    let counting = || {
+        *asked.lock().expect("count") += 1;
+        true
+    };
+    // The second user's vault has no destination with that ID, so the first user's key is not
+    // reachable through it: the request is by the vault of the user it comes from.
+    for (rig, id) in [(&two, theirs.id), (&one, [5; 16]), (&two, [5; 16])] {
+        let (result, written) = rig.key(4242, &Offer::Passphrase(&counting), id);
+        assert!(result.is_err() && written.is_empty());
+    }
+    assert_eq!(*asked.lock().expect("count"), 0, "no presence was asked");
+    assert_eq!(key_entries(&one.shared) + key_entries(&two.shared), 0);
+}
+
+#[test]
+fn a_key_that_could_not_be_written_is_logged_and_says_to_ask_again() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let rig = Rig::new("key-full");
+    let added = rig.add("slack", URL).expect("added");
+    let mut ledger = VaultLedger {
+        vault: &rig.shared,
+        now: 1_700_000_100,
+    };
+    let who = Who {
+        uid: 1000,
+        pid: 4242,
+        id: 0,
+        answer: Answer::Always,
+        now_ms: 1_000_000,
+    };
+    let failure = show_key(
+        &Direct(&rig.admin),
+        &mut ledger,
+        &rig.gate,
+        &Never,
+        &who,
+        &Offer::Passphrase(&|| true),
+        &rig.shared,
+        &rig.config,
+        added.id,
+        &mut Full,
+    )
+    .expect_err("fails");
+    assert!(
+        failure.message.contains("ask for it again"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(key_entries(&rig.shared), 1);
 }

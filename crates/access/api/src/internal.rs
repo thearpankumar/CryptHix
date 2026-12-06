@@ -240,6 +240,10 @@ impl HolderRequest {
                     .map_or_else(String::new, crate::request::id16_hex);
                 (47, false, notify_text.as_str(), 0, 0)
             }
+            Request::NotifyKey { id, polkit } => {
+                notify_text = crate::request::id16_hex(id);
+                (48, *polkit, notify_text.as_str(), 0, 0)
+            }
         };
         if path.len() > MAX_PATH {
             return Err(InternalError);
@@ -406,6 +410,10 @@ impl HolderRequest {
                 }
             }
             (46, polkit, false) => Request::NotifyRemove {
+                id: crate::request::id16_from_hex(&path).ok_or(InternalError)?,
+                polkit,
+            },
+            (48, polkit, false) => Request::NotifyKey {
                 id: crate::request::id16_from_hex(&path).ok_or(InternalError)?,
                 polkit,
             },
@@ -811,6 +819,14 @@ mod tests {
             },
             Request::NotifyTest { id: None },
             Request::NotifyTest { id: Some([9; 16]) },
+            Request::NotifyKey {
+                id: [7; 16],
+                polkit: false,
+            },
+            Request::NotifyKey {
+                id: [7; 16],
+                polkit: true,
+            },
         ]
     }
 
@@ -939,6 +955,16 @@ mod tests {
     }
 
     #[test]
+    fn no_request_needs_more_descriptors_than_the_front_and_the_key_holder_take() {
+        for request in requests().into_iter().chain(tpm_requests()) {
+            assert!(
+                request.descriptors() <= crate::fds::MAX_REQUEST_FDS,
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_notify_request_of_another_shape_than_the_encoder_writes_is_refused() {
         let wire = |request: Request| {
             HolderRequest {
@@ -966,6 +992,13 @@ mod tests {
         let text_at = zero.len() - 32;
         zero[text_at..].fill(b'0');
         assert!(HolderRequest::decode(&zero).is_err(), "an ID of zeros");
+        let mut key_zero = wire(Request::NotifyKey {
+            id: [7; 16],
+            polkit: false,
+        });
+        let key_text_at = key_zero.len() - 32;
+        key_zero[key_text_at..].fill(b'0');
+        assert!(HolderRequest::decode(&key_zero).is_err(), "no ID of zeros");
         let mut upper = wire(Request::NotifyTest {
             id: Some([0xab; 16]),
         });

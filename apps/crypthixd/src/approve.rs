@@ -838,6 +838,7 @@ pub fn protected_change<T>(
         })?;
     let unchanged = match action {
         ProtectedAction::NotifyConfig => "the notice destinations were not changed",
+        ProtectedAction::NotifyKey => "the key was not shown: ask for it again",
         _ => "the TPM slot was not changed",
     };
     apply(prepared).map_err(|failure| Failure {
