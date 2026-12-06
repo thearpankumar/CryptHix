@@ -12,7 +12,7 @@ by default) and shows:
 - an editor for agent profiles;
 - "Rotate now";
 - two rollback buttons for after an attack (U3): "list what a rollback would put back" types `crypthix rollback --dry-run`, and "roll back" types `crypthix rollback`, which shows the list, asks you to type y and then asks for presence;
-- an incident view (A15): the incidents of the log, each opening to its timeline by entry number, the programs of its tree by hash and the actions the log shows, with one button for each action on an open incident (list what a rollback would put back, roll back, rotate, take back an approval, lift the freeze, close and write the report). Each button types `crypthix incident <action> <n>`; the command line asks for presence.
+- an incident view (A15): the incidents of the log, each opening to its timeline by entry number, the programs of its tree by hash and the actions the log shows, with one button for each action on an open incident (list what a rollback would put back, roll back, rotate, take back the approvals of the incident's program, lift the freeze of the program's tree or of the whole vault, close and write the report). Each button types `crypthix incident <action> <n>`; the command line asks for presence.
 
 ## What it never does (M-26)
 
