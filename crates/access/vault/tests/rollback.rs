@@ -307,7 +307,12 @@ fn a_rollback_without_presence_is_refused_and_changes_nothing() {
     let before = (vault.summary(), tree(&vault));
     let mut asked = request(Scope::Affected);
     asked.presence = Presence::None;
-    assert!(vault.rollback(NOW + 4_000, &asked).is_err());
+    let error = vault.rollback(NOW + 4_000, &asked).unwrap_err();
+    assert!(
+        matches!(error, crypthix_vault::VaultError::Usage(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("presence"), "{error}");
     assert_eq!((vault.summary(), tree(&vault)), before);
 }
 
