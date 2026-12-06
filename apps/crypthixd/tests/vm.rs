@@ -347,10 +347,11 @@ fn field(pid: u32, name: &str) -> String {
 
 #[test]
 #[ignore = "slow: run at phase end; needs root and other users: run only in the throwaway virtual machine"]
-fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_mount_process_and_the_key_holder_hold_nothing()
- {
+fn vm_the_unit_grants_two_capabilities_the_inspector_keeps_them_and_every_other_process_holds_none()
+{
     let guest = store("caps", ALICE);
-    // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and nothing else.
+    // As the unit does: the bounding and ambient sets hold CAP_SYS_PTRACE (19) and
+    // CAP_DAC_READ_SEARCH (2) and nothing else.
     let mut child = Command::new("setpriv")
         .args([
             "--reuid",
@@ -358,9 +359,9 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
             "--regid",
             &DAEMON.to_string(),
             "--clear-groups",
-            "--inh-caps=+sys_ptrace",
-            "--ambient-caps=+sys_ptrace",
-            "--bounding-set=-all,+sys_ptrace",
+            "--inh-caps=+sys_ptrace,+dac_read_search",
+            "--ambient-caps=+sys_ptrace,+dac_read_search",
+            "--bounding-set=-all,+sys_ptrace,+dac_read_search",
             "--no-new-privs",
         ])
         .arg(guest.bin.join("crypthixd"))
@@ -381,6 +382,7 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
     let holder = common::child_as(front, "key-holder");
     let mount_process = common::child_as(front, "mount-server");
     let decider = common::child_as(front, "decider");
+    let inspector = common::child_as(front, "inspector");
     let (front_eff, front_bnd) = (field(front, "CapEff"), field(front, "CapBnd"));
     let (holder_eff, holder_prm, holder_inh, holder_amb) = (
         field(holder, "CapEff"),
@@ -391,31 +393,37 @@ fn vm_the_unit_grants_cap_sys_ptrace_the_decider_keeps_it_and_the_front_the_moun
     println!(
         "front: eff {front_eff} bnd {front_bnd}; holder: eff {holder_eff} prm {holder_prm} inh {holder_inh} amb {holder_amb}"
     );
-    let ptrace = format!("{:016x}", 1_u64 << 19);
-    // The unit grants it (the bounding set shows the grant); the decider, which reads callers'
-    // identity from /proc and parses nothing of the kernel's protocol, keeps it, and the front
-    // drops it at start once the decider is started, so the mount process, which parses the
-    // kernel's protocol, starts without it.
-    assert_eq!(front_bnd, ptrace, "the unit's bounding set");
+    let granted = format!("{:016x}", (1_u64 << 19) | (1_u64 << 2));
+    // The unit grants both (the bounding set shows the grant); the inspector, which only opens
+    // the /proc files of a caller that the ptrace check guards and passes the descriptors to the
+    // decider, keeps them, and the front drops them at start once the inspector is started, so
+    // the decider, which Landlock confines, and the mount process, which parses the kernel's
+    // protocol, start without them.
+    assert_eq!(front_bnd, granted, "the unit's bounding set");
     assert_eq!(
         front_eff, "0000000000000000",
         "the front holds a capability"
     );
     assert_eq!(field(front, "CapPrm"), "0000000000000000");
     assert_eq!(field(front, "CapAmb"), "0000000000000000");
-    assert_eq!(field(decider, "CapEff"), ptrace, "the decider's grant");
-    assert_eq!(field(decider, "CapPrm"), ptrace);
-    assert_eq!(field(decider, "CapAmb"), "0000000000000000");
-    for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
-        assert_eq!(
-            field(mount_process, set),
-            "0000000000000000",
-            "the mount process holds a capability ({set})"
-        );
+    assert_eq!(field(inspector, "CapEff"), granted, "the inspector's grant");
+    assert_eq!(field(inspector, "CapPrm"), granted);
+    assert_eq!(field(inspector, "CapInh"), "0000000000000000");
+    assert_eq!(field(inspector, "CapAmb"), "0000000000000000");
+    for (name, pid) in [("decider", decider), ("mount process", mount_process)] {
+        for set in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+            assert_eq!(
+                field(pid, set),
+                "0000000000000000",
+                "the {name} holds a capability ({set})"
+            );
+        }
     }
-    // Both run under the filter that takes away ptrace and process_vm_readv.
+    // All three run under a filter, and the inspector under no new privileges.
     assert_eq!(field(mount_process, "Seccomp"), "2");
     assert_eq!(field(decider, "Seccomp"), "2");
+    assert_eq!(field(inspector, "Seccomp"), "2");
+    assert_eq!(field(inspector, "NoNewPrivs"), "1");
     for held in [&holder_eff, &holder_prm, &holder_inh, &holder_amb] {
         assert_eq!(
             held, "0000000000000000",
@@ -444,9 +452,9 @@ fn vm_the_notifier_holds_no_capability_under_the_units_bounding_set_and_runs_und
             "--regid",
             &DAEMON.to_string(),
             "--clear-groups",
-            "--inh-caps=+sys_ptrace",
-            "--ambient-caps=+sys_ptrace",
-            "--bounding-set=-all,+sys_ptrace",
+            "--inh-caps=+sys_ptrace,+dac_read_search",
+            "--ambient-caps=+sys_ptrace,+dac_read_search",
+            "--bounding-set=-all,+sys_ptrace,+dac_read_search",
             "--no-new-privs",
         ])
         .arg(guest.bin.join("crypthixd"))
@@ -587,10 +595,13 @@ fn write_policy(guest: &Guest) {
         fs::File::open(guest.bin.join("vm")).expect("the test program"),
     )
     .expect("its hash");
-    let pin = program.as_bytes().iter().fold(String::new(), |mut hex, byte| {
-        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-        hex
-    });
+    let pin = program
+        .as_bytes()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+            hex
+        });
     let text = guest.base.join("policy-seed.toml");
     fs::write(
         &text,
@@ -654,8 +665,8 @@ fn vm_a_mount_works_with_every_process_under_its_filter() {
         fs::create_dir_all(dir).expect("dir");
         give(dir, ALICE, 0o755);
     }
-    // As the unit starts it, with `CAP_DAC_READ_SEARCH` besides the decider's `CAP_SYS_PTRACE`,
-    // as the demo does: the environment of ALICE's program is mode 0400 and hers, so without it
+    // As the unit starts it, with `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`, which the
+    // inspector keeps: the environment of ALICE's program is mode 0400 and hers, so without it
     // the launch reads as unreadable and no rule grants anything (R-81).
     let mut daemon = Command::new("setpriv")
         .args([
@@ -690,6 +701,7 @@ fn vm_a_mount_works_with_every_process_under_its_filter() {
         ("the front", front),
         ("the mount process", mount_process),
         ("the decider", common::child_as(front, "decider")),
+        ("the inspector", common::child_as(front, "inspector")),
         ("the key holder", common::child_as(front, "key-holder")),
     ] {
         assert_eq!(field(pid, "Seccomp"), "2", "{name} has no filter");
